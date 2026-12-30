@@ -1,0 +1,40 @@
+Proxy runs, 32 MiB of ordered MKV per sample
+stock
+inspection + opening 3.20s
+4 MiB ready 13.09s  32 MiB 63.99s  0.52 MB/s  sampled peak 2 active
+9ba7e1a44ad4bf89433e30bee3fb7b015cb679a2341d5b776087993bdc2c7d1a  -
+fast
+inspection + opening 1.85s
+4 MiB ready 1.87s  32 MiB 1.97s  17.03 MB/s  sampled peak 9 active
+9ba7e1a44ad4bf89433e30bee3fb7b015cb679a2341d5b776087993bdc2c7d1a  -
+stock
+inspection + opening 1.70s
+4 MiB ready 5.20s  32 MiB 66.96s  0.50 MB/s  sampled peak 3 active
+9ba7e1a44ad4bf89433e30bee3fb7b015cb679a2341d5b776087993bdc2c7d1a  -
+fast
+inspection + opening 1.83s
+4 MiB ready 1.90s  32 MiB 2.72s  12.36 MB/s  sampled peak 9 active
+9ba7e1a44ad4bf89433e30bee3fb7b015cb679a2341d5b776087993bdc2c7d1a  -
+batch: 1 background worker(s), 4096 KiB batches
+inspection + opening 1.80s
+4 MiB ready 1.81s  32 MiB 14.66s  2.29 MB/s  sampled peak 2 active
+9ba7e1a44ad4bf89433e30bee3fb7b015cb679a2341d5b776087993bdc2c7d1a  -
+parallel: 8 background worker(s), 4096 KiB batches
+inspection + opening 1.49s
+4 MiB ready 1.81s  32 MiB 2.01s  16.71 MB/s  sampled peak 9 active
+9ba7e1a44ad4bf89433e30bee3fb7b015cb679a2341d5b776087993bdc2c7d1a  -
+
+Origin-only curl runs
+206 ZIP 25990764883 bytes, payload at 291
+ 1 workers  4 MiB/range   4 MiB ready  3.24s   32 MiB 20.04s    1.67 MB/s   9ba7e1a44ad4bf89
+ 4 workers  4 MiB/range   4 MiB ready  2.26s   32 MiB  6.80s    4.93 MB/s   9ba7e1a44ad4bf89
+ 8 workers  4 MiB/range   4 MiB ready  3.37s   32 MiB  3.53s    9.50 MB/s   9ba7e1a44ad4bf89
+ 2 workers  4 MiB/range   4 MiB ready  3.36s   32 MiB 12.07s    2.78 MB/s   9ba7e1a44ad4bf89
+ 4 workers  4 MiB/range   4 MiB ready  1.23s   32 MiB  5.05s    6.64 MB/s   9ba7e1a44ad4bf89
+ 1 workers  4 MiB/range   4 MiB ready  3.21s   32 MiB 21.03s    1.60 MB/s   9ba7e1a44ad4bf89
+206 ZIP 25990764883 bytes, payload at 291
+priority  8 workers   4 MiB ready  1.49s   32 MiB  3.99s    8.42 MB/s   9ba7e1a44ad4bf89433e30bee3fb7b015cb679a2341d5b776087993bdc2c7d1a
+       8  8 workers   4 MiB ready  1.66s   32 MiB  1.96s   17.11 MB/s   9ba7e1a44ad4bf89433e30bee3fb7b015cb679a2341d5b776087993bdc2c7d1a
+  single  1 workers   4 MiB ready    n/a   32 MiB  3.46s    9.69 MB/s   9ba7e1a44ad4bf89433e30bee3fb7b015cb679a2341d5b776087993bdc2c7d1a
+       8  8 workers   4 MiB ready  1.87s   32 MiB  1.93s   17.36 MB/s   9ba7e1a44ad4bf89433e30bee3fb7b015cb679a2341d5b776087993bdc2c7d1a
+priority  8 workers   4 MiB ready  1.45s   32 MiB  3.26s   10.29 MB/s   9ba7e1a44ad4bf89433e30bee3fb7b015cb679a2341d5b776087993bdc2c7d1a

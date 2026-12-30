@@ -1,12 +1,11 @@
 use crate::{
-    settings_components::{action_button, ButtonVariant, MIN_HIT_TARGET},
     shell::ShellAction,
     shell_state::{CachedFolderCard, FolderContextMenu, ShellState},
     shell_tokens::ShellTokens,
-    ui_helpers::{arke_glide_rect, truncate_text_exact},
+    ui_helpers::truncate_text_exact,
 };
 use egui::{
-    pos2, vec2, Align, Align2, Color32, CursorIcon, FontId, Id, Layout, Rect, Sense, Stroke, Ui, UiBuilder,
+    pos2, vec2, Align2, Color32, CursorIcon, FontId, Id, Rect, Sense, Stroke, Ui,
 };
 
 pub(crate) const DEVICE_NAME: &str = if cfg!(target_os = "macos") {
@@ -16,213 +15,157 @@ pub(crate) const DEVICE_NAME: &str = if cfg!(target_os = "macos") {
 };
 
 pub(super) fn header(ui: &mut Ui, state: &mut ShellState, t: &ShellTokens) -> ShellAction {
-    if state.this_pc_tabs.len() == 1 && state.selected_folder.is_none() {
-        let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.), Sense::hover());
-        let title = DEVICE_NAME;
-        ui.painter().text(
-            bar.left_top() + vec2(0., 3.),
-            Align2::LEFT_TOP,
-            title,
-            FontId::proportional(29.),
-            t.text_primary,
-        );
-        let add = Rect::from_min_size(bar.right_top() + vec2(-134., 3.), vec2(134., 38.));
-        let response = ui
-            .interact(add, ui.scope_id().with("add_root"), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand);
-        ui.painter().rect_filled(
-            add,
-            10,
-            if response.hovered() {
-                Color32::from_rgb(255, 33, 44)
-            } else {
-                crate::media_pages::NETFLIX_RED
-            },
-        );
+    let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.), Sense::hover());
+    let mut action = ShellAction::None;
+
+    let title = state
+        .selected_folder
+        .as_ref()
+        .map(|f| state.server_folder_title(Some(f.as_path())))
+        .unwrap_or_else(|| DEVICE_NAME.to_string());
+    let add_w = 124.;
+    let switch_w = 66.;
+    let right_reserved = add_w + switch_w + 16.;
+    let has_parent = state.selected_folder.is_some();
+    let title_offset = if has_parent { 28. } else { 0. };
+    let max_title_w = (bar.width() - title_offset - right_reserved).max(40.);
+    let title_disp = truncate_text_exact(
+        ui.painter(),
+        &title,
+        FontId::proportional(24.),
+        max_title_w,
+    );
+    let title_galley = ui.painter().layout_no_wrap(title_disp, FontId::proportional(24.), t.text_primary);
+    if has_parent {
+        let hit_w = (title_offset + title_galley.size().x + 12.).min(bar.width() - right_reserved);
+        let hit_r = Rect::from_min_size(pos2(bar.left(), bar.center().y - 18.), vec2(hit_w, 36.));
+        let up_resp = ui
+            .interact(hit_r, ui.scope_id().with("pc_parent_up"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text("Parent folder");
+        let icon_col = if up_resp.hovered() { t.text_primary } else { t.text_secondary };
+        let title_col = if up_resp.hovered() { t.accent } else { t.text_primary };
         crate::icons::paint_asset(
             ui.painter(),
-            Rect::from_center_size(add.left_center() + vec2(22., 0.), vec2(18., 18.)),
-            "plus",
-            Color32::WHITE,
+            Rect::from_center_size(pos2(bar.left() + 10., bar.center().y), vec2(16., 16.)),
+            "caret-left",
+            icon_col,
         );
-        ui.painter().text(
-            add.center() + vec2(10., 0.),
-            Align2::CENTER_CENTER,
-            "Add folder",
-            FontId::proportional(14.),
-            Color32::WHITE,
+        ui.painter().galley(
+            pos2(bar.left() + title_offset, bar.center().y - title_galley.size().y * 0.5),
+            title_galley,
+            title_col,
         );
-        if bar.width() > 355. {
-            let tab = Rect::from_center_size(add.left_center() - vec2(24., 0.), vec2(30., 30.));
-            let new = ui
-                .interact(tab, ui.scope_id().with("new_tab"), Sense::click())
-                .on_hover_text("New tab");
-            if new.hovered() {
-                ui.painter().rect_filled(tab, 8, t.hover_fill);
-            }
-            crate::icons::paint_asset(ui.painter(), tab.shrink(7.), "squares-four", t.text_secondary);
-            if new.clicked() {
-                state.open_this_pc_tab(None);
+        if up_resp.clicked() {
+            if let Some(target) = state.go_up_this_pc() {
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(Id::unique("valor_this_pc_main_view"), target.is_none());
+                });
+                if let Some(p) = target {
+                    action = ShellAction::SelectFolder(p);
+                }
             }
         }
-        return if response.clicked() {
-            ShellAction::AddFolderPicker
-        } else {
-            ShellAction::None
-        };
-    }
-    let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), MIN_HIT_TARGET + 8.), Sense::hover());
-    ui.painter()
-        .hline(bar.x_range(), bar.bottom(), Stroke::new(1., t.divider));
-    let mut controls = ui.new_child(
-        UiBuilder::new()
-            .max_rect(bar)
-            .layout(Layout::right_to_left(Align::Center)),
-    );
-    let add = action_button(&mut controls, "Add folder", ButtonVariant::Primary, t);
-    let mut action = if add.clicked() {
-        ShellAction::AddFolderPicker
     } else {
-        ShellAction::None
-    };
-    let mut switch = None;
-    let mut close = None;
-    let width = (add.rect.left() - bar.left() - 12.).max(1.);
-    let tw = ((width - 40.) / state.this_pc_tabs.len() as f32).clamp(104., 180.);
-    let tabs_w = (tw * state.this_pc_tabs.len() as f32).min((width - 40.).max(1.));
-    let mut tabs = ui.new_child(
-        UiBuilder::new()
-            .max_rect(Rect::from_min_size(bar.min, vec2(tabs_w, bar.height())))
-            .layout(Layout::top_down(Align::Min)),
-    );
-    egui::ScrollArea::horizontal()
-        .id_salt("pc_tabs")
-        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-        .show(&mut tabs, |ui| {
-            let mut marker = None;
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 0.;
-                for (index, tab) in state.this_pc_tabs.iter().enumerate() {
-                    let selected = index == state.active_this_pc_tab;
-                    let (_, r) = ui.allocate_space(vec2(tw, bar.height()));
-                    let id = ui.scope_id().with(("pc_tab", tab.id));
-                    let x = Rect::from_center_size(pos2(r.right() - 18., r.center().y), vec2(24., 24.));
-                    let resp = ui
-                        .interact(r, id, Sense::click())
-                        .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text(&tab.title);
-                    let cross = ui
-                        .interact(x, id.with("close"), Sense::click())
-                        .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text("Close tab");
-                    let hover = resp.hovered() || cross.hovered();
-                    if selected || hover {
-                        ui.painter().rect_filled(
-                            r.shrink2(vec2(2., 4.)),
-                            8,
-                            if selected {
-                                t.text_primary.gamma_multiply(0.09)
-                            } else {
-                                t.hover_fill
-                            },
-                        );
-                    }
-                    let label =
-                        truncate_text_exact(ui.painter(), &tab.title, FontId::proportional(14.), tw - 48.);
-                    ui.painter().text(
-                        pos2(r.left() + 14., r.center().y),
-                        Align2::LEFT_CENTER,
-                        label,
-                        FontId::proportional(14.),
-                        if selected || hover {
-                            t.text_primary
-                        } else {
-                            t.text_secondary
-                        },
-                    );
-                    if selected || hover || cross.has_focus() {
-                        if cross.hovered() {
-                            ui.painter().rect_filled(x, 6, t.hover_fill);
-                        }
-                        for dy in [-3.5, 3.5] {
-                            let d = vec2(3.5, dy);
-                            ui.painter().line_segment(
-                                [x.center() - d, x.center() + d],
-                                Stroke::new(
-                                    1.5,
-                                    if cross.hovered() {
-                                        t.text_primary
-                                    } else {
-                                        t.text_secondary
-                                    },
-                                ),
-                            );
-                        }
-                    }
-                    if selected {
-                        marker = Some(Rect::from_center_size(
-                            pos2(r.center().x, r.bottom() - 1.5),
-                            vec2(tw - 6., 3.),
-                        ));
-                        let key = Id::unique("pc_visible_tab");
-                        if ui.data_mut(|d| {
-                            let old = d.get_temp::<u64>(key);
-                            d.insert_temp(key, tab.id);
-                            old
-                        }) != Some(tab.id)
-                        {
-                            resp.scroll_to_me(None);
-                        }
-                    }
-                    if cross.clicked() || resp.middle_clicked() {
-                        close = Some(index);
-                    } else if resp.clicked() {
-                        switch = Some(index);
-                    }
-                }
-            });
-            if let Some(line) = arke_glide_rect(
-                ui,
-                Id::unique("pc_tab_glide"),
-                Some(state.active_this_pc_tab),
-                marker,
-                state.settings_reduce_motion,
-            ) {
-                ui.painter().rect_filled(line, 2, t.accent);
-            }
-        });
-    let plus = Rect::from_center_size(pos2(bar.left() + tabs_w + 20., bar.center().y), vec2(32., 32.));
-    let new_tab = ui
-        .interact(plus, ui.scope_id().with("pc_new_tab"), Sense::click())
-        .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text("New tab");
-    if new_tab.hovered() {
-        ui.painter().rect_filled(plus, 8, t.hover_fill);
-    }
-    for d in [vec2(6., 0.), vec2(0., 6.)] {
-        ui.painter().line_segment(
-            [plus.center() - d, plus.center() + d],
-            Stroke::new(1.6, t.text_secondary),
+        ui.painter().galley(
+            pos2(bar.left(), bar.center().y - title_galley.size().y * 0.5),
+            title_galley,
+            t.text_primary,
         );
     }
-    if let Some(index) = close {
-        state.close_this_pc_tab(index);
-    } else if let Some(index) = switch {
-        state.switch_this_pc_tab(index);
-    } else if new_tab.clicked() {
-        state.open_this_pc_tab(None);
-    } else {
-        return action;
+
+    let add_r = Rect::from_min_size(pos2(bar.right() - add_w, bar.center().y - 17.), vec2(add_w, 34.));
+    let add_resp = ui
+        .interact(add_r, ui.scope_id().with("add_root"), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    ui.painter().rect_filled(
+        add_r,
+        9,
+        if add_resp.hovered() {
+            t.accent_hover
+        } else {
+            t.accent
+        },
+    );
+    crate::icons::paint_asset(
+        ui.painter(),
+        Rect::from_center_size(add_r.left_center() + vec2(18., 0.), vec2(15., 15.)),
+        "plus",
+        t.text_on_accent,
+    );
+    ui.painter().text(
+        add_r.center() + vec2(9., 0.),
+        Align2::CENTER_CENTER,
+        "Add folder",
+        FontId::proportional(13.5),
+        t.text_on_accent,
+    );
+    if add_resp.clicked() {
+        action = ShellAction::AddFolderPicker;
     }
-    ui.ctx().data_mut(|d| {
-        d.insert_temp(
-            Id::unique("valor_this_pc_main_view"),
-            state.selected_folder.is_none(),
-        )
-    });
-    if let Some(path) = &state.selected_folder {
-        action = ShellAction::SelectFolder(path.clone());
+
+    let modes = [
+        (crate::shell_state::ThisPcViewMode::Details, "Details (List)"),
+        (crate::shell_state::ThisPcViewMode::Icons, "Icons (Grid)"),
+    ];
+    let switch_r = Rect::from_min_size(pos2(add_r.left() - switch_w - 10., bar.center().y - 16.), vec2(switch_w, 32.));
+    ui.painter().rect_filled(switch_r, 8, Color32::from_white_alpha(10));
+    for (idx, (mode, tip)) in modes.iter().enumerate() {
+        let br = Rect::from_min_size(
+            pos2(switch_r.left() + 3. + idx as f32 * 30., switch_r.top() + 3.),
+            vec2(28., 26.),
+        );
+        let resp = ui
+            .interact(br, ui.scope_id().with(("pc_mode_hdr", idx)), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(*tip);
+        let active = state.this_pc_view == *mode;
+        if active {
+            ui.painter().rect_filled(br, 6, t.selected_fill);
+        } else if resp.hovered() {
+            ui.painter().rect_filled(br, 6, t.hover_fill);
+        }
+        let ic = if active { t.text_primary } else { t.text_secondary };
+        let c = br.center();
+        let st = Stroke::new(1.3, ic);
+        match mode {
+            crate::shell_state::ThisPcViewMode::Details => {
+                for row in [-4.0_f32, 0.0, 4.0] {
+                    ui.painter().rect_filled(
+                        Rect::from_center_size(pos2(c.x - 4.5, c.y + row), vec2(2.2, 2.2)),
+                        0,
+                        ic,
+                    );
+                    ui.painter().line_segment(
+                        [pos2(c.x - 1.0, c.y + row), pos2(c.x + 6.0, c.y + row)],
+                        st,
+                    );
+                }
+            }
+            crate::shell_state::ThisPcViewMode::Icons => {
+                for (dx, dy) in [(-3.2, -3.2), (3.2, -3.2), (-3.2, 3.2), (3.2, 3.2)] {
+                    ui.painter().rect_stroke(
+                        Rect::from_center_size(pos2(c.x + dx, c.y + dy), vec2(4.6, 4.6)),
+                        1,
+                        st,
+                        egui::StrokeKind::Inside,
+                    );
+                }
+            }
+        }
+        if resp.clicked() {
+            state.this_pc_view = *mode;
+            match mode {
+                crate::shell_state::ThisPcViewMode::Details => {
+                    state.library_view = crate::view_models::ViewMode::List;
+                }
+                crate::shell_state::ThisPcViewMode::Icons => {
+                    state.library_view = crate::view_models::ViewMode::Grid;
+                }
+            }
+        }
     }
+
     action
 }
 
@@ -243,7 +186,10 @@ pub(crate) use crate::ui_kit::gradient_surface as surface;
 
 fn folder_art(ui: &Ui, face: Rect, name: &str, hover: bool) {
     let p = ui.painter();
-    let mut pair = colors(name);
+    let vlc = ui.data(|data| data.get_temp::<bool>(egui::Id::unique("vlc_folder_appearance"))).unwrap_or(false);
+    let mut pair = if vlc {
+        (Color32::from_rgb(36, 89, 77), Color32::from_rgb(15, 32, 29))
+    } else { colors(name) };
     if hover {
         pair.0 = pair.0.lerp_to_gamma(Color32::WHITE, 0.18);
     }

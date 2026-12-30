@@ -1,3 +1,4 @@
+use valor_ui::playback_dialog::{vlc_button,vlc_theme};
 use valor_ui::dialog_style as style;
 use egui::{
     vec2, Align2, Button, Color32, Context, Frame, Id, Modal, Rect, RichText, Sense, Stroke, Ui,
@@ -44,11 +45,15 @@ pub(super) fn contents<T>(
     modal.area = modal.area.fade_in(false)
         .anchor(Align2::CENTER_CENTER, offset);
     modal.backdrop_color = Color32::from_black_alpha(128).gamma_multiply(progress);
-    modal.frame = modal.frame.map(|frame| frame.fill(style::PANEL).stroke(Stroke::new(1.,Color32::from_rgb(56,59,67))).corner_radius(28).inner_margin(32).shadow(egui::Shadow::NONE).multiply_with_opacity(progress));
+    modal.frame = modal.frame.map(|frame| if let Some(tk) = vlc_theme(parent.ctx()) {
+        frame.fill(tk.bg_a3).stroke(Stroke::new(1.,tk.divider_bright)).corner_radius(8).inner_margin(24).shadow(egui::Shadow::NONE).multiply_with_opacity(progress)
+    } else {frame.fill(style::PANEL).stroke(Stroke::new(1.,Color32::from_rgb(56,59,67))).corner_radius(28).inner_margin(32).shadow(egui::Shadow::NONE).multiply_with_opacity(progress)});
     modal.show(parent.ctx(), |ui| {
         ui.multiply_opacity(progress);
         ui.spacing_mut().item_spacing = vec2(8., 10.);
-        ui.visuals_mut().override_text_color = Some(Color32::WHITE);
+        if vlc_theme(ui.ctx()).is_none() {
+            ui.visuals_mut().override_text_color = Some(Color32::WHITE);
+        }
         let result = content(ui);
         // An anchored Area starts with its previous size. Measure the new
         // contents before displaying a transition between different heights.
@@ -105,6 +110,16 @@ fn close_icon(ui: &Ui, row: Rect) -> bool {
         ui.scope_id().with("dismiss"),
         Sense::click(),
     );
+    if let Some(tk) = vlc_theme(ui.ctx()) {
+        if response.hovered() {
+            painter.rect_filled(Rect::from_center_size(close, vec2(28., 28.)), 4, tk.bg_a1);
+        }
+        valor_ui::skins::vlc::icons::draw_svg_icon(painter, close, 16., if response.hovered() { tk.fg_1 } else { tk.fg_a2 }, "close");
+        return response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Close (Esc)")
+            .clicked();
+    }
     painter.circle_filled(
         close,
         14.,
@@ -140,6 +155,19 @@ pub(super) fn button(label: &str, primary: bool, width: f32) -> Button<'static> 
 pub(super) fn stream_header(ui: &mut Ui, title: &str) -> bool {
     let w = ui.available_width();
     let compact = ui.ctx().content_rect().height() < 510.;
+    if let Some(tk) = vlc_theme(ui.ctx()) {
+        let (row, _) = ui.allocate_exact_size(vec2(w, 34.), Sense::hover());
+        let close = close_icon(ui, row);
+        ui.painter().text(
+            row.left_center(),
+            Align2::LEFT_CENTER,
+            title,
+            valor_ui::skins::vlc::fonts::inter_medium(16.),
+            tk.fg_1,
+        );
+        ui.painter().hline(row.x_range(), row.bottom(), Stroke::new(1., tk.divider_dim));
+        return close;
+    }
     let (row, _) = ui.allocate_exact_size(vec2(w, if compact { 38. } else { 54. }), Sense::hover());
     let close = close_icon(ui, Rect::from_min_size(row.min, vec2(w, 30.)));
     let font = egui::FontId::proportional(if compact || w < 350. { 19. } else { 26. });
@@ -169,6 +197,10 @@ fn issue_body(ui: &mut Ui, message: &str, host: &str, reason: Option<&str>) -> b
         remote_zip::HOTLINK => "The provider blocks playback in other apps. Try a different source.",
         _ => message,
     };
+    if let Some(tk) = vlc_theme(ui.ctx()) {
+        ui.label(RichText::new(detail).size(14.).color(tk.fg_a1)).on_hover_text(host);
+        return close;
+    }
     ui.vertical_centered(|ui| {
         let g = ui.painter().layout(
             detail.to_owned(),
@@ -202,6 +234,35 @@ pub(super) fn error_dialog(ui: &mut Ui, message: &str, host: &str) -> (bool, boo
     let w = width(ui.ctx(), 464.);
     ui.set_width(w);
     let close = issue_body(ui, message, host, None);
+    if let Some(tk) = vlc_theme(ui.ctx()) {
+        ui.add_space(6.);
+        return ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.;
+            let paste = ui
+                .add(
+                    Button::new(
+                        RichText::new("Paste new link")
+                            .font(valor_ui::skins::vlc::fonts::inter_medium(13.5))
+                            .color(Color32::WHITE),
+                    )
+                    .fill(tk.accent_main)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(4)
+                    .min_size(vec2(124., 34.)),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked();
+            let retry = ui
+                .add(vlc_button(tk, "Retry", false))
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked();
+            let edit = ui
+                .add(vlc_button(tk, "Edit links", false))
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked();
+            (retry, paste, edit, close)
+        }).inner;
+    }
     let compact = ui.ctx().content_rect().height() < 510.;
     let paste = ui
         .vertical_centered(|ui| {
@@ -249,14 +310,14 @@ pub(super) fn remote_issue(
                 Recovery::Browser(_) => "Open in browser",
                 Recovery::Back => "Go back",
             };
-            if ui.add(primary(label, w, 44.)).clicked() {
+            if ui.add(vlc_theme(ui.ctx()).map_or_else(||primary(label,w,44.), |tk| vlc_button(tk,label,true))).clicked() {
                 match &mut recovery {
                     Recovery::Retry => choice = Some(Choice::Retry),
                     Recovery::Browser(open) => open(),
                     Recovery::Back => choice = Some(Choice::Back),
                 }
             }
-            if !matches!(recovery, Recovery::Back) && ui.add(secondary("Go back")).clicked() {
+            if !matches!(recovery, Recovery::Back) && ui.add(vlc_theme(ui.ctx()).map_or_else(||secondary("Go back"), |tk| vlc_button(tk,"Go back",false))).clicked() {
                 choice = Some(Choice::Back);
             }
             ui.colored_label(style::MUTED, code);
@@ -328,8 +389,12 @@ mod tests {
 
     #[test]
     fn quit_dialog_actions_and_escape() {
+        for vlc in [false,true] {
         for (label, quit) in [("Keep playing", false), ("Quit Valor", true), ("Escape", false)] {
             let ctx = Context::default();
+            if vlc {
+                ctx.data_mut(|d| d.insert_temp(Id::unique("vlc_dialog_theme"),Some(valor_ui::skins::vlc::tokens::VlcThemeTokens::DARK)));
+            }
             let mut pos = egui::Pos2::ZERO;
             for frame in 0..5 {
                 let mut input = egui::RawInput {
@@ -358,6 +423,7 @@ mod tests {
                 }
                 assert_eq!(result, (frame == 4).then_some(quit), "{label}");
             }
+        }
         }
     }
 
@@ -539,6 +605,9 @@ mod tests {
 
 /// Dismissal always keeps the current playback session.
 pub(super) fn confirm_quit(ctx: &Context) -> Option<bool> {
+    if let Some(tk) = vlc_theme(ctx) {
+        return valor_ui::playback_dialog::vlc_confirm_quit(ctx,tk,width(ctx,384.));
+    }
     use valor_ui::cnx_kit::{draw_cnx_icon, CnxIcon};
     let modal = dialog(Id::unique("confirm_quit_playing")).show(ctx, |ui| {
         let w = width(ctx, 384.);

@@ -1,6 +1,8 @@
 //! A rolling, byte-addressable cache for finite HTTP files. mpv's native disk
 //! cache is append-only and cannot be reused on reopen. Here the demuxer reads
 //! through a private loopback endpoint and only keeps a small packet queue.
+mod sequential;
+
 use parking_lot::{Condvar, Mutex};
 use std::{
     collections::BTreeMap,
@@ -226,9 +228,18 @@ impl Manifest {
     }
 
     fn save(&self, path: &Path) -> io::Result<()> {
-        self.save_inner(path).inspect_err(|e| cache_write_error("manifest", 0, e))
+        self.save_inner(path, None).inspect_err(|e| cache_write_error("manifest", 0, e))
     }
-    fn save_inner(&self, path: &Path) -> io::Result<()> {
+    fn resume_start(path: &Path, seconds: f64, size: u64) -> Option<u64> {
+        if !seconds.is_finite() || seconds <= 0.0 || fs::metadata(path).ok()?.len() > 4096 { return None; }
+        let text = fs::read_to_string(path).ok()?;
+        let (time, byte) = text.lines().nth(6)?.split_once(' ')?;
+        let time = time.parse::<f64>().ok()?;
+        let byte = byte.parse::<u64>().ok()?;
+        ((time - seconds).abs() <= 10.0 && byte < size)
+            .then(|| byte.saturating_sub(4 * 1024 * 1024) / BLOCK * BLOCK)
+    }
+    fn save_inner(&self, path: &Path, resume: Option<(f64, u64)>) -> io::Result<()> {
         if !valid_cache_key(&self.key)
             || self.size == 0
             || self.etag.chars().any(char::is_control)
@@ -236,7 +247,7 @@ impl Manifest {
         {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        let body = format!(
+        let mut body = format!(
             "v1\n{}\n{}\n{}\n{}\n{}",
             self.size,
             if self.ranges { "1" } else { "0" },
@@ -244,6 +255,9 @@ impl Manifest {
             self.etag,
             self.last_modified
         );
+        if let Some((time, byte)) = resume {
+            body.push_str(&format!("\n{time} {byte}"));
+        }
         let tmp = path.with_extension("meta.tmp");
         fs::write(&tmp, body)?;
         fs::rename(tmp, path)
@@ -396,13 +410,21 @@ struct Store {
     sizes: BTreeMap<u64, u64>,
     // Separate from the socket cursor, which can be many seconds ahead.
     playback_block: Option<u64>,
+    resume_point: Option<(f64, u64)>,
+    media_blocks: u64,
+    sequential: bool,
     older: Vec<PathBuf>,
     limits: Limits,
     heartbeat: Instant,
 }
 
 impl Store {
+    #[cfg(test)]
     fn open(dir: PathBuf, key: String, limits: Limits) -> io::Result<Self> {
+        Self::open_media(dir, key, limits, 0)
+    }
+
+    fn open_media(dir: PathBuf, key: String, limits: Limits, size: u64) -> io::Result<Self> {
         fs::create_dir_all(&dir)?;
         #[cfg(unix)]
         {
@@ -420,6 +442,9 @@ impl Store {
             meta_path: None,
             sizes: BTreeMap::new(),
             playback_block: None,
+            resume_point: None,
+            media_blocks: size.div_ceil(BLOCK),
+            sequential: false,
             older: vec![],
             limits,
             heartbeat: Instant::now(),
@@ -494,6 +519,16 @@ impl Store {
         }
         at
     }
+    // Opening a container can read several header pages and seek directly to
+    // the trailing MKV cues or MP4 moov atom. Retain up to 2 MiB at each end
+    // within the existing budget, only for pages the decoder already fetched.
+    fn startup_page(&self, index: u64) -> bool {
+        if self.limits.slots < 64 || self.media_blocks == 0 {
+            return index == 0;
+        }
+        index < 4 || index >= self.media_blocks.saturating_sub(4)
+    }
+
     fn median_block(&self) -> Option<u64> {
         let count = self.sizes.len();
         (count > 0).then(|| *self.sizes.keys().nth(count / 2).unwrap())
@@ -515,7 +550,7 @@ impl Store {
         let back = (limits.slots as u64).saturating_sub(ahead).max(1);
         candidates.sort_unstable_by_key(|&index| {
             let weight = if index >= cursor { back } else { ahead };
-            (index == cursor, Some(index) == self.playback_block, index == 0,
+            (index == cursor, Some(index) == self.playback_block, self.startup_page(index),
                 std::cmp::Reverse(index.abs_diff(cursor).saturating_mul(weight)))
         });
         for victim in candidates.into_iter().take(remove) {
@@ -559,17 +594,19 @@ impl Store {
                     fs::remove_file(path)?;
                 } else {
                     let target = anchor.unwrap_or(i);
-                    let pin_header = self.limits.slots >= 8 && self.sizes.len() > 2;
+                    let pin_startup = self.limits.slots >= 8 && self.sizes.len() > 2;
                     let victim = *self
                         .sizes
                         .keys()
-                        .filter(|&&k| k != i && !is_owned(k) && (!pin_header || k != 0))
+                        .filter(|&&k| k != i && !is_owned(k) && (!pin_startup || !self.startup_page(k)))
                         // Keep both the decoder's read cursor and the estimated
                         // presentation block. Fall back to a protected block only
                         // if all other candidates are owned by active requests.
                         .max_by_key(|&&k| (
                             k != target,
                             Some(k) != self.playback_block,
+                            // Unread sequential pages cannot be replaced by a range seek.
+                            self.sequential && k < target,
                             k.abs_diff(target),
                         ))
                         .ok_or(io::ErrorKind::StorageFull)?;
@@ -640,6 +677,19 @@ impl Drop for Store {
                 let _ = fs::remove_file(meta);
             }
         } else {
+            if let (Some(path), Some(point)) = (&self.meta_path, self.resume_point) {
+                if let Some(m) = Manifest::load(path).filter(|m| m.ranges && m.key == self.key) {
+                    if let Err(error) = m.save_inner(path, Some(point)) {
+                        tracing::warn!(%error, "could not checkpoint resume offset");
+                    }
+                }
+            }
+            // A pending seek may temporarily exceed the budget. Trim before
+            // touching files so the cleanup worker won't evict tied pages by name.
+            if self.sizes.len() + self.older.len() > self.limits.slots {
+                let cursor = self.playback_block.or_else(|| self.median_block()).unwrap_or(0);
+                let _ = self.resize(self.limits, cursor);
+            }
             self.touch();
         }
     }
@@ -673,7 +723,9 @@ impl PageCache {
         let dir = dir.with_extension(&url_hash);
         let meta = meta_path(&dir, &url_hash);
         let limits = Limits::from(config);
-        let cache = Self::open_in(dir, meta, key, total_size, etag, page_size, limits).ok()?;
+        let cache = Self::open_in(dir, meta, key, total_size, etag, page_size, limits)
+            .inspect_err(|err| eprintln!("cache_fallback source=zip cause=open kind={:?}", err.kind()))
+            .ok()?;
         start_cleanup();
         Some(cache)
     }
@@ -899,6 +951,13 @@ impl PageCache {
         self.trim(focus, 0);
     }
 
+    // Keep the container header and final seek-index page inside the existing
+    // budget. Very small history allocations still prioritize the playhead.
+    fn resume_page(&self, index: u64) -> bool {
+        let history = (self.limits.slots as u64 * BLOCK).saturating_sub(self.limits.ahead);
+        history >= 8 * self.page_size && (index < 2 || index == (self.total_size - 1) / self.page_size)
+    }
+
     fn trim(&mut self, focus: u64, incoming: u64) -> bool {
         let budget = self.limits.slots as u64 * BLOCK;
         if self.hold.active() && incoming > 0 {
@@ -915,7 +974,7 @@ impl PageCache {
             .map(|(_, &bytes)| bytes)
             .sum();
         while back_used > back_budget {
-            let Some(&victim) = self.pages.range(..focus_index).next().map(|(i, _)| i) else {
+            let Some(&victim) = self.pages.range(..focus_index).find(|(i, _)| !self.resume_page(**i)).map(|(i, _)| i) else {
                 break;
             };
             let _ = fs::remove_file(self.path(victim));
@@ -936,7 +995,7 @@ impl PageCache {
                 let (index, bytes) = stage.pages.pop_last().unwrap();
                 let _ = fs::remove_file(stage.path(index));
                 used -= bytes;
-            } else if let Some(&victim) = self.pages.keys().filter(|&&i| i != focus_index).max_by_key(|&&index| {
+            } else if let Some(&victim) = self.pages.keys().filter(|&&i| i != focus_index && !self.resume_page(i)).max_by_key(|&&index| {
                 let pos = index * self.page_size;
                 let focus = focus_index * self.page_size;
                 let allowance = if pos >= focus {
@@ -1055,6 +1114,8 @@ struct State {
     outro_secs: Option<f64>,
     ranges: bool,
     resuming: bool,
+    resume_start: Option<u64>,
+    paused: bool,
     resume_deadline: Option<Instant>,
     failed: bool,
     issue: Option<&'static str>,
@@ -1102,6 +1163,11 @@ impl Session {
     }
 
     pub fn start_with_resume(url: &str, config: NetworkCache, resuming: bool) -> Option<Self> {
+        Self::start_at(url, config, if resuming { f64::INFINITY } else { 0.0 })
+    }
+
+    pub fn start_at(url: &str, config: NetworkCache, seconds: f64) -> Option<Self> {
+        let resuming = seconds > 0.0;
         // ZIP and torrent proxies already translate seeks and must never be prefetched to EOF.
         if url.starts_with("http://127.0.0.1:")
             && (url.contains("/valor-zip/") || url.contains("/valor-torrent/"))
@@ -1145,11 +1211,14 @@ impl Session {
             if let Some(manifest) = config.disk_enabled.then(|| Manifest::load(&meta)).flatten()
                 .filter(|m| m.key == cache_key(url, m.size, &m.etag, &m.last_modified))
             {
-                if let Ok(mut store) = Store::open(dir.clone(), manifest.key.clone(), limits) {
+                if let Ok(mut store) = Store::open_media(dir.clone(), manifest.key.clone(), limits, manifest.size) {
                     if !store.sizes.is_empty() {
                         store.meta_path = Some(meta.clone());
                         s.size = manifest.size;
                         s.ranges = manifest.ranges;
+                        if manifest.ranges && store.next_gap(0) >= STARTUP_BYTES as u64 {
+                            s.resume_start = Manifest::resume_start(&meta, seconds, manifest.size);
+                        }
                         s.frontier = store.next_gap(0);
                         s.store = Some(store);
                         s.warm_manifest = Some(manifest);
@@ -1200,6 +1269,10 @@ impl Session {
                     let retry = s.warm_manifest.is_some() && s.store.is_some();
                     if retry || s.store.is_some() {
                         s.handshake_failed = true;
+                        // Don't let a player-level retry reset the sequential replay budget.
+                        if !retry && !s.ranges {
+                            s.issue.get_or_insert("VAL-121");
+                        }
                     } else {
                         s.failed = true;
                     }
@@ -1247,9 +1320,14 @@ impl Session {
         self.shared.state.lock().issue
     }
 
-    pub fn observe_playback(&self, state: crate::PlaybackState, seeking: bool, pos: f64) {
+    pub fn observe_playback(&self, state: crate::PlaybackState, seeking: bool, pos: f64, byte: Option<u64>) {
         let Some(mut s) = self.shared.state.try_lock() else { return };
-        if let Some(store) = &mut s.store { store.hold.observe(state, seeking, pos); }
+        s.paused = state == crate::PlaybackState::Paused;
+        let byte = byte.filter(|b| *b < s.size && !seeking && pos.is_finite() && pos > 0.);
+        if let Some(store) = &mut s.store {
+            store.hold.observe(state, seeking, pos);
+            if let Some(b) = byte { store.resume_point = Some((pos, b)); }
+        }
     }
 
     pub fn reset_speed(&self) {
@@ -2430,7 +2508,9 @@ impl RangePool {
                 }
             }
             let resuming = s.resuming;
-            let playhead = s.offset.min(size);
+            let playhead = if resuming && generation == 0 {
+                s.resume_start.unwrap_or(s.offset)
+            } else { s.offset }.min(size);
             let duration_secs = s.duration_secs;
             let outro_secs = s.outro_secs;
             let limits = shared.requested_limits.lock().unwrap_or(limits);
@@ -2960,6 +3040,22 @@ fn run_range_pool(shared: &Arc<Shared>, url: &str, validator: &str, size: u64, l
     Ok(())
 }
 
+type Preview = (String, Instant, ureq::http::Response<ureq::Body>);
+static PREVIEW: Mutex<Option<Preview>> = Mutex::new(None);
+
+pub(crate) fn save_preview(url: String, response: ureq::http::Response<ureq::Body>, stop: tokio_util::sync::CancellationToken) {
+    let Some(runtime) = direct_runtime() else { return };
+    let mut slot = PREVIEW.lock();
+    if stop.is_cancelled() { return; }
+    let created = Instant::now();
+    *slot = Some((url, created, response));
+    runtime.spawn(async move {
+        let _ = tokio::time::timeout(Duration::from_secs(300), stop.cancelled()).await;
+        let mut slot = PREVIEW.lock();
+        if slot.as_ref().is_some_and(|(_, time, _)| *time == created) { slot.take(); }
+    });
+}
+
 fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Limits, disk: bool) -> io::Result<()> {
     use ureq::ResponseExt;
     let agent = media_agent();
@@ -3056,9 +3152,16 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
         (warm, at)
     };
 
+    let preview = {
+        let mut slot = PREVIEW.lock();
+        if disk && slot.as_ref().is_some_and(|(key, time, _)| key == url && time.elapsed() < Duration::from_secs(300)) {
+            slot.take().map(|(_, _, response)| response)
+        } else { None }
+    };
+    let from_preview = preview.is_some();
     // Consume an already-validated startup probe from remote_zip::detect so
     // extensionless media URLs avoid a second connection setup and handshake.
-    if disk && !is_gofile(url) && initial_at == 0 {
+    if !from_preview && disk && !is_gofile(url) && initial_at == 0 {
         if let Some(seed) = take_direct_seed(url) {
             let key = cache_key(url, seed.size, &seed.etag, &seed.last_modified);
             let manifest = Manifest {
@@ -3093,7 +3196,7 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
                     let old = shared.state.lock().store.take();
                     drop(old);
                 }
-                let mut store = Store::open(dir.to_path_buf(), key, limits)?;
+                let mut store = Store::open_media(dir.to_path_buf(), key, limits, seed.size)?;
                 if write_span_to_store(&mut store, 0, &seed.prefix, Some(0)).is_ok() {
                     shared.meter.record(seed.prefix.len());
                 }
@@ -3126,7 +3229,9 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
     // If the entire file is already cached on disk, skip fetching a body and
     // run only a lightweight header check (keeping cached playback alive if HEAD fails).
     let (mut response, mut at, mut size, mut ranges, mut validator) =
-        if let Some(m) = warm.as_ref().filter(|m| m.ranges && initial_at >= m.size) {
+        if let Some(response) = preview {
+            (response, 0, 0, false, String::new())
+        } else if let Some(m) = warm.as_ref().filter(|m| m.ranges && initial_at >= m.size) {
             if let Ok(head) = agent.head(url).header("Accept-Encoding", "identity").call() {
                 let h = |name: &str| {
                     head.headers()
@@ -3218,11 +3323,28 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
                 let old = shared.state.lock().store.take();
                 drop(old);
             }
-            let mut store = Store::open(dir.to_path_buf(), key, limits)?;
+            let mut store = Store::open_media(dir.to_path_buf(), key, limits, size)?;
             // Publish only an exact, validated prefix. A short or stalled
             // response leaves byte zero for the usual range retry path.
             let prefix = size.min(STARTUP_BYTES as u64);
-            if cold && ranges && at == 0 && store.next_gap(0) == 0
+            if from_preview && ranges && store.next_gap(0) == 0 {
+                let buffered = response.extensions().get::<Arc<std::sync::atomic::AtomicUsize>>()
+                    .map_or(0, |n| n.load(Ordering::Acquire));
+                let target = buffered.clamp(STARTUP_BYTES.max(65536), 1024 * 1024);
+                let mut bytes = vec![0; size.min(target as u64) as usize];
+                let mut reader = response.body_mut().as_reader();
+                let mut used = 0;
+                while used < bytes.len() {
+                    match reader.read(&mut bytes[used..]) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => used += n,
+                    }
+                }
+                if used > 0 {
+                    write_span_to_store(&mut store, 0, &bytes[..used], Some(0))?;
+                    shared.meter.record(used);
+                }
+            } else if cold && ranges && at == 0 && store.next_gap(0) == 0
                 && header("content-range") == format!("bytes 0-{}/{size}", prefix - 1)
                 && header("content-length").parse::<u64>().ok() == Some(prefix)
             {
@@ -3259,12 +3381,16 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
     }
 
     // Non-range sequential ureq read loop.
+    if let Some(store) = shared.state.lock().store.as_mut() {
+        store.sequential = true;
+    }
     let mut buf = vec![0; 128 * 1024];
     let mut connected = true;
     let max_failures: u32 = 3;
     let mut failures: u32 = 0;
     let mut retry_at: Option<Instant> = None;
-    let mut last_offset = u64::MAX;
+    let mut pacer = sequential::Pacer::default();
+    let mut replay_budget = 8 * 1024 * 1024u64;
     let mut reader = response.body_mut().as_reader();
     while !shared.stopped.load(Ordering::Acquire) {
         let mut s = shared.state.lock();
@@ -3273,16 +3399,16 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
             s.resume_deadline = None;
         }
         let offset = s.offset;
-        if offset / BLOCK != last_offset / BLOCK {
-            failures = 0;
-            retry_at = None;
-            last_offset = offset;
-        }
+        let paused = s.paused;
+        let bitrate = if s.duration_secs > 0. {
+            size as f64 / s.duration_secs
+        } else {
+            FALLBACK_BITRATE_BPS
+        };
         let limits = shared.requested_limits.lock().unwrap_or(limits);
         if let Some(store) = s.store.as_mut().filter(|store| store.limits != limits) {
             store.resize(limits, offset / BLOCK)?;
-            // A sequential origin can only recover an evicted forward
-            // block by reopening at zero and consuming the cached prefix.
+            // A smaller budget can expose a hole behind the HTTP cursor.
             let gap = store.next_gap(offset);
             if gap < at {
                 connected = false;
@@ -3303,29 +3429,52 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
             retry_at = None;
         }
         let gap = store.next_gap(offset);
-        if gap >= size || gap >= offset.saturating_add(store.forward_limit(limits.ahead))
-            || (shared.scrubbing.load(Ordering::Acquire) && gap > offset)
-        {
+        let capacity = store.forward_limit(limits.ahead);
+        let forward_end = offset.saturating_add(capacity).min(size);
+        if gap >= forward_end || (shared.scrubbing.load(Ordering::Acquire) && gap > offset) {
             shared.wake.wait_for(&mut s, Duration::from_millis(250));
             continue;
         }
-        let forward_end = offset.saturating_add(limits.ahead);
-        let write_at = if connected { at } else { 0 };
-        let cached = store.next_gap(write_at);
+        let now = Instant::now();
+        let rate = pacer.rate(now, offset, gap.saturating_sub(offset), capacity, bitrate, paused)
+            .filter(|_| at >= gap);
+        if rate.is_some() {
+            if let Some(wait) = pacer.wait(now) {
+                shared.wake.wait_for(&mut s, wait.min(Duration::from_millis(125)));
+                continue;
+            }
+        }
+        if at > gap {
+            // A resize or a backwards seek exposed an earlier hole.
+            connected = false;
+        }
+        let write_at = if connected { at } else { gap };
         drop(s);
-        if !connected || at != write_at {
+        if !connected {
+            // Ask for the missing bytes first. A server that ignores Range may
+            // only replay a small cumulative prefix across all reconnects.
             match open(write_at, false) {
                 Ok(resp) => {
-                    if resp.status().as_u16() != 200
-                        || (!validator.is_empty()
-                            && resp.headers().get("etag").and_then(|v| v.to_str().ok())
-                                != Some(validator.as_str()))
+                    let header = |name: &str| resp.headers().get(name)?.to_str().ok();
+                    let status = resp.status().as_u16();
+                    let valid = match status {
+                        206 => header("content-range").and_then(|v| parse_content_range_size(v, write_at)) == Some(size),
+                        200 => header("content-length").and_then(|v| v.parse::<u64>().ok()) == Some(size),
+                        _ => false,
+                    };
+                    if !valid || (!validator.is_empty() && header("etag") != Some(validator.as_str()))
+                        || header("content-encoding").is_some_and(|v| !v.eq_ignore_ascii_case("identity"))
+                        || (status == 200 && write_at > replay_budget)
                     {
+                        shared.state.lock().issue = Some("VAL-121");
                         return Err(io::ErrorKind::InvalidData.into());
                     }
+                    at = if status == 206 { write_at } else {
+                        replay_budget -= write_at;
+                        0
+                    };
                     response = resp;
                     reader = response.body_mut().as_reader();
-                    at = write_at;
                     connected = true;
                 }
                 Err(error) if shared.state.lock().issue.is_some() => return Err(error),
@@ -3349,8 +3498,8 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
             }
         }
         let mut len = (BLOCK - at % BLOCK).min(size - at).min(buf.len() as u64).min(forward_end.saturating_sub(at));
-        if cached > at {
-            len = len.min(cached - at);
+        if let Some(r) = rate {
+            len = len.min((r / 8.).ceil() as u64);
         }
         if len == 0 {
             connected = false;
@@ -3360,6 +3509,7 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
             }
             continue;
         }
+        let read_start = Instant::now();
         let n = match reader.read(&mut buf[..len as usize]) {
             Ok(0) => {
                 connected = false;
@@ -3392,17 +3542,14 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
                 continue;
             }
         };
+        pacer.consumed(read_start, n, rate);
         shared.meter.record(n);
-        failures = 0;
+        if at + n as u64 > gap { failures = 0; }
         let mut s = shared.state.lock();
         let reader = s.offset / BLOCK;
         let Some(store) = s.store.as_mut() else { break };
-        if write_span_to_store(store, at, &buf[..n], Some(reader)).is_err() {
-            drop(s);
-            connected = false;
-            retry_at = Some(Instant::now() + Duration::from_millis(250));
-            continue;
-        }
+        // A storage error cannot be repaired by downloading the file again.
+        write_span_to_store(store, at, &buf[..n], Some(reader))?;
         at += n as u64;
         s.frontier = s.frontier.max(at);
         shared.wake.notify_all();
@@ -4209,7 +4356,10 @@ mod tests {
             last_modified: "Mon, 01 Jan 2026 00:00:00 GMT".into(),
         };
         let meta = meta_path(&dir, "urlhash");
-        manifest.save(&meta).unwrap();
+        manifest.save_inner(&meta, Some((90., 900))).unwrap();
+        assert_eq!(Manifest::resume_start(&meta, 90., 1024), Some(0));
+        assert_eq!(Manifest::resume_start(&meta, 20., 1024), None);
+        assert_eq!(Manifest::resume_start(&meta, 90., 900), None);
         assert_eq!(Manifest::load(&meta), Some(manifest));
         assert!(!valid_cache_key("../escape-"));
         assert!(!valid_cache_key("no_dash"));
@@ -4253,6 +4403,23 @@ mod tests {
     }
 
     #[test]
+    fn sequential_cache_keeps_unread_pages_when_forward_share_exceeds_half() {
+        let dir = test_dir();
+        let mut store = Store::open_media(dir.clone(), "seq-".into(), limits(100), 300 * BLOCK).unwrap();
+        store.sequential = true;
+        for i in 0..100 {
+            store.append(i * BLOCK, b"frame").unwrap();
+        }
+        for i in 100..112 {
+            store.append_near(i * BLOCK, b"frame", Some(30), |_| false).unwrap();
+        }
+        assert_eq!(store.sizes.len(), 100);
+        assert!((30..112).all(|i| store.sizes.contains_key(&i)));
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn header_block_zero_is_pinned_when_window_is_full() {
         let dir = test_dir();
         let mut store = Store::open(dir.clone(), "p-".into(), limits(10)).unwrap();
@@ -4264,6 +4431,51 @@ mod tests {
         assert!(store.sizes.contains_key(&19), "newest block must be kept");
         drop(store);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn full_cache_reopens_header_index_and_resume_before_origin_replies() {
+        let _guard = shared_root_lock();
+        // A listening socket with no accept loop keeps the validation request pending.
+        let origin = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}/resume.mkv", origin.local_addr().unwrap());
+        let dir = root();
+        let config = NetworkCache { disk_mb: 64, ..NetworkCache::default() };
+        let limits = Limits::from(config);
+        let size = 42685 * BLOCK + 340_000;
+        let key = cache_key(&url, size, "", "");
+        let meta = meta_path(&dir, &blake3::hash(url.as_bytes()).to_hex());
+        {
+            let mut store = Store::open_media(dir.clone(), key.clone(), limits, size).unwrap();
+            store.append(0, b"header").unwrap();
+            store.append(BLOCK, b"tracks").unwrap();
+            store.append(42685 * BLOCK, b"cues").unwrap();
+            for i in 8200..8450 {
+                store.append(i * BLOCK, b"frame").unwrap();
+            }
+            assert_eq!(store.sizes.len(), limits.slots);
+            // Closing during a seek must trim the temporary overflow without
+            // losing the index, the playhead, or the first few header pages.
+            store.playback_block = Some(8423);
+            store.hold.begin();
+            store.append(8500 * BLOCK, b"seek").unwrap();
+            assert_eq!(store.sizes.len(), limits.slots + 1);
+            Manifest { size, ranges: true, key, etag: String::new(), last_modified: String::new() }
+                .save(&meta).unwrap();
+        }
+        assert_eq!(blocks(&dir).unwrap().len(), limits.slots);
+        let session = Session::start_with_resume(&url, config, true).unwrap();
+        for (page, expected) in [(0, "header"), (1, "tracks"), (42685, "cues"), (8423, "frame")] {
+            let start = page * BLOCK;
+            let range = format!("bytes={start}-{}", start + expected.len() as u64 - 1);
+            let response = ureq::get(&session.url)
+                .config().timeout_global(Some(Duration::from_secs(1))).build()
+                .header("Range", &range).call().unwrap();
+            assert_eq!(response.into_body().read_to_string().unwrap(), expected, "page {page}");
+        }
+        drop(session);
+        drop(origin);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

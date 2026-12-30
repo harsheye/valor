@@ -227,6 +227,10 @@ pub(super) fn preference_change(command: &PlayerCommand) -> Option<PlayerCommand
             | SetMute { .. }
             | SetAudioDevice { .. }
             | SetEqualizer { .. }
+            | SetAudioEffects { .. }
+            | SetVideoEffects { .. }
+            | SetPictureControls { .. }
+            | SetSpeed { .. }
             | SetAudioBoostPreset { .. }
             | SetAudioDownmix { .. }
             | SetAudioDelay { .. }
@@ -239,14 +243,39 @@ impl SoundPreferences {
         self.apply_output(player, s);
         ui.eq_preset.clone_from(&s.player_eq_preset);
         ui.eq_bands = s.player_eq_bands;
+        ui.audio_effects = s.player_audio_effects.clone();
+        ui.video_effects = s.player_video_effects.clone();
+        ui.waveform_enabled = s.vlc_waveform_seekbar;
+        ui.sub_timeline_enabled = s.vlc_subtitle_timeline;
         ui.audio_boost_preset.clone_from(&s.audio_boost_preset);
         ui.audio_downmix.clone_from(&s.audio_downmix);
         ui.audio_delay_secs = s.audio_delay_secs;
+        let picture = &s.player_picture;
+        ui.picture_enabled = picture.enabled;
+        ui.picture_lighting = picture.lighting;
+        ui.picture_shadows = picture.shadows;
+        ui.picture_contrast = picture.contrast;
+        ui.picture_sharpness = picture.sharpness;
+        ui.picture_vibrance = picture.vibrance;
+        ui.picture_hue = picture.hue;
+        ui.picture_deband = picture.deband;
+        ui.picture_hdr_boost = picture.hdr_boost;
         let token = player.snapshot().read().token;
+        let picture_command = ui.picture_controls_command(&player.snapshot().read(), picture.enabled);
         for command in [
+            picture_command,
+            SetSpeed { token, speed: s.playback_speed.clamp(0.1, 4.) },
             SetEqualizer {
                 token,
                 bands_db: ui.eq_bands,
+            },
+            SetAudioEffects {
+                token,
+                effects: ui.audio_effects.clone(),
+            },
+            SetVideoEffects {
+                token,
+                effects: ui.video_effects.clone(),
             },
             SetAudioBoostPreset {
                 token,
@@ -305,9 +334,21 @@ impl SoundPreferences {
             }
             SetMute { muted, .. } => s.is_muted = muted,
             SetAudioDevice { device, .. } => s.audio_device = device,
+            SetSpeed { speed, .. } if speed.is_finite() => s.playback_speed = speed.clamp(0.1, 4.),
+            SetPictureControls { enabled, lighting, shadows, contrast, sharpness, vibrance, hue, deband, hdr_boost, .. } => {
+                s.player_picture = valor_core::settings::PictureSettings {
+                    enabled, lighting, shadows, contrast, sharpness, vibrance, hue, deband, hdr_boost,
+                };
+            }
             SetEqualizer { bands_db, .. } => {
                 s.player_eq_bands = bands_db;
                 s.player_eq_preset.clone_from(&ui.eq_preset);
+            }
+            SetAudioEffects { effects, .. } => {
+                s.player_audio_effects = effects;
+            }
+            SetVideoEffects { effects, .. } => {
+                s.player_video_effects = effects;
             }
             SetAudioBoostPreset { preset, .. } => s.audio_boost_preset = preset,
             SetAudioDownmix { mode, .. } => s.audio_downmix = mode,
@@ -383,6 +424,9 @@ fn sound_roundtrip_preserves_boosted_volume_mute_and_effects() {
             bands_db: [2.; 10],
         },
         SetAudioDelay { token, secs: -0.15 },
+        SetSpeed { token, speed: 1.5 },
+        SetPictureControls { token, enabled: true, lighting: 12, shadows: 0, contrast: 4,
+            sharpness: 0, vibrance: 0, hue: 0, deband: true, hdr_boost: 0 },
         SetAudioBoostPreset {
             token,
             preset: "night".into(),
@@ -391,11 +435,24 @@ fn sound_roundtrip_preserves_boosted_volume_mute_and_effects() {
             token,
             mode: "mono".into(),
         },
+        SetAudioEffects {
+            token,
+            effects: valor_core::settings::AudioEffectsSettings {
+                preamp_db: -3.5,
+                compressor_enabled: true,
+                spatializer_enabled: true,
+                widener_enabled: true,
+                ..Default::default()
+            },
+        },
     ] {
         sound.remember(preference_change(&command).unwrap(), &ui, &mut settings);
     }
     settings.save_to_path(&path).unwrap();
     let saved = Settings::load_from_path(path).unwrap();
+    assert_eq!(saved.playback_speed, 1.5);
+    assert_eq!(saved.player_picture.lighting, 12);
+    assert!(saved.player_picture.deband);
     assert_eq!(saved.volume, 1.37);
     assert!(saved.is_muted);
     assert_eq!(saved.audio_device, "test-output");
@@ -404,4 +461,8 @@ fn sound_roundtrip_preserves_boosted_volume_mute_and_effects() {
     assert_eq!(saved.audio_delay_secs, -0.15);
     assert_eq!(saved.audio_boost_preset, "night");
     assert_eq!(saved.audio_downmix, "mono");
+    assert_eq!(saved.player_audio_effects.preamp_db, -3.5);
+    assert!(saved.player_audio_effects.compressor_enabled);
+    assert!(saved.player_audio_effects.spatializer_enabled);
+    assert!(saved.player_audio_effects.widener_enabled);
 }

@@ -620,7 +620,6 @@ pub(crate) fn render_header(
     let show_aspect_toggle = !matches!(active_kind, NavTabKind::Playlists | NavTabKind::Videos);
     let is_filtered = has_active_filters(state);
     let count_text = match active_kind {
-        NavTabKind::Playlists => format!("{item_count} playlist{}", if item_count == 1 { "" } else { "s" }),
         _ if is_filtered => format!("{item_count} matching"),
         _ => format!("{item_count} title{}", if item_count == 1 { "" } else { "s" }),
     };
@@ -635,20 +634,24 @@ pub(crate) fn render_header(
                 row_rect.bottom(),
                 Stroke::new(1.0, tokens.divider),
             );
-            let title_rect = ui.painter().text(
-                row_rect.left_center(),
-                Align2::LEFT_CENTER,
-                active_kind.heading(),
-                FontId::proportional(28.0),
-                tokens.text_primary,
-            );
-            let count_rect = ui.painter().text(
-                pos2(title_rect.right() + 12.0, row_rect.center().y + 2.0),
-                Align2::LEFT_CENTER,
-                &count_text,
-                FontId::proportional(13.0),
-                tokens.text_secondary,
-            );
+            let count_rect = if active_kind == NavTabKind::Playlists {
+                Rect::from_center_size(row_rect.left_center(), Vec2::ZERO)
+            } else {
+                let title_rect = ui.painter().text(
+                    row_rect.left_center(),
+                    Align2::LEFT_CENTER,
+                    active_kind.heading(),
+                    FontId::proportional(28.0),
+                    tokens.text_primary,
+                );
+                ui.painter().text(
+                    pos2(title_rect.right() + 12.0, row_rect.center().y + 2.0),
+                    Align2::LEFT_CENTER,
+                    &count_text,
+                    FontId::proportional(13.0),
+                    tokens.text_secondary,
+                )
+            };
 
             let right_w = if show_aspect_toggle { 146.0 } else { 70.0 } + 8.0;
             let right_rect = Rect::from_min_max(
@@ -673,20 +676,22 @@ pub(crate) fn render_header(
             }
         } else {
             let (top_rect, _) = ui.allocate_exact_size(vec2(avail_w, 40.0), Sense::hover());
-            let title_rect = ui.painter().text(
-                top_rect.left_center(),
-                Align2::LEFT_CENTER,
-                active_kind.heading(),
-                FontId::proportional(24.0),
-                tokens.text_primary,
-            );
-            ui.painter().text(
-                pos2(title_rect.right() + 10.0, top_rect.center().y + 2.0),
-                Align2::LEFT_CENTER,
-                &count_text,
-                FontId::proportional(12.5),
-                tokens.text_secondary,
-            );
+            if active_kind != NavTabKind::Playlists {
+                let title_rect = ui.painter().text(
+                    top_rect.left_center(),
+                    Align2::LEFT_CENTER,
+                    active_kind.heading(),
+                    FontId::proportional(24.0),
+                    tokens.text_primary,
+                );
+                ui.painter().text(
+                    pos2(title_rect.right() + 10.0, top_rect.center().y + 2.0),
+                    Align2::LEFT_CENTER,
+                    &count_text,
+                    FontId::proportional(12.5),
+                    tokens.text_secondary,
+                );
+            }
             let right_w = if show_aspect_toggle { 154.0 } else { 74.0 } + 8.0;
             let right_rect = Rect::from_min_max(
                 pos2((top_rect.right() - right_w).max(top_rect.left() + 100.0), top_rect.top()),
@@ -728,6 +733,7 @@ pub(crate) fn render_netflix_movie_card(
     card_rect: Rect,
     art_h: f32,
     portrait: bool,
+    show_caption: bool,
     movie: &MovieCardViewModel,
     state: &mut ShellState,
     tokens: &ShellTokens,
@@ -837,61 +843,63 @@ pub(crate) fn render_netflix_movie_card(
         StrokeKind::Inside,
     );
 
-    // Clean caption below card
-    let title_font = FontId::proportional(13.5);
-    let title = truncate_text(ui, &movie.display_title, title_font.clone(), card_rect.width());
-    ui.painter().text(
-        pos2(card_rect.left(), art_rect.bottom() + 8.0),
-        Align2::LEFT_TOP,
-        title,
-        title_font,
-        if response.hovered() {
-            Color32::WHITE
-        } else {
-            tokens.text_primary
-        },
-    );
-
-    let mut meta_parts = Vec::new();
-    if let Some(rem) = movie.resume_pos_secs.filter(|&s| s > 0.0) {
-        let left = (movie.duration_secs - rem).max(0.0);
-        if left > 0.0 {
-            meta_parts.push(format!("{} left", format_duration_compact(left)));
-        }
-    } else if movie.is_watched {
-        meta_parts.push("Watched".into());
-    }
-    if let Some(y) = details
-        .and_then(|i| i.release_year.parse::<u32>().ok())
-        .or(movie.year)
-        .filter(|&y| y > 0)
-    {
-        meta_parts.push(y.to_string());
-    }
-    if movie.duration_secs > 60.0 {
-        meta_parts.push(format_duration_compact(movie.duration_secs));
-    }
-    if !meta_parts.is_empty() {
-        let meta_font = FontId::proportional(11.5);
-        let meta = truncate_text(
-            ui,
-            &meta_parts.join(" · "),
-            meta_font.clone(),
-            card_rect.width(),
-        );
+    if show_caption {
+        // Clean caption below card
+        let title_font = FontId::proportional(13.5);
+        let title = truncate_text(ui, &movie.display_title, title_font.clone(), card_rect.width());
         ui.painter().text(
-            pos2(card_rect.left(), art_rect.bottom() + 26.0),
+            pos2(card_rect.left(), art_rect.bottom() + 8.0),
             Align2::LEFT_TOP,
-            meta,
-            meta_font,
-            if movie.resume_pos_secs.is_some() {
-                Color32::from_rgb(225, 225, 232)
+            title,
+            title_font,
+            if response.hovered() {
+                Color32::WHITE
             } else {
-                TEXT_MUTED
+                tokens.text_primary
             },
         );
-    }
 
+        let mut meta_parts = Vec::new();
+        if let Some(rem) = movie.resume_pos_secs.filter(|&s| s > 0.0) {
+            let left = (movie.duration_secs - rem).max(0.0);
+            if left > 0.0 {
+                meta_parts.push(format!("{} left", format_duration_compact(left)));
+            }
+        } else if movie.is_watched {
+            meta_parts.push("Watched".into());
+        }
+        if let Some(y) = details
+            .and_then(|i| i.release_year.parse::<u32>().ok())
+            .or(movie.year)
+            .filter(|&y| y > 0)
+        {
+            meta_parts.push(y.to_string());
+        }
+        if movie.duration_secs > 60.0 {
+            meta_parts.push(format_duration_compact(movie.duration_secs));
+        }
+        if !meta_parts.is_empty() {
+            let meta_font = FontId::proportional(11.5);
+            let meta = truncate_text(
+                ui,
+                &meta_parts.join(" · "),
+                meta_font.clone(),
+                card_rect.width(),
+            );
+            ui.painter().text(
+                pos2(card_rect.left(), art_rect.bottom() + 26.0),
+                Align2::LEFT_TOP,
+                meta,
+                meta_font,
+                if movie.resume_pos_secs.is_some() {
+                    Color32::from_rgb(225, 225, 232)
+                } else {
+                    TEXT_MUTED
+                },
+            );
+        }
+
+    }
     if response.clicked() {
         if let Some(t) = tex.as_ref() {
             crate::motion::origin(ui.ctx(), visual, Some(t));
@@ -931,6 +939,7 @@ pub(crate) fn render_netflix_series_card(
     card_rect: Rect,
     art_h: f32,
     portrait: bool,
+    show_caption: bool,
     item: &SeriesCardViewModel,
     positions: &HashMap<String, PlaybackPosition>,
     state: &mut ShellState,
@@ -1060,38 +1069,40 @@ pub(crate) fn render_netflix_series_card(
         StrokeKind::Inside,
     );
 
-    // Clean caption below card
-    let title_font = FontId::proportional(13.5);
-    let title = truncate_text(ui, &item.title, title_font.clone(), card_rect.width());
-    ui.painter().text(
-        pos2(card_rect.left(), art_rect.bottom() + 8.0),
-        Align2::LEFT_TOP,
-        title,
-        title_font,
-        if response.hovered() {
-            Color32::WHITE
-        } else {
-            tokens.text_primary
-        },
-    );
-    let reserve = series_status(ui.painter(), pos2(card_rect.right(), art_rect.bottom()+34.), item);
-    let mut sub = format!("{} season{} · {} ep{}", item.season_count,
-        if item.season_count == 1 { "" } else { "s" }, item.episode_count,
-        if item.episode_count == 1 { "" } else { "s" });
-    let meta_font = FontId::proportional(11.5);
-    let available = (card_rect.width() - reserve).max(1.);
-    if ui.painter().layout_no_wrap(sub.clone(), meta_font.clone(), TEXT_MUTED).size().x > available {
-        sub = format!("{}S · {} eps", item.season_count, item.episode_count);
-    }
-    let sub = truncate_text(ui, &sub, meta_font.clone(), available);
-    ui.painter().text(
-        pos2(card_rect.left(), art_rect.bottom() + 26.0),
-        Align2::LEFT_TOP,
-        sub,
-        meta_font,
-        TEXT_MUTED,
-    );
+    if show_caption {
+        // Clean caption below card
+        let title_font = FontId::proportional(13.5);
+        let title = truncate_text(ui, &item.title, title_font.clone(), card_rect.width());
+        ui.painter().text(
+            pos2(card_rect.left(), art_rect.bottom() + 8.0),
+            Align2::LEFT_TOP,
+            title,
+            title_font,
+            if response.hovered() {
+                Color32::WHITE
+            } else {
+                tokens.text_primary
+            },
+        );
+        let reserve = series_status(ui.painter(), pos2(card_rect.right(), art_rect.bottom()+34.), item);
+        let mut sub = format!("{} season{} · {} ep{}", item.season_count,
+            if item.season_count == 1 { "" } else { "s" }, item.episode_count,
+            if item.episode_count == 1 { "" } else { "s" });
+        let meta_font = FontId::proportional(11.5);
+        let available = (card_rect.width() - reserve).max(1.);
+        if ui.painter().layout_no_wrap(sub.clone(), meta_font.clone(), TEXT_MUTED).size().x > available {
+            sub = format!("{}S · {} eps", item.season_count, item.episode_count);
+        }
+        let sub = truncate_text(ui, &sub, meta_font.clone(), available);
+        ui.painter().text(
+            pos2(card_rect.left(), art_rect.bottom() + 26.0),
+            Align2::LEFT_TOP,
+            sub,
+            meta_font,
+            TEXT_MUTED,
+        );
 
+    }
     if response.clicked() {
         if let Some(t) = tex.as_ref() {
             crate::motion::origin(ui.ctx(), visual, Some(t));
@@ -1370,6 +1381,58 @@ mod tests {
     use egui::{Event, PointerButton, RawInput};
     use std::collections::HashMap;
     use valor_core::models::MediaItem;
+
+    #[test]
+    fn playlist_back_sits_above_the_name_and_returns_to_grid() {
+        for width in [520., 1140.] {
+            let ctx = egui::Context::default();
+            let tokens = ShellTokens::from_skin_id("netflix");
+            let mut state = ShellState::new();
+            state.library_tab = LibraryTab::Playlists;
+            state.library_subview = LibrarySubView::Category;
+            state.selected_playlist_id = Some("test".into());
+            state.selected_nav = crate::shell_state::NavItem::Library;
+            state.playlists.push(valor_core::models::Collection {
+                id: "test".into(), name: "Weekend".into(), collection_type: "playlist".into(),
+                item_ids: vec![], current_index: 0, last_played_at: None, is_pinned: false,
+            });
+            let mut textures = LruTextureCache::new();
+            let mut pos = Pos2::ZERO;
+            for pressed in [None, Some(true), Some(false)] {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 480.))),
+                    ..Default::default()
+                };
+                input.events.push(egui::Event::PointerMoved(pos));
+                if let Some(pressed) = pressed {
+                    input.events.push(egui::Event::PointerButton {
+                        pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+                    });
+                }
+                let mut out = ctx.run_ui(input, |ui| {
+                    render_header(ui, &mut state, &tokens, 20., 1, &mut ShellAction::None);
+                    crate::playlists_tab::render_playlists_view(ui, &mut state, &[], &tokens,
+                        &mut textures, &mut ShellAction::None);
+                });
+                out.textures_delta.clear();
+                assert!(!out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                    if matches!(t.galley.text(), "1 playlist" | "PLAYLIST"))));
+                if pressed.is_none() {
+                    let label = |name: &str| out.shapes.iter().find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.text() == name && t.pos.y > 85. =>
+                            Some(Rect::from_min_size(t.pos, t.galley.size())),
+                        _ => None,
+                    }).unwrap();
+                    let back = label("Playlists");
+                    let name = label("Weekend");
+                    assert!(back.bottom() < name.top() && (back.left() - name.left()).abs() < 32.);
+                    pos = back.center();
+                }
+            }
+            assert!(state.selected_playlist_id.is_none());
+            assert_eq!(state.library_tab, LibraryTab::Playlists);
+        }
+    }
 
     fn sample_movie(id: &str, title: &str, height: u32, hdr: bool) -> MediaItem {
         let now = Utc::now();

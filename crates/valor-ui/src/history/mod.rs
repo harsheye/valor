@@ -8,6 +8,7 @@
 //!
 //! The shell dispatches between the two on `settings.skin_id`.
 
+mod vlc;
 pub mod data;
 pub mod heatmap;
 pub mod heatmap_classic;
@@ -20,7 +21,7 @@ pub use netflix::BookmarkRequest;
 
 use crate::cnx_theme::{font_outfit_medium, font_outfit_regular, font_outfit_semibold};
 use crate::history::data::{
-    build_history_snapshot, format_duration_short, DayGroup, HistoryItem, HistoryState,
+    format_duration_short, DayGroup, HistoryItem, HistoryState,
 };
 use crate::history::heatmap_classic::{heatmap_card_height, render_heatmap_card, HeatmapOutcome};
 use crate::history::row_classic::{measure_row_height, render_history_row, RowOutcome};
@@ -121,6 +122,8 @@ pub struct HistoryUiState {
     pub debug: DebugOverlayState,
     pub cached_snapshot: Option<Arc<HistoryState>>,
     pub cached_revision: u64,
+    pub durations: std::collections::HashMap<String,u32>,
+    pub duration_revision: Option<(u64,usize)>,
     pub cached_key: (usize, usize, i32, bool, usize, usize, usize),
     // new redesign state
     pub media_filter: MediaFilter,
@@ -211,7 +214,7 @@ pub fn render_history_page(
     );
     if state.history_ui.cached_snapshot.is_none() || state.history_ui.cached_key != cache_key || state.history_ui.cached_revision != state.data_revision {
         state.history_ui.cached_revision = state.data_revision;
-        let snap = build_history_snapshot(
+        let snap = data::snapshot_with_durations(
             sessions,
             items,
             &state.tmdb_series_cache,
@@ -221,18 +224,22 @@ pub fn render_history_page(
             &state.history_ui.removed_session_ids,
             selected_year,
             trakt_connected,
+            &state.history_ui.durations,
         );
         state.history_ui.cached_snapshot = Some(snap);
         state.history_ui.cached_key = cache_key;
     }
     let snapshot = state.history_ui.cached_snapshot.clone().unwrap();
 
-    let pad_top = 26.0 * scale;
+    let vlc = state.settings.skin_id == "vlc";
+    if vlc { outer_ui.painter().rect_filled(available, 0, crate::skins::vlc::palette(outer_ui).tokens.bg_b1); }
+    let pad_top = if vlc { 0. } else { 26.0 * scale };
     let pad_bottom = 60.0 * scale;
     let col_w = (available.width() - layout.content_pad_x * 2.0)
         .min(layout.inner_max_w)
         .max(200.0 * scale);
-    let side_pad = ((available.width() - col_w) * 0.5).max(layout.content_pad_x);
+    let col_w = if vlc { (available.width()-64.).max(200.) } else { col_w };
+    let side_pad = if vlc { 32. } else { ((available.width() - col_w) * 0.5).max(layout.content_pad_x) };
 
     let mut scroll_ui = outer_ui.new_child(egui::UiBuilder::new().max_rect(available));
     scroll_ui.shrink_clip_rect(available);
@@ -257,6 +264,8 @@ pub fn render_history_page(
                     |ui| {
                         ui.set_width(col_w);
 
+                        let vlc = state.settings.skin_id == "vlc";
+                        if !vlc {
                         let hm_h = heatmap_card_height(scale);
                         let (_, hm_rect) = ui.allocate_space(vec2(col_w, hm_h));
                         state.history_ui.debug.track("heatmap_card", hm_rect);
@@ -284,9 +293,10 @@ pub fn render_history_page(
                             HeatmapOutcome::None => {}
                         }
 
-                        ui.add_space(30.0 * scale);
+                        }
+                        if !vlc {ui.add_space(30.0 * scale); }
                         let (d_rect, c_rect) =
-                            render_watch_toolbar(ui, state, col_w, &layout, scale);
+                            if vlc {vlc::header(ui,state,col_w)} else {render_watch_toolbar(ui, state, col_w, &layout, scale)};
                         date_btn_rect = Some(d_rect);
                         clear_btn_rect = Some(c_rect);
                         ui.add_space(18.0 * scale);
@@ -331,7 +341,9 @@ pub fn render_history_page(
                             })
                             .collect();
 
-                        if filtered_groups.is_empty() {
+                        if vlc && !filtered_groups.is_empty() {
+                            action=vlc::timeline(ui,col_w,&filtered_groups,state,_textures);
+                        } else if filtered_groups.is_empty() {
                             let empty_msg = match state.history_filter {
                                 HistoryFilterPill::Finished => {
                                     "Nothing finished yet. Keep watching to the credits."
@@ -415,8 +427,7 @@ pub fn render_history_page(
                                                 &mut item_ui,
                                                 r,
                                                 item,
-                                                &state.live_temp_links,
-                                                &state.saved_torrent_links,
+                                                state,
                                                 trakt_connected,
                                                 state.history_ui.trakt.pending.contains(&item.fingerprint),
                                                 layout.show_progress_col,
@@ -446,6 +457,7 @@ pub fn render_history_page(
                                                         session_id,
                                                     );
                                                 }
+                                                RowOutcome::OpenSource(url) => action = ShellAction::OpenHistorySource(url),
                                                 RowOutcome::OpenFolder {
                                                     file_path,
                                                     folder_str,
@@ -508,17 +520,23 @@ pub fn render_history_page(
     }
     if state.history_ui.clear_confirm_open {
         if let Some(c_rect) = clear_btn_rect {
-            if let Some(clear_act) =
+            let clear_act = if vlc {
+                vlc::clear_confirm(outer_ui, state, c_rect, available)
+            } else {
                 render_clear_confirm_popover(outer_ui, state, c_rect, available, scale)
-            {
+            };
+            if let Some(clear_act) = clear_act {
                 action = clear_act;
             }
         }
     }
 
-    if let ToastOutcome::Undo(session_id) =
+    let toast_outcome = if vlc {
+        vlc::show_toast(outer_ui, available, &mut state.history_ui.toast)
+    } else {
         Toast::show(outer_ui, available, &mut state.history_ui.toast, scale)
-    {
+    };
+    if let ToastOutcome::Undo(session_id) = toast_outcome {
         state.history_ui.removed_session_ids.remove(&session_id);
         action = ShellAction::UndoDeleteHistorySession(session_id);
     }
@@ -804,7 +822,25 @@ fn render_date_picker_popover(
         .fixed_pos(pos)
         .show(ui.ctx(), |ui| {
             let (r, _) = ui.allocate_exact_size(vec2(cal_w, cal_h), Sense::hover());
-            Popover::paint_frame(ui, r, scale);
+            let is_vlc = state.settings.skin_id == "vlc";
+            let vlc_tk = is_vlc.then(|| crate::skins::vlc::palette(ui).tokens);
+            if let Some(tk) = vlc_tk {
+                ui.painter().rect(
+                    r,
+                    8,
+                    tk.bg_a3,
+                    Stroke::new(1., tk.divider_bright),
+                    egui::StrokeKind::Inside,
+                );
+            } else {
+                Popover::paint_frame(ui, r, scale);
+            }
+            let text_main = vlc_tk.map(|t| t.fg_1).unwrap_or(tokens::TEXT);
+            let text_2 = vlc_tk.map(|t| t.fg_a2).unwrap_or(tokens::TEXT_2);
+            let text_3 = vlc_tk.map(|t| t.fg_a3).unwrap_or(tokens::TEXT_3);
+            let accent = vlc_tk.map(|t| t.accent_main).unwrap_or(tokens::ACCENT);
+            let accent_bg = vlc_tk.map(|t| t.bg_a1).unwrap_or(tokens::ACCENT_TINT);
+            let hover_bg = vlc_tk.map(|t| t.bg_a4).unwrap_or(tokens::CARD_HOVER);
 
             let pad = 12.0 * scale;
             let first = NaiveDate::from_ymd_opt(cal_year, cal_month, 1).unwrap_or(today);
@@ -830,13 +866,13 @@ fn render_date_picker_popover(
                 ui.ctx(),
                 &first.format("%B %Y").to_string(),
                 font_outfit_semibold(13.0 * scale),
-                tokens::TEXT,
+                text_main,
                 160.0 * scale,
             );
             ui.painter().galley(
                 pos2(r.center().x - gm.size().x * 0.5, prev_r.center().y - gm.size().y * 0.5),
                 gm,
-                tokens::TEXT,
+                text_main,
             );
 
             let cell_sz = 32.0 * scale;
@@ -844,7 +880,7 @@ fn render_date_picker_popover(
             let start_x = r.min.x + pad;
             for (ci, wd) in ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"].iter().enumerate() {
                 let cr = Rect::from_min_size(pos2(start_x + ci as f32 * (cell_sz + 2.0), start_y), vec2(cell_sz, 18.0 * scale));
-                ui.painter().text(cr.center(), Align2::CENTER_CENTER, *wd, font_outfit_regular(11.0 * scale), tokens::TEXT_3);
+                ui.painter().text(cr.center(), Align2::CENTER_CENTER, *wd, font_outfit_regular(11.0 * scale), text_3);
             }
 
             let start_offset = first.weekday().num_days_from_sunday() as i64;
@@ -873,11 +909,11 @@ fn render_date_picker_popover(
                 let is_sel = state.history_selected_day == Some(d);
                 let has_data = snapshot.heatmap_counts.get(&d).copied().unwrap_or(0) > 0;
                 let bg = if is_sel {
-                    tokens::ACCENT
+                    accent
                 } else if resp.hovered() {
-                    tokens::CARD_HOVER
+                    hover_bg
                 } else if has_data {
-                    tokens::ACCENT_TINT
+                    accent_bg
                 } else {
                     Color32::TRANSPARENT
                 };
@@ -885,11 +921,11 @@ fn render_date_picker_popover(
                     ui.painter().rect_filled(cr, CornerRadius::same(6), bg);
                 }
                 let fg = if is_sel {
-                    tokens::ACCENT_ON_FILL
+                    Color32::WHITE
                 } else if has_data {
-                    tokens::ACCENT
+                    accent
                 } else {
-                    tokens::TEXT_2
+                    text_2
                 };
                 ui.painter().text(cr.center(), Align2::CENTER_CENTER, day_num.to_string(), font_outfit_regular(12.0 * scale), fg);
                 if resp.clicked() {
@@ -1013,4 +1049,50 @@ fn history_layout_scales_at_each_breakpoint() {
             assert!(layout.inner_max_w <= 980. * scale);
         }
     }
+}
+
+// Keep playback URLs separate from browser destinations. ZIP and torrent
+// playback uses a local proxy, while the original source can be multi-part.
+fn source_links(ui: &mut Ui, state: &ShellState, item: &HistoryItem, rect: Rect, color: egui::Color32) -> Option<String> {
+    let fp = &item.fingerprint;
+    let now = chrono::Utc::now().timestamp();
+    let source = state.history_zip_links.get(fp).map(|s| s.as_str())
+        .or_else(|| state.saved_torrent_links.get(fp).map(String::as_str))
+        .or_else(|| state.live_temp_links.get(fp).filter(|(_, expiry)| expiry.is_none_or(|t| t > now)).map(|(url, _)|url.as_str()))
+        .unwrap_or_else(|| if valor_core::network_history::is_network(fp) { fp.as_str() }
+            else { item.file_path.to_str().unwrap_or_default() });
+    let links: Vec<_> = source.lines().map(str::trim).filter_map(|raw| {
+        let info = crate::media_stats::inspect_url(raw);
+        if !matches!(info.scheme.as_str(), "http" | "https") || info.host.is_empty()
+            || raw.contains("/valor-zip/") || raw.contains("/valor-torrent/")
+            || raw.split('/').nth(2).is_some_and(|host| host.contains('@')) { return None; }
+        Some((raw, info.host, info.sanitized_url))
+    }).collect();
+    if links.is_empty() || rect.width() < 20. { return None; }
+    let width = rect.width() / links.len() as f32;
+    for (i, (url, host, label)) in links.iter().enumerate() {
+        let short_label = if width < 100. || host.is_empty() {
+            format!("Link {}", i + 1)
+        } else if links.len() > 1 {
+            format!("{host} ({})", i + 1)
+        } else {
+            host.clone()
+        };
+        let icon_sz = 12.0;
+        let icon_gap = 5.0;
+        let text_max_w = (width - icon_sz - icon_gap - 6.).max(1.);
+        let g = data::elide_right(ui.ctx(), &short_label, egui::FontId::proportional(12.), color, text_max_w);
+        let total_w = icon_sz + icon_gap + g.size().x;
+        let r = Rect::from_min_size(rect.min + vec2(width * i as f32, 0.), vec2(total_w, rect.height()));
+        let icon_r = Rect::from_center_size(pos2(r.left() + icon_sz * 0.5, r.center().y), vec2(icon_sz, icon_sz));
+        crate::icons::paint_asset(ui.painter(), icon_r, "settings.external", color);
+        ui.painter().galley(pos2(r.left() + icon_sz + icon_gap, r.center().y - g.size().y / 2.), g, color);
+        if ui.interact(r, ui.scope_id().with(("source", &item.session_id, i)), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(label)
+            .clicked() {
+            return Some((*url).to_owned());
+        }
+    }
+    None
 }

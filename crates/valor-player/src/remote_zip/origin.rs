@@ -8,6 +8,8 @@ use std::{
 use tokio::runtime::Runtime;
 
 pub(super) struct ProbeResponse {
+    pub live: Option<ureq::http::Response<ureq::Body>>,
+    pub length: Option<u64>,
     pub status: u16,
     pub final_url: String,
     pub content_range: Option<String>,
@@ -27,6 +29,12 @@ pub(super) fn probe_range(
     fallback_200_bytes: usize,
     stop: Option<&tokio_util::sync::CancellationToken>,
 ) -> std::result::Result<ProbeResponse, &'static str> {
+    probe_events(url, range, max_bytes, read_only_if_206, fallback_200_bytes, stop, None)
+}
+
+pub(super) fn probe_events(url: &str, range: &str, max_bytes: usize, read_only_if_206: bool,
+    fallback_200_bytes: usize, stop: Option<&tokio_util::sync::CancellationToken>,
+    events: Option<super::Notify>) -> Result<ProbeResponse> {
     let client = client()?;
     let req = client
         .get(url)
@@ -37,11 +45,12 @@ pub(super) fn probe_range(
     probe.stopped = stop.clone();
     let permit = probe.acquire(None)?;
     let (tx, rx) = crossbeam_channel::bounded(1);
+    let live = range == "bytes=0-";
     runtime()?.spawn(async move {
         let result = tokio::select! {
             biased;
             _ = stop.cancelled() => Err(CANCELLED),
-            result = run_probe(req, max_bytes, read_only_if_206, fallback_200_bytes) => result,
+            result = run_probe(req, max_bytes, read_only_if_206, fallback_200_bytes, live, events) => result,
         };
         drop(permit);
         let _ = tx.send(result);
@@ -54,12 +63,15 @@ async fn run_probe(
     max_bytes: usize,
     read_only_if_206: bool,
     fallback_200_bytes: usize,
+    live: bool,
+    events: Option<super::Notify>,
 ) -> Result<ProbeResponse> {
     let mut response = tokio::time::timeout(Duration::from_secs(15), req.send())
         .await
         .map_err(|_| RANGE)?
         .map_err(|_| RANGE)?;
     let status = response.status().as_u16();
+    tracing::info!(status, "remote headers");
     let final_url = response.url().to_string();
     let header = |name: &str| {
         response
@@ -74,7 +86,17 @@ async fn run_probe(
     let content_type = header("content-type");
     let etag = header("etag");
     let last_modified = header("last-modified");
-    let cap = if status == 206 {
+    let length = header("content-length").and_then(|s| s.parse().ok());
+    let live = live && matches!(status, 200 | 206);
+    if let Some(send) = events.filter(|_| live) {
+        let range = content_range.as_deref().and_then(super::parse_prefix_range)
+            .filter(|&(end, total)| status == 206 && end < total && length.is_none_or(|n| n == end + 1));
+        send(super::PreviewEvent::Headers(range.map(|(_, size)| size).or(length), content_type.clone(), range.is_some()));
+        if let Some(name) = content_disposition.as_deref().and_then(crate::service::parse_content_disposition) {
+            send(super::PreviewEvent::Name(name));
+        }
+    }
+    let cap = if live || status == 206 {
         max_bytes
     } else if status == 403
         || (status == 200
@@ -84,7 +106,10 @@ async fn run_probe(
             }))
     {
         2048
-    } else if status == 200 && !read_only_if_206 {
+    } else if status == 200 && !read_only_if_206 && !content_type.as_deref().is_some_and(|mime| {
+        let mime = mime.to_ascii_lowercase();
+        mime.starts_with("video/") || mime.starts_with("audio/")
+    }) {
         fallback_200_bytes
     } else {
         0
@@ -97,10 +122,15 @@ async fn run_probe(
             Ok(Err(_)) | Err(_) if status == 403 => break,
             Ok(Err(_)) | Err(_) => return Err(RANGE),
         };
-        let take = chunk.len().min(cap - body.len());
+        let take = if live { chunk.len() } else { chunk.len().min(cap - body.len()) };
+        if body.is_empty() && take > 0 {
+            tracing::info!("remote first byte");
+        }
         body.extend_from_slice(&chunk[..take]);
     }
+    let live = live.then(|| buffered_response(response, body.clone()));
     Ok(ProbeResponse {
+        live, length,
         status,
         final_url,
         content_range,
@@ -111,6 +141,51 @@ async fn run_probe(
         last_modified,
         body,
     })
+}
+
+struct PreviewReader {
+    current: std::io::Cursor<Vec<u8>>,
+    chunks: tokio::sync::mpsc::Receiver<Vec<u8>>,
+}
+
+impl std::io::Read for PreviewReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            let n = self.current.read(out)?;
+            if n > 0 || out.is_empty() { return Ok(n); }
+            let Some(chunk) = self.chunks.blocking_recv() else { return Ok(0) };
+            self.current = std::io::Cursor::new(chunk);
+        }
+    }
+}
+
+fn buffered_response(mut response: reqwest::Response, first: Vec<u8>) -> ureq::http::Response<ureq::Body> {
+    // Backpressure keeps at most 32 queued blocks of 32 KiB per preview.
+    let (tx, chunks) = tokio::sync::mpsc::channel(32);
+    let available = Arc::new(std::sync::atomic::AtomicUsize::new(first.len()));
+    let reader = PreviewReader { current: std::io::Cursor::new(first), chunks };
+    let mut result = ureq::http::Response::new(ureq::Body::builder().reader(reader));
+    result.extensions_mut().insert(available.clone());
+    *result.status_mut() = response.status();
+    *result.headers_mut() = response.headers().clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = tx.closed() => break,
+                next = tokio::time::timeout(Duration::from_secs(15), response.chunk()) => {
+                    match next {
+                        Ok(Ok(Some(chunk))) => for block in chunk.chunks(32768) {
+                            if tx.send(block.to_vec()).await.is_err() { return; }
+                            available.fetch_add(block.len(), std::sync::atomic::Ordering::Release);
+                        },
+                        Ok(Ok(None)) => break,
+                        _ => { tracing::warn!("preview stream stalled or disconnected"); break; }
+                    }
+                }
+            }
+        }
+    });
+    result
 }
 
 pub(super) fn client() -> Result<reqwest::Client> {

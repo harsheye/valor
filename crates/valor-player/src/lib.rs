@@ -441,6 +441,18 @@ pub enum PlayerCommand {
         token: u64,
         bands_db: [f32; 10],
     },
+    SetAudioEffects {
+        token: u64,
+        effects: valor_core::settings::AudioEffectsSettings,
+    },
+    SetVideoEffects {
+        token: u64,
+        effects: valor_core::settings::VideoEffectsSettings,
+    },
+    SetPlayDirection {
+        token: u64,
+        backward: bool,
+    },
     SetHdrToneMapping {
         token: u64,
         enabled: bool,

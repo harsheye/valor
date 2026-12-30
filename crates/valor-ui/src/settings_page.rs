@@ -1,4 +1,6 @@
+mod chrome;
 pub(crate) mod downloader;
+mod vlc;
 use egui::{
     pos2, vec2, Align, Align2, Color32, ColorImage, CornerRadius, CursorIcon, FontFamily, FontId,
     Frame, Id, Key, Layout, Mesh, Rect, Response, RichText, Sense, Shape, Stroke, StrokeKind,
@@ -195,6 +197,9 @@ pub(crate) fn appearance(
     state: &mut ShellState,
     tokens: &ShellTokens,
 ) -> Option<ShellAction> {
+    if state.settings.skin_id.eq_ignore_ascii_case("vlc") {
+        return vlc::appearance_with_icons(ui, state, tokens, None);
+    }
     appearance_with_icons(ui, state, tokens, None)
 }
 
@@ -328,6 +333,9 @@ pub fn render(
     tokens: &ShellTokens,
     icons: &IconRegistry,
 ) -> ShellAction {
+    if state.settings.skin_id.eq_ignore_ascii_case("vlc") {
+        return vlc::render(ui, state, tokens, icons);
+    }
     let window_rect = ui.max_rect();
     crate::cnx_theme::install_cnx_fonts(ui.ctx());
 
@@ -375,7 +383,7 @@ pub fn render(
     }
 
     let mut page_tokens = tokens.clone();
-    if matches!(state.settings.skin_id.as_str(), "netflix" | "vlc") {
+    if state.settings.skin_id == "netflix" {
         page_tokens.content_surface = Color32::from_rgb(13, 13, 15);
         page_tokens.card_fill = Color32::from_rgb(22, 22, 26);
         page_tokens.field_fill = Color32::from_rgb(20, 20, 24);
@@ -592,18 +600,18 @@ pub fn render(
 
 // Keep the index free of credentials, paths and other user data.
 const SEARCH_TERMS: [&str; 9] = [
-    "Always on top|Skip step|Play next episode|Skip intros|Skip outros|Resume playback|Media keys|Confirm quit|Queue end repeat|Keyboard shortcuts|Downloader tester adaptive conservative speed test|Network cache RAM disk retention torrent",
-    "HDR tone mapping|Hardware decode decoder|Timeline previews|Ambient glow|Display output",
+    "Keep window above other windows|Always on top|Subtitle timeline|Waveform seekbar|Statistics overlay|Default audio track language|Default subtitle language|Skip step|Play next episode|Skip intros|Skip outros|Resume playback|Media keys|Confirm quit|Queue end repeat|Keyboard shortcuts|Downloader tester adaptive conservative speed test|Network cache RAM disk retention torrent",
+    "Video defaults|HDR tone mapping|Hardware decode decoder|Timeline previews|Ambient glow|Display output",
     "Equalizer EQ preset|Boost|Output device|Default volume|Start muted|Preferred audio language",
     "Show subtitles|Preferred subtitle language|Font|Text size|Text color colour|Backdrop",
     "Cast to device and media server|Resolution height|Bitrate|Encoder transcoding|HDR conversion|Force stereo|Normalize volume|Stream or burn subtitles",
     "Watched folders add remove open|Folder Scans rescan|Exclude folders restore exclusions",
     "TMDB|OMDb|Trakt scrobble ratings|Discord|OpenSubtitles hash auto download|IntroDB|TheIntroDB|Player lyrics|Check connections",
-    "Appearance theme skin import reset|Accent color colour picker|Text size|Watch history privacy|Playback progress|About Valor version updates|What’s new release notes|Replay tour|Quit Valor|Default apps",
+    "Start in compact mode|Show the file name in the title bar|Show controls in fullscreen|Reduce motion|Appearance theme skin import reset|Accent color colour picker|Text size|Watch history privacy|Playback progress|About Valor version updates|What’s new release notes|Replay tour|Quit Valor|Default apps",
     "Local network discovery firewall|Scan devices casting|Launch at login startup sign in|Run in background|Files watched folders removable drives",
 ];
 
-fn search_matches(query: &str) -> Vec<(usize, &'static str)> {
+pub(crate) fn search_matches(query: &str) -> Vec<(usize, &'static str)> {
     let query = query.trim().to_lowercase().replace('\'', "’");
     if query.is_empty() {
         return Vec::new();
@@ -5382,6 +5390,34 @@ mod tests {
                     _ => None,
                 }).unwrap();
                 assert!((title.y - icon.y).abs() <= 1., "{width} {tab}: {title:?} {icon:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_vlc_uses_playback_preferences_when_switching_themes() {
+        let ctx = egui::Context::default();
+        let icons = IconRegistry::new();
+        let mut state = ShellState::new();
+        state.settings_reduce_motion = true;
+        state.open_settings();
+        for skin in ["vlc", "netflix", "oled-black", "amber-dark", "cnx", "vlc"] {
+            state.settings.skin_id = skin.into();
+            let tokens = ShellTokens::from_skin_id(skin);
+            let renderer = ShellRenderer::new(&tokens, &icons);
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1280., 930.))),
+                ..Default::default()
+            }, |ui| {
+                renderer.show(ui, &mut state, 0, 0);
+            });
+            out.textures_delta.clear();
+            let has = |label: &str| out.shapes.iter().any(|s| {
+                matches!(&s.shape, Shape::Text(t) if t.galley.text() == label)
+            });
+            assert_eq!(has("Playback Preferences"), skin == "vlc", "{skin}");
+            if skin != "vlc" {
+                assert!(has("Settings") && has("Reset playback"), "{skin}");
             }
         }
     }

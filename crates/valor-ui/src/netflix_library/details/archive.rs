@@ -6,6 +6,8 @@ pub struct Archive {
     pub(super) entries: Vec<(usize, MediaItem)>,
     pub(super) series: Vec<SeriesCardViewModel>,
     positions: Positions,
+    initial_positions: Positions,
+    history_revision: Option<u64>,
 }
 
 pub enum ArchiveAction {
@@ -28,6 +30,12 @@ impl Archive {
         self.selection.as_ref()
     }
 
+    pub fn selected_movie(&self) -> Option<&MediaItem> {
+        let selection = self.selection.as_ref()?;
+        if selection.series.is_some() { return None; }
+        self.entries.iter().find(|(_, item)| item.fingerprint == selection.fp).map(|(_, item)| item)
+    }
+
     pub fn selected_series(&self) -> Option<&SeriesCardViewModel> {
         let key = self.selection.as_ref()?.series.as_ref()?;
         self.series.iter().find(|s| &s.series_key == key)
@@ -45,7 +53,9 @@ impl Archive {
             selection: None,
             entries,
             series,
+            initial_positions: positions.clone(),
             positions,
+            history_revision: None,
         };
         archive.selection = Some(archive.select(first));
         Some(archive)
@@ -67,6 +77,74 @@ impl Archive {
         )
     }
 
+    // A freshly inspected file may not be in the library when its TMDB
+    // match arrives. Resolve history again without changing its playback path.
+    fn refresh_history(&mut self, state: &ShellState, positions: &Positions) {
+        if self.history_revision == Some(state.data_revision) {
+            return;
+        }
+        self.history_revision = Some(state.data_revision);
+        let key = |item: &MediaItem| {
+            let fp = &item.fingerprint;
+            let details = state.tmdb_library_details.get(fp);
+            if item.episode_number == Some(0)
+                || (item.episode_number.is_none()
+                    && (item.series_id.is_some() || details.is_some_and(|d| d.media_type == "tv")))
+            {
+                return None;
+            }
+            let id = state
+                .media_telemetry
+                .get(fp)
+                .and_then(|t| t.tmdb_id)
+                .or_else(|| details.map(|d| d.tmdb_id))
+                .or_else(|| item.peer_metadata.and_then(|m| m.tmdb_id))
+                .filter(|&id| id > 0)?;
+            Some(crate::media_stats::canonical_media_key(item, Some(id)))
+        };
+        let mut latest = HashMap::new();
+        let mut record = |key: String, pos: &PlaybackPosition| {
+            let current = latest.entry(key).or_insert_with(|| pos.clone());
+            if pos.updated_at > current.updated_at {
+                *current = pos.clone();
+            }
+        };
+        for (fp, source) in &state.library_cache.source_key_by_fp {
+            if let Some(pos) = positions.get(fp) {
+                record(source.clone(), pos);
+            }
+        }
+        for remote in &state.all_remote_items {
+            if let Some(pos) = positions.get(&remote.fingerprint) {
+                if let Some(source) = key(&remote.media_item()) {
+                    record(source, pos);
+                }
+            }
+        }
+        let mut resolved = self.initial_positions.clone();
+        for (_, item) in &self.entries {
+            let fp = &item.fingerprint;
+            let sibling = key(item).and_then(|k| latest.get(&k));
+            for pos in positions.get(fp).into_iter().chain(sibling) {
+                if resolved
+                    .get(fp)
+                    .is_none_or(|old| pos.updated_at > old.updated_at)
+                {
+                    resolved.insert(fp.clone(), pos.clone());
+                }
+            }
+        }
+        if resolved != self.positions {
+            self.positions = resolved;
+            let items: Vec<_> = self.entries.iter().map(|(_, m)| m.clone()).collect();
+            self.series = crate::view_models::build_series_card_view_models(
+                &items,
+                &self.positions,
+                &HashMap::new(),
+            );
+        }
+    }
+
     pub fn show(
         &mut self,
         ctx: &Context,
@@ -75,6 +153,7 @@ impl Archive {
         cache: &mut LruTextureCache,
         remember: &mut bool,
     ) -> ArchiveAction {
+        self.refresh_history(state, positions);
         let Some(selection) = self.selection.take() else {
             return ArchiveAction::Close;
         };
@@ -119,23 +198,68 @@ impl Archive {
 
 impl Controls<'_> {
     pub(super) fn menu(&mut self, ui: &mut Ui, title: &str) {
-        crate::media_pages::detail_popup(ui).show(|ui| {
-            crate::more::begin(ui, 224., 112.);
-            if crate::more::row(ui, "search", "Change match") {
-                self.action = ArchiveAction::ChangeMatch(title.to_owned());
-                ui.close();
-            }
-            let add = if self
-                .archive
-                .entries
-                .iter()
-                .any(|(_, m)| m.fingerprint.starts_with("zip-"))
-            {
-                "Add part"
-            } else {
-                "Add link"
+        let is_vlc = crate::icons::Icon::is_vlc(ui.ctx());
+        let is_zip = self
+            .archive
+            .entries
+            .iter()
+            .any(|(_, m)| m.fingerprint.starts_with("zip-"));
+        let add_label = if is_zip { "Add part" } else { "Add link" };
+        if is_vlc {
+            let tk = crate::skins::vlc::palette(ui).tokens;
+            let btn = |ui: &mut Ui, w: f32, icon: Option<&str>, label: &str| {
+                let (rect, resp) = ui.allocate_exact_size(vec2(w, 40.), Sense::click());
+                let bg = if resp.hovered() { tk.bg_a1 } else { tk.bg_b2 };
+                ui.painter().rect(
+                    rect,
+                    4,
+                    bg,
+                    Stroke::new(1., tk.divider_bright),
+                    egui::StrokeKind::Inside,
+                );
+                let fg = if resp.hovered() { tk.fg_1 } else { tk.fg_a2 };
+                let font = crate::skins::vlc::fonts::inter_regular(13.5);
+                let g = ui.painter().layout_no_wrap(label.to_owned(), font, fg);
+                let iw = if icon.is_some() { 22. } else { 0. };
+                let mut x = rect.center().x - (iw + g.size().x) * 0.5;
+                if let Some(name) = icon {
+                    crate::skins::vlc::icons::draw_svg_icon(
+                        ui.painter(),
+                        egui::pos2(x + 8., rect.center().y),
+                        16.,
+                        fg,
+                        name,
+                    );
+                    x += 22.;
+                }
+                ui.painter().galley(egui::pos2(x, rect.center().y - g.size().y * 0.5), g, fg);
+                resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
             };
-            if crate::more::row(ui, "plus", add) {
+            if is_zip && btn(ui, 108., Some("add"), add_label) {
+                self.action = ArchiveAction::AddPart;
+            }
+            let change = if ui.available_width() >= 164. {
+                btn(ui, 118., None, "Change match")
+            } else {
+                crate::media_pages::vlc_detail_action(ui, "search", "Change match", false).clicked()
+            };
+            if change {
+                self.action = ArchiveAction::ChangeMatch(title.to_owned());
+            }
+        } else {
+            let change = if ui.available_width() >= 164. {
+                ui.add_sized([112., 36.], Button::new("Change match").corner_radius(18)).clicked()
+            } else {
+                circle_action_button(ui, ui.scope_id().with("change-match"), "search",
+                    "Change match", false, Color32::WHITE)
+            };
+            if change {
+                self.action = ArchiveAction::ChangeMatch(title.to_owned());
+            }
+        }
+        crate::media_pages::detail_popup(ui).show(|ui| {
+            crate::more::begin(ui, 224., 80.);
+            if crate::more::row(ui, "plus", add_label) {
                 self.action = ArchiveAction::AddPart;
                 ui.close();
             }

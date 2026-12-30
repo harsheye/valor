@@ -44,7 +44,7 @@ pub struct Archive {
     pub entries: Vec<Entry>,
     starts: parking_lot::Mutex<std::collections::HashMap<u64, u64>>,
 }
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Entry {
     pub part: usize,
     pub name: String,
@@ -101,12 +101,16 @@ impl Archive {
     }
     fn list(&mut self, suffix: Option<Vec<u8>>) -> Result<()> {
         let n = self.len.min(65633 + MAX_PADDING as u64);
-        let tail = match suffix { Some(bytes) => bytes, None => self.fetch(self.len - n, n)? };
+        let tail = match suffix {
+            Some(bytes) if bytes.len() as u64 == n || directory_footer(&bytes).is_ok() => bytes,
+            _ => self.fetch(self.len - n, n)?,
+        };
+        let tail_start = self.len.checked_sub(tail.len() as u64).ok_or(BAD)?;
         // Small directories and the ZIP64 record often fit in the suffix
         // already fetched. Avoid another round trip for each of those ranges.
         let read_directory = |offset: u64, len: u64| -> Result<std::borrow::Cow<'_, [u8]>> {
-            if let Some(start) = offset.checked_sub(self.len - n) {
-                let end = start.checked_add(len).filter(|&end| end <= n).ok_or(BAD)?;
+            if let Some(start) = offset.checked_sub(tail_start) {
+                let end = start.checked_add(len).filter(|&end| end <= tail.len() as u64).ok_or(BAD)?;
                 return Ok(std::borrow::Cow::Borrowed(&tail[start as usize..end as usize]));
             }
             self.fetch(offset, len).map(std::borrow::Cow::Owned)
@@ -400,22 +404,34 @@ pub fn inspect_source(input: String) -> Result<InspectedSource> {
 /// Signal archive layout as soon as the prefix identifies a ZIP, before
 /// downloading its directory. Each paste owns its own callback.
 pub fn inspect_with_archive_hint(input: String, archive: impl Fn()) -> Result<InspectedSource> {
+    inspect_events(input, archive, PreviewCancel::new(), Arc::new(|_| {}))
+}
+
+pub use tokio_util::sync::CancellationToken as PreviewCancel;
+pub enum PreviewEvent {
+    Name(String),
+    Headers(Option<u64>, Option<String>, bool),
+    Kind(bool),
+}
+pub type Notify = Arc<dyn Fn(PreviewEvent) + Send + Sync>;
+
+pub fn inspect_events(input: String, archive: impl Fn(), stop: PreviewCancel, send: Notify) -> Result<InspectedSource> {
     let links = split_links(&input);
     if let [link] = links.as_slice() {
         let url = pixeldrain_file(link).unwrap_or_else(|| link.clone());
         if !url_hints_zip(&url) {
-            return inspect_direct_media(url, &archive);
+            return inspect_direct_media(url, &archive, stop, send);
         }
     }
     archive();
     match detect(input)? {
         Source::List(col) => Ok(InspectedSource::List(col)),
-        Source::Direct(url) => inspect_direct_media(url, &archive),
+        Source::Direct(url) => inspect_direct_media(url, &archive, stop, send),
         Source::Play(_) => Err(BAD),
     }
 }
 
-fn inspect_direct_media(url: String, archive: &dyn Fn()) -> Result<InspectedSource> {
+fn inspect_direct_media(url: String, archive: &dyn Fn(), stop: PreviewCancel, send: Notify) -> Result<InspectedSource> {
     let Ok(u) = url::Url::parse(&url) else {
         return Ok(InspectedSource::Direct(DirectMedia {
             url,
@@ -433,8 +449,8 @@ fn inspect_direct_media(url: String, archive: &dyn Fn()) -> Result<InspectedSour
             size_bytes: None,
         }));
     }
-    let startup_range = format!("bytes=0-{}", crate::disk_cache::STARTUP_BYTES as u64 - 1);
-    let mut probe = None;
+    let startup_range = "bytes=0-";
+    let mut last_error = CONNECTION;
     // Allow a cold host one more chance after quick transient failures.
     // Don't extend a pair of slow timeouts with another full request.
     let started = std::time::Instant::now();
@@ -445,22 +461,25 @@ fn inspect_direct_media(url: String, archive: &dyn Fn()) -> Result<InspectedSour
         if delay > 0 {
             thread::sleep(Duration::from_millis(delay));
         }
-        if let Ok(p) = origin::probe_range(
+        if stop.is_cancelled() { return Err(CANCELLED); }
+        if let Ok(p) = origin::probe_events(
             u.as_str(),
-            &startup_range,
-            crate::disk_cache::STARTUP_BYTES,
+            startup_range,
+            8,
             false,
-            0,
-            None,
+            8,
+            Some(&stop), Some(send.clone()),
         ) {
+            if stop.is_cancelled() { return Err(CANCELLED); }
+            send(PreviewEvent::Kind(probe_is_zip(&p)));
             if p.status == 408 || p.status >= 500 {
                 continue;
             }
             let checked = check_probe(&p);
             if checked == Err(WEB_PAGE) {
                 if let Some(candidate) = crate::disk_cache::direct_candidate(&url) {
-                    let direct = origin::probe_range(
-                        &candidate, &startup_range, crate::disk_cache::STARTUP_BYTES, false, 0, None,
+                    let direct = origin::probe_events(
+                        &candidate, startup_range, 8, false, 8, Some(&stop), Some(send.clone()),
                     ).map_err(|_| WEB_PAGE)?;
                     let mime = direct.content_type.as_deref().unwrap_or_default().to_ascii_lowercase();
                     if !matches!(direct.status, 200 | 206)
@@ -469,16 +488,17 @@ fn inspect_direct_media(url: String, archive: &dyn Fn()) -> Result<InspectedSour
                     {
                         return Err(WEB_PAGE);
                     }
-                    return direct_preview(candidate, direct, archive);
+                    return direct_preview(candidate, direct, archive, &stop);
                 }
             }
             checked?;
-            probe = Some(p);
-            break;
+            match direct_preview(url.clone(), p, archive, &stop) {
+                Err(error @ (RANGE | CONNECTION)) => last_error = error,
+                result => return result,
+            }
         }
     }
-    let probe = probe.ok_or(CONNECTION)?;
-    direct_preview(url, probe, archive)
+    Err(last_error)
 }
 
 fn probe_is_zip(probe: &origin::ProbeResponse) -> bool {
@@ -490,7 +510,8 @@ fn probe_is_zip(probe: &origin::ProbeResponse) -> bool {
         })
 }
 
-fn direct_preview(url: String, probe: origin::ProbeResponse, archive: &dyn Fn()) -> Result<InspectedSource> {
+fn direct_preview(url: String, mut probe: origin::ProbeResponse, archive: &dyn Fn(), stop: &PreviewCancel) -> Result<InspectedSource> {
+    if stop.is_cancelled() { return Err(CANCELLED); }
     // A video-looking URL can still serve an archive. Reuse the prefix probe.
     if !matches!(probe.status, 200 | 206) { return Err(CONNECTION); }
     if probe_is_zip(&probe) {
@@ -519,40 +540,21 @@ fn direct_preview(url: String, probe: origin::ProbeResponse, archive: &dyn Fn())
     } else {
         file_name = crate::disk_cache::cached_remote_filename(&url);
     }
+    tracing::info!(named = raw_name.is_some(), "remote name parsed");
+    if probe.status == 206 && probe.content_range.as_deref().and_then(parse_prefix_range)
+        .is_none_or(|(end, size)| end >= size || probe.length.is_some_and(|len| len != end + 1)) {
+        return Err(RANGE);
+    }
+    if !probe.body.starts_with(b"#EXTM3U") && !mime.contains("mpegurl") && !mime.contains("dash+xml")
+        && identity_encoding(probe.content_encoding.as_deref()) && !probe.body.is_empty()
+        && (probe.status == 206 || probe.length.is_some_and(|n| n > 0)) {
+        if let Some(response) = probe.live.take() {
+            crate::disk_cache::save_preview(url.clone(), response, stop.clone());
+        }
+    }
     let size_bytes = if probe.status == 206 {
-        probe
-            .content_range
-            .as_deref()
-            .and_then(parse_prefix_range)
-            .map(|(end, size)| {
-                let kind = probe
-                    .content_type
-                    .as_deref()
-                    .unwrap_or_default()
-                    .to_ascii_lowercase();
-                let is_media = !kind.contains("mpegurl")
-                    && !kind.contains("dash+xml")
-                    && !kind.starts_with("text/")
-                    && !kind.contains("xhtml")
-                    && identity_encoding(probe.content_encoding.as_deref());
-                let expected_end = size.min(crate::disk_cache::STARTUP_BYTES as u64) - 1;
-                if is_media && end == expected_end && probe.body.len() == (end + 1) as usize {
-                    crate::disk_cache::register_direct_seed(
-                        &url,
-                        crate::disk_cache::DirectSeed {
-                            final_url: probe.final_url.clone(),
-                            size,
-                            etag: probe.etag.clone().unwrap_or_default(),
-                            last_modified: probe.last_modified.clone().unwrap_or_default(),
-                            prefix: probe.body.clone(),
-                        },
-                    );
-                }
-                size
-            })
-    } else {
-        None
-    };
+        probe.content_range.as_deref().and_then(parse_prefix_range).map(|(_, size)| size)
+    } else { probe.length };
     Ok(InspectedSource::Direct(DirectMedia {
         url,
         raw_name,
@@ -791,7 +793,12 @@ fn single(input: String, stop: Option<&tokio_util::sync::CancellationToken>) -> 
         return Ok(Source::Direct(input));
     }
     let suffix = if known {
-        let limit = 65633 + MAX_PADDING as u64;
+        // Single-video ZIPs usually contain the entire directory in one small read.
+        let limit = if path.strip_suffix(".zip").is_some_and(video) {
+            4096
+        } else {
+            65633 + MAX_PADDING as u64
+        };
         let probe = origin::probe_range(
             u.as_str(),
             &zip_tail_range(&u, limit),
@@ -805,7 +812,6 @@ fn single(input: String, stop: Option<&tokio_util::sync::CancellationToken>) -> 
             return Ok(Source::Direct(u.to_string()));
         }
         match probe.status {
-            503 => return Err(RANGE),
             206 => (|| {
                 let range = probe.content_range.as_deref()?;
                 let len = range.split_once('/')?.1.parse::<u64>().ok()?;
@@ -919,7 +925,7 @@ fn archive_prefix(probe: origin::ProbeResponse, known: bool) -> Result<(u64, Opt
             } else {
                 len.min(crate::disk_cache::STARTUP_BYTES as u64).saturating_sub(1)
             };
-            len >= 22 && end >= len.min(4).saturating_sub(1) && end <= want_end && end < len
+            len >= 22 && end >= len.min(4).saturating_sub(1) && (end <= want_end || probe.live.is_some()) && end < len
         })
         .ok_or(RANGE)?;
     let tag = probe.etag.filter(|s| s.starts_with('"'));
@@ -1794,9 +1800,18 @@ impl Stream {
         }
     }
 
-    pub fn cached_start(&self) -> Option<(String, u64, u64)> {
-        let cur = self.playlist.current.try_lock()?;
-        Some((cur.1.archive.url.clone(), cur.1.e.offset, cur.1.start))
+    pub fn checkpoint_index(&self, cached: &mut CachedCollection, now: i64) -> bool {
+        let Some(cur) = self.playlist.current.try_lock() else { return false };
+        let media = &cur.1;
+        let Some(archive) = cached.archives.get_mut(media.e.part) else { return false };
+        if archive.url != media.archive.url || archive.len != media.archive.len
+            || archive.tag != media.archive.tag || !cached.entries.contains(&media.e)
+        {
+            return false;
+        }
+        archive.starts.insert(media.e.offset, media.start);
+        cached.saved_at_epoch_secs = now;
+        true
     }
 
     pub fn discard_disk_cache(&self) {
@@ -1840,7 +1855,6 @@ impl Archive {
                 return Err(BAD);
             }
             let s = e.offset + 30 + word(&h, 26) as u64 + word(&h, 28) as u64;
-            self.starts.lock().insert(e.offset, s);
             s
         };
         if start.checked_add(e.packed).is_none_or(|end| {
@@ -1874,7 +1888,12 @@ impl Archive {
             start,
             e,
         });
-        if media.e.method == 8 {
+        // A validated local header plus retained pages for this exact archive
+        // already establish the layout. Each uncached read still checks every
+        // DEFLATE block. Avoid three synchronous origin probes on warm reopen.
+        let verified = warm && cached_start.is_some()
+            && media.archive.tag.as_deref().is_some_and(|tag| !tag.is_empty() && !tag.starts_with("W/"));
+        if media.e.method == 8 && !verified {
             // Validate independent stored-DEFLATE blocks under the same
             // origin permit limit and cancellation token.
             let mut blocks = [0, media.e.size / 2 / BLOCK, (media.e.size - 1) / BLOCK].to_vec();
@@ -1905,6 +1924,7 @@ impl Archive {
                 Ok::<_, &'static str>(())
             })?;
         }
+        media.archive.starts.lock().insert(media.e.offset, start);
         Ok(media)
     }
 }
@@ -2120,6 +2140,8 @@ impl Collection {
             stop: stop.clone(),
         };
         thread::spawn(move || {
+            let mut last_retry = std::time::Instant::now();
+            let mut retry: Option<thread::JoinHandle<()>> = None;
             while !stop.load(Ordering::Relaxed) {
                 // Coalesce slider edits off the UI thread. Serialize disk
                 // lease changes with episode switches.
@@ -2129,6 +2151,20 @@ impl Collection {
                     current.1.update_cache(config);
                 }
                 if let Some(current) = media.current.try_lock() {
+                    // A previous stream can own the lease until the UI installs
+                    // this one. Never wait for the lease on the proxy listener.
+                    if last_retry.elapsed() >= Duration::from_secs(5)
+                        && retry.as_ref().is_none_or(thread::JoinHandle::is_finished)
+                        && current.1.prefetch.window.lock().is_some()
+                        && current.1.config.lock().disk_enabled
+                        && current.1.disk.try_lock().is_some_and(|slot| slot.is_none())
+                    {
+                        last_retry = std::time::Instant::now();
+                        let playlist = media.clone();
+                        let active = current.1.clone();
+                        let stopped = stop.clone();
+                        retry = Some(thread::spawn(move || playlist.restore_disk(&active, &stopped)));
+                    }
                     let full = current.1.fill();
                     if full || current.1.prefetch.next.lock().is_some() {
                         media.warm_next(&current.1);
@@ -2214,6 +2250,35 @@ impl Stream {
 }
 
 impl Playlist {
+    fn restore_disk(&self, active: &Arc<Media>, stop: &AtomicBool) {
+        let config = *active.config.lock();
+        let Some(mut disk) = crate::disk_cache::PageCache::open(
+            &Media::disk_identity(&active.archive, &active.e), active.e.size,
+            active.archive.tag.as_deref().unwrap_or(""), PAGE, config,
+        ) else { return };
+
+        // Preserve pages fetched during fallback without requesting them again.
+        let focus = active.disk_focus();
+        let pages = active.cache.lock().clone();
+        for (base, page) in pages {
+            if stop.load(Ordering::Relaxed) || active.prefetch.retired.load(Ordering::Acquire)
+                || *active.config.lock() != config { return; }
+            if let Some(Ok(bytes)) = page.get() {
+                if !disk.contains(base) && !disk.write(base, bytes, focus) { return; }
+            }
+        }
+        // Serialize publication with route switches and settings changes.
+        let current = self.current.lock();
+        if stop.load(Ordering::Relaxed) || !Arc::ptr_eq(&current.1, active)
+            || *active.config.lock() != config || *self.cache.lock() != config { return; }
+        let mut slot = active.disk.lock();
+        if slot.is_none() {
+            *active.prefetch.offsets.lock() = disk.offsets();
+            *slot = Some(disk);
+            eprintln!("cache_recovered source=zip");
+        }
+    }
+
     fn resolve(
         &self,
         route: &str,
@@ -2927,6 +2992,39 @@ mod tests {
     }
 
     #[test]
+    fn zip_recovers_busy_lease_and_reuses_fallback_pages() {
+        let (media, seen, stop, server) = test_media(4 * PAGE, Duration::ZERO);
+        let config = NetworkCache { disk_enabled: true, retention_minutes: 5, ..Default::default() };
+        *media.config.lock() = config;
+        let playlist = Playlist {
+            cache_changed: AtomicBool::new(false),
+            routes: Default::default(),
+            current: parking_lot::Mutex::new(("/ep".into(), media.clone())),
+            cache: parking_lot::Mutex::new(config),
+        };
+        let id = Media::disk_identity(&media.archive, &media.e);
+        let previous = crate::disk_cache::PageCache::open(&id, media.e.size, "", PAGE, config).unwrap();
+        playlist.restore_disk(&media, &stop);
+        assert!(media.disk.lock().is_none());
+        media.page(0).unwrap();
+        drop(previous);
+        playlist.restore_disk(&media, &stop);
+        assert!(media.disk.lock().as_ref().unwrap().contains(0));
+        assert_eq!(*media.prefetch.offsets.lock(), vec![0]);
+        media.page(PAGE).unwrap();
+        assert!(media.disk.lock().as_ref().unwrap().contains(PAGE));
+        media.cache.lock().clear();
+        media.page(0).unwrap();
+        assert_eq!(seen.lock().len(), 2);
+        media.disk.lock().as_mut().unwrap().discard_on_drop();
+        media.update_cache(NetworkCache { disk_enabled: false, ..config });
+        playlist.restore_disk(&media, &stop);
+        assert!(media.disk.lock().is_none());
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+    }
+
+    #[test]
     fn seek_replaces_slow_work_and_aligns_new_window() {
         let (media, seen, stop, server) = test_media(32 * PAGE, Duration::from_millis(1500));
         enable_test_disk(&media);
@@ -3398,6 +3496,56 @@ mod tests {
         assert!(cache.iter().any(|(offset, _)| *offset == 0));
         stop.store(true, Ordering::Relaxed);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn zip_checkpoint_reopens_header_index_and_resume_with_origin_offline() {
+        let (media, _, stop, server) = test_media(256 * PAGE, Duration::ZERO);
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+        let cfg = NetworkCache { disk_enabled: true, disk_mb: 64, disk_forward_pct: 90,
+            retention_minutes: 5, ..Default::default() };
+        let archive = media.archive.clone();
+        let entry = media.e.clone();
+        let mut index = Collection { archives: vec![archive.clone()], entries: vec![entry.clone()] }.to_cached(1);
+        let mut active = Arc::try_unwrap(media).ok().unwrap();
+        active.start = 64;
+        active.e.method = 8;
+        active.e.size -= PAGE;
+        active.e.packed = active.e.size + active.e.size.div_ceil(BLOCK) * 5;
+        drop(archive);
+        Arc::get_mut(&mut active.archive).unwrap().tag = Some(r#""zip-v1""#.into());
+        let archive = active.archive.clone();
+        index.archives[0].tag = archive.tag.clone();
+        index.entries[0] = active.e.clone();
+        let id = Media::disk_identity(&archive, &active.e);
+        let mut disk = crate::disk_cache::PageCache::open(&id, active.e.size, r#""zip-v1""#, PAGE, cfg).unwrap();
+        let data = vec![42; PAGE as usize];
+        for i in (0..24).chain([254, 150, 151]) {
+            let n = PAGE.min(active.e.size - i * PAGE);
+            assert!(disk.write(i * PAGE, &data[..n as usize], 150 * PAGE));
+        }
+        drop(disk);
+        let stream = Stream {
+            url: String::new(), urls: vec![], index: 0, stop: Default::default(),
+            playlist: Arc::new(Playlist {
+                cache_changed: AtomicBool::new(false), routes: Default::default(),
+                current: parking_lot::Mutex::new(("/ep".into(), Arc::new(active))),
+                cache: parking_lot::Mutex::new(cfg),
+            }),
+        };
+        assert!(!is_cached_fresh(&index, 5, 600));
+        assert!(stream.checkpoint_index(&mut index, 600));
+        drop(stream);
+        assert!(is_cached_fresh(&index, 5, 601));
+        assert!(!is_cached_fresh(&index, 5, 900));
+        let restored = Collection::from_cached(index).unwrap();
+        let reopened = restored.archives[0].clone().open_with_cache(restored.entries[0].clone(), cfg).unwrap();
+        for i in [0, 1, 254, 150, 151] {
+            assert_eq!(reopened.page(i * PAGE).unwrap().get().unwrap().as_ref().unwrap()[0], 42);
+        }
+        assert_eq!(reopened.meter.stats().bytes, 0);
+        reopened.disk.lock().as_mut().unwrap().discard_on_drop();
     }
 
     #[test]
@@ -4080,7 +4228,15 @@ mod tests {
                         })
                         .map(|s| s.trim().to_owned())
                         .unwrap_or_default();
-                    ranges_srv.lock().push(range.clone());
+                    let mut seen = ranges_srv.lock();
+                    let first_opaque_tail = req.starts_with("GET /opaque ")
+                        && range == "0-" && !seen.iter().any(|prev| prev == "0-");
+                    seen.push(range.clone());
+                    drop(seen);
+                    if first_opaque_tail {
+                        let _ = write!(s, "HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        return;
+                    }
                     // Reject suffix requests (`bytes=-N`) just like servers/CDNs that refuse negative ranges.
                     if range.starts_with('-') {
                         let _ = write!(
@@ -4091,7 +4247,7 @@ mod tests {
                     }
                     let Some((a, b)) = range.split_once('-') else { return };
                     let a: usize = a.parse().unwrap();
-                    let b: usize = b.parse::<usize>().unwrap().min(data.len() - 1);
+                    let b: usize = b.parse::<usize>().unwrap_or(data.len() - 1).min(data.len() - 1);
                     let body = &data[a..=b];
                     let _ = write!(
                         s,
@@ -4122,6 +4278,7 @@ mod tests {
             assert_eq!(col.entries[0].name, "Show.S01E01.mkv");
         }
         let seen = ranges.lock().clone();
+        assert_eq!(seen.iter().filter(|r| r.as_str() == "0-").count(), 3);
         assert!(seen.iter().any(|r| r.starts_with('-')), "expected initial suffix probe: {seen:?}");
         assert!(seen.iter().any(|r| r == "0-3"), "expected 0-3 fallback probe: {seen:?}");
         stop.store(true, Ordering::Relaxed);
@@ -4187,6 +4344,78 @@ mod tests {
     }
 
     #[test]
+    fn preview_stream_protocols_skip_file_inspection() {
+        for link in ["rtsp://127.0.0.1/live", "rtmp://127.0.0.1/live",
+            "http://127.0.0.1:1/live.m3u8?part=2", "http://127.0.0.1:1/live.mpd"] {
+            let InspectedSource::Direct(media) = inspect_source(link.into()).unwrap() else { panic!() };
+            assert_eq!(media.url, link);
+            assert_eq!(media.size_bytes, None);
+        }
+    }
+
+    #[test]
+    fn preview_headers_arrive_before_body_and_cancel_stalled_read() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/opaque", listener.local_addr().unwrap());
+        let (release, hold) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = BufReader::new(socket.try_clone().unwrap());
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                assert!(request.read_line(&mut headers).unwrap() > 0);
+            }
+            write!(socket, "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Range: bytes 0-1023/1024\r\nContent-Length: 1024\r\nContent-Disposition: attachment; filename=\"Show.1x02.mp4\"\r\n\r\n").unwrap();
+            let _ = hold.recv_timeout(Duration::from_secs(5));
+        });
+        let stop = PreviewCancel::new();
+        let token = stop.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (done, result) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            let inspected = inspect_events(url, || {}, token, Arc::new(move |e| { let _ = tx.send(e); }));
+            done.send(inspected.err()).unwrap();
+        });
+        let timeout = Duration::from_secs(2);
+        assert!(matches!(rx.recv_timeout(timeout), Ok(PreviewEvent::Headers(Some(1024), _, true))));
+        assert!(matches!(rx.recv_timeout(timeout), Ok(PreviewEvent::Name(name)) if name == "Show.1x02.mp4"));
+        stop.cancel();
+        assert_eq!(result.recv_timeout(timeout).unwrap(), Some(CANCELLED));
+        release.send(()).unwrap();
+        worker.join().unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn preview_contiguous_200_reuses_only_connection() {
+        let _guard = crate::disk_cache::test_root_lock();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/video.mp4", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            drop(listener);
+            let mut request = BufReader::new(socket.try_clone().unwrap());
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                assert!(request.read_line(&mut headers).unwrap() > 0);
+            }
+            assert!(headers.to_ascii_lowercase().contains("range: bytes=0-\r\n"));
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: 65536\r\nConnection: close\r\n\r\n").unwrap();
+            socket.write_all(&vec![42; 65536]).unwrap();
+        });
+        let InspectedSource::Direct(info) = inspect_source(url.clone()).unwrap() else { panic!() };
+        assert_eq!(info.size_bytes, Some(65536));
+        server.join().unwrap();
+        let session = crate::disk_cache::Session::start(&url, NetworkCache {
+            disk_enabled: true, retention_minutes: 0, ..Default::default()
+        }).unwrap();
+        let got = ureq::get(&session.url).call().unwrap().into_body().read_to_vec().unwrap();
+        assert_eq!(got.len(), 65536);
+        assert!(got.iter().all(|&b| b == 42));
+        assert!(session.is_sequential());
+    }
+
+    #[test]
     fn extensionless_direct_probe_seeds_disk_cache_and_filename() {
         let _dir_guard = crate::disk_cache::test_root_lock();
         let total = 65536usize;
@@ -4230,7 +4459,7 @@ mod tests {
                         .unwrap_or_default();
                     let (a, b) = range.split_once('-').unwrap();
                     let a: usize = a.parse().unwrap();
-                    let b: usize = b.parse::<usize>().unwrap().min(data.len() - 1);
+                    let b: usize = b.parse::<usize>().unwrap_or(data.len() - 1).min(data.len() - 1);
                     reqs_srv.lock().push((a, b));
                     let body = &data[a..=b];
                     let _ = write!(
@@ -4247,10 +4476,12 @@ mod tests {
             }
         });
         let url = format!("http://{addr}/dl/opaque-token");
-        let Source::Direct(resolved) = detect(url.clone()).unwrap() else {
+        let start = std::time::Instant::now();
+        let InspectedSource::Direct(resolved) = inspect_source(url.clone()).unwrap() else {
             panic!("expected direct source");
         };
-        assert_eq!(resolved, url);
+        eprintln!("inspection {:?}", start.elapsed());
+        assert_eq!(resolved.url, url);
         assert_eq!(
             crate::disk_cache::cached_remote_filename(&url).as_deref(),
             Some("My Show · S01E02")
@@ -4263,10 +4494,10 @@ mod tests {
         let resp = ureq::get(&session.url).call().unwrap();
         let got = resp.into_body().read_to_vec().unwrap();
         assert_eq!(got, expected);
-        // First request 0..32767 was done in detect(); Session starts directly at 32768 without re-fetching 0..32767.
         let seen = reqs.lock().clone();
+        eprintln!("through playback read {:?}, ranges {seen:?}", start.elapsed());
         assert_eq!(seen.iter().filter(|(a, _)| *a == 0).count(), 1, "expected zero duplicate byte-0 handshake: {seen:?}");
-        assert!(seen.iter().any(|(a, _)| *a == 32768), "expected pool to resume directly at 32768: {seen:?}");
+        assert_eq!(seen, vec![(0, total - 1)]);
         drop(session);
         stop.store(true, Ordering::Relaxed);
         srv.join().unwrap();
@@ -4384,7 +4615,7 @@ mod tests {
                     req_srv.fetch_add(1, Ordering::Relaxed);
                     let (a, b) = range.split_once('-').unwrap();
                     let a: usize = if a.is_empty() { 0 } else { a.parse().unwrap() };
-                    let b: usize = b.parse::<usize>().unwrap().min(data.len() - 1);
+                    let b: usize = b.parse::<usize>().unwrap_or(data.len() - 1).min(data.len() - 1);
                     let body = &data[a..=b];
                     let _ = write!(
                         s,

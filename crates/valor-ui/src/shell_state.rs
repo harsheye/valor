@@ -614,6 +614,7 @@ pub struct ShellState {
     pub live_temp_links: std::collections::HashMap<String, (String, Option<i64>)>,
     /// Persisted map from `torrent-<infohash>-<file_id>` to its original magnet / `.torrent` link
     /// so torrent history rows stay resumable across restarts.
+    pub history_zip_links: std::collections::HashMap<String, std::sync::Arc<String>>,
     pub saved_torrent_links: std::collections::HashMap<String, String>,
     pub excluded_paths: Vec<PathBuf>,
     pub available_audio_devices: Vec<(String, String)>,
@@ -995,7 +996,9 @@ impl ShellState {
             crate::view_models::ViewMode::Grid
         };
 
-        let initial_pc_view = if initial_lib_view == crate::view_models::ViewMode::List {
+        let initial_pc_view = if initial_lib_view == crate::view_models::ViewMode::List
+            || !loaded_settings.skin_id.eq_ignore_ascii_case("netflix")
+        {
             ThisPcViewMode::Details
         } else {
             ThisPcViewMode::Icons
@@ -1024,6 +1027,7 @@ impl ShellState {
             torrent_cache_bytes: 0,
             downloader_test: Default::default(),
             live_temp_links: std::collections::HashMap::new(),
+            history_zip_links: Default::default(),
             saved_torrent_links: std::collections::HashMap::new(),
             excluded_paths: Vec::new(),
             available_audio_devices: Vec::new(),

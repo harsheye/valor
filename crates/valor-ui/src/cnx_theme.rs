@@ -147,6 +147,8 @@ pub fn install_cnx_fonts(ctx: &egui::Context) {
         with_fallback("JetBrainsMono"),
     );
 
+    crate::skins::vlc::fonts::register_into(&mut defs);
+
     ctx.set_fonts(defs);
 }
 

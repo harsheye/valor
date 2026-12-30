@@ -11,15 +11,25 @@ pub fn show(ctx: &egui::Context, state: &mut ShellState, action: &mut ShellActio
         .filter(|p| valor_core::path_utils::directory_in_root(p, &root))
         .unwrap_or_else(|| root.clone());
     let mut close = false;
-    let modal = egui::Modal::new(egui::Id::unique("exclude_subfolder")).show(ctx, |ui| {
-        ui.set_width((ctx.content_rect().width() - 64.).clamp(260., 520.));
-        ui.heading("Exclude subfolder");
-        ui.label(root.display().to_string());
+    use egui::{Align, Button, Color32, Layout, RichText};
+    use crate::dialog_style::{dismiss_cross, MUTED};
+    let modal = egui::Modal::new(egui::Id::unique("exclude_subfolder"))
+        .frame(crate::more::frame().fill(Color32::from_rgb(26,25,29)).corner_radius(16).inner_margin(18))
+        .show(ctx, |ui| {
+        ui.set_width((ctx.content_rect().width() - 60.).clamp(210., 432.));
+        ui.spacing_mut().item_spacing.y = 8.;
+        ui.visuals_mut().override_text_color = Some(Color32::WHITE);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Exclude subfolder").size(19.).strong());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| close = dismiss_cross(ui));
+        });
+        let path = root.display().to_string();
+        ui.add(egui::Label::new(RichText::new(&path).size(13.).color(MUTED)).truncate()).on_hover_text(path);
         if !root.is_dir() {
             ui.label("The parent folder is unavailable.");
         } else {
             if current != root {
-                if ui.button("↑ Parent").clicked() {
+                if ui.add(Button::new("↑ Parent").corner_radius(16).min_size(egui::vec2(92.,32.))).clicked() {
                     current.pop();
                     if !valor_core::path_utils::directory_in_root(&current, &root) {
                         current = root.clone();
@@ -52,15 +62,22 @@ pub fn show(ctx: &egui::Context, state: &mut ShellState, action: &mut ShellActio
                         .collect();
                     dirs.sort();
                     if dirs.is_empty() {
-                        ui.label("No subfolders here.");
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(14.);
+                            let (r, _) = ui.allocate_exact_size(egui::vec2(28.,28.), egui::Sense::hover());
+                            crate::icons::paint_asset(ui.painter(), r, "folder", MUTED);
+                            ui.label(RichText::new("No subfolders here.").size(14.).color(MUTED));
+                            ui.add_space(14.);
+                        });
                     }
-                    for dir in dirs {
+                    for (index, dir) in dirs.into_iter().enumerate() {
+                        if index > 0 { ui.separator(); }
                         let excluded = state.is_path_excluded(&dir);
                         ui.horizontal(|ui| {
                             let name = dir.file_name().unwrap_or_default().to_string_lossy();
                             if ui
                                 .add_sized(
-                                    [ui.available_width() - 90., 30.],
+                                    [(ui.available_width() - 94.).max(1.), 36.],
                                     egui::Button::new(format!("▸  {name}"))
                                         .truncate()
                                         .frame(false),
@@ -71,7 +88,7 @@ pub fn show(ctx: &egui::Context, state: &mut ShellState, action: &mut ShellActio
                                 current = dir.clone();
                             }
                             if ui
-                                .button(if excluded { "Restore" } else { "Exclude" })
+                                .add_sized([82.,32.], Button::new(if excluded { "Restore" } else { "Exclude" }).corner_radius(16).fill(crate::more::HOVER))
                                 .clicked()
                                 && valor_core::path_utils::directory_in_root(&dir, &root)
                             {
@@ -87,7 +104,9 @@ pub fn show(ctx: &egui::Context, state: &mut ShellState, action: &mut ShellActio
                 });
         }
         ui.separator();
-        close |= ui.button("Close").clicked();
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            close |= ui.add_sized([88.,34.], Button::new("Close").fill(crate::more::HOVER).corner_radius(17)).clicked();
+        });
     });
     if close || modal.should_close() {
         state.exclude_modal_root = None;
@@ -113,4 +132,38 @@ fn exclusion_picker_resets_outside_path_and_keeps_settings_open() {
     assert!(state.dismiss_overlay(&ctx));
     assert!(state.exclude_modal_root.is_none());
     assert!(state.in_settings());
+}
+
+
+#[test]
+fn empty_folder_dismisses_without_excluding() {
+    let root = std::env::temp_dir().join(format!("valor-empty-picker-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let ctx = egui::Context::default();
+    let mut state = ShellState::new();
+    state.exclude_modal_root = Some(root.clone());
+    let mut target = None;
+    for n in 0..5 {
+        let mut input = egui::RawInput { time: Some(n as f64 * 0.25), ..Default::default() };
+        if n >= 3 {
+            let pos = target.expect("red dismiss control");
+            input.events = vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed: n == 3, modifiers: Default::default(),
+            }];
+        }
+        let mut action = ShellAction::None;
+        let mut out = ctx.run_ui(input, |ui| show(ui.ctx(), &mut state, &mut action));
+        out.textures_delta.clear();
+        assert!(matches!(action, ShellAction::None));
+        if n == 2 {
+            assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "No subfolders here.")));
+            target = out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::LineSegment { points, stroke } if stroke.color == egui::Color32::from_rgb(255,63,79) =>
+                    Some(points[0].lerp(points[1], 0.5)),
+                _ => None,
+            });
+        }
+    }
+    std::fs::remove_dir(root).unwrap();
+    assert!(state.exclude_modal_root.is_none());
 }

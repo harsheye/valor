@@ -529,7 +529,7 @@ pub(super) fn show(
                     let tab=segments(ui,active,&[("all","Library"),("folder","Folder"),("item","File")]);
                     if tab!=active {scope=if tab=="all" {"movies"} else {tab}.to_owned();}
                 });
-                close=ui.add_sized([36.,36.],Button::new("×").fill(style::FIELD).corner_radius(18)).on_hover_text("Close").clicked();
+                close=style::dismiss_cross(ui);
             });
             ui.add_space(12.);
             ScrollArea::vertical().id_salt("rule_form").auto_shrink([false,true]).max_height((ctx.content_rect().height()-224.).max(100.))

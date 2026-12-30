@@ -122,7 +122,11 @@ pub(crate) fn show(
 }
 
 mod loading;
-pub use loading::show_loading;
+pub use loading::{show_archive_loading, show_loading, show_remote_loading};
+
+pub fn set_preview_pending(ctx: &Context, fp: &str, pending: bool) {
+    ctx.data_mut(|d| d.insert_temp(Id::unique(("preview_pending", fp)), pending));
+}
 
 fn detail_rect(screen: Rect) -> Rect {
     let size = (screen.size() - vec2(40., 48.))
@@ -212,6 +216,8 @@ fn show_inner(
     )
     .cloned();
     let info = info.as_ref();
+    let pending = ctx.data(|d| d.get_temp::<bool>(Id::unique(("preview_pending", &item.fingerprint))).unwrap_or(false));
+    let reduced = state.settings.prefers_reduced_motion;
     let title = series
         .map(|s| s.title.as_str())
         .or_else(|| info.map(|i| i.name.as_str()).filter(|t| !t.is_empty()))
@@ -310,6 +316,8 @@ fn show_inner(
                         false,
                     ) {
                         crate::design_tokens::paint_cover_image(ui, &tex, r, hero_rad);
+                    } else if pending || info.is_some_and(|i| i.backdrop_path.is_some() || i.poster_path.is_some()) {
+                        crate::motion::skeleton_rad(ui, r, hero_rad.nw as f32, reduced);
                     } else {
                         ui.painter()
                             .rect_filled(r, hero_rad, Color32::from_rgb(36, 38, 44));
@@ -502,14 +510,25 @@ fn show_inner(
                             {
                                 continue;
                             }
-                            if circle_action_button(
-                                ui,
-                                ui.scope_id().with(icon),
-                                icon,
-                                tip,
-                                active,
-                                Color32::WHITE,
-                            ) {
+                            let clicked = if state.settings.skin_id == "vlc" {
+                                let vlc_icon = match icon {
+                                    "folder-plus" => "playlist",
+                                    "queue" => "queue",
+                                    "restart" => "replay",
+                                    other => other,
+                                };
+                                crate::media_pages::vlc_detail_action(ui, vlc_icon, tip, active).clicked()
+                            } else {
+                                circle_action_button(
+                                    ui,
+                                    ui.scope_id().with(icon),
+                                    icon,
+                                    tip,
+                                    active,
+                                    Color32::WHITE,
+                                )
+                            };
+                            if clicked {
                                 action = command
                             }
                         }
@@ -677,7 +696,7 @@ fn show_inner(
                                 if let Some(ep) = episode.filter(|e| !e.title.is_empty()) {
                                     ui.label(RichText::new(&ep.title).size(16.).strong());
                                 }
-                                let duration = item.duration.max(
+                                let duration = item.duration.max(positions.get(&item.fingerprint).map_or(0., |p| p.duration_secs)).max(
                                     episode.and_then(|e| e.runtime_mins).unwrap_or(0) as f64 * 60.,
                                 );
                                 if resume_secs > 0. && duration > resume_secs {
@@ -726,6 +745,11 @@ fn show_inner(
                                 );
                                 job.wrap.max_rows = 4;
                                 ui.label(job).on_hover_text(overview);
+                            } else if pending && info.is_none() {
+                                for fraction in [0.60, 0.58, 0.41] {
+                                    let (line, _) = ui.allocate_exact_size(vec2(ui.available_width() * fraction, 16.), Sense::hover());
+                                    crate::motion::skeleton_rad(ui, line, 3., reduced);
+                                }
                             }
                         };
                         if let Some(i) = info.filter(|i| {
@@ -1383,7 +1407,7 @@ fn similar(
                     continue;
                 }
                 ui.painter()
-                    .rect_filled(card_rect, 6, Color32::from_gray(44));
+                    .rect_filled(card_rect, 10, Color32::from_gray(44));
                 let (fp, key, year, runtime) = match entry {
                     SimilarTarget::Movie(m) => (
                         m.primary_fingerprint.as_str(),
@@ -1401,12 +1425,12 @@ fn similar(
                 match entry {
                     SimilarTarget::Movie(movie) => {
                         render_netflix_movie_card(
-                            ui, card_rect, art_h, false, movie, state, tokens, cache, action,
+                            ui, card_rect, art_h, false, false, movie, state, tokens, cache, action,
                         );
                     }
                     SimilarTarget::Series(s) => {
                         render_netflix_series_card(
-                            ui, card_rect, art_h, false, s, positions, state, tokens, cache, action,
+                            ui, card_rect, art_h, false, false, s, positions, state, tokens, cache, action,
                         );
                     }
                 }
@@ -1416,8 +1440,7 @@ fn similar(
                 };
                 let title_rect =
                     Rect::from_min_size(card_rect.min + vec2(0., art_h), vec2(width, 40.));
-                ui.painter()
-                    .rect_filled(title_rect, 0, Color32::from_gray(44));
+
                 let font = FontId::proportional(14.);
                 ui.painter().text(
                     title_rect.left_center() + vec2(12., 0.),

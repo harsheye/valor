@@ -5,6 +5,95 @@ use std::collections::HashMap;
 use std::sync::RwLock;
 use tracing::{info, warn};
 
+pub struct Icon;
+
+impl Icon {
+    pub fn set_theme(ctx:&Context, skin:&str){
+        ctx.data_mut(|d|d.insert_temp(egui::Id::unique("valor_icon_theme"),skin.eq_ignore_ascii_case("vlc")));
+    }
+
+    pub fn is_vlc(ctx: &Context) -> bool {
+        ctx.data(|d| d.get_temp::<bool>(egui::Id::unique("valor_icon_theme"))).unwrap_or(false)
+    }
+
+    pub fn resolve_vlc_key(id: &str) -> Option<&str> {
+        Some(match id {
+            "settings.tmdb" | "settings.omdb" | "settings.trakt" | "settings.discord"
+            | "settings.opensubtitles" | "settings.introdb" | "settings.theintrodb"
+            | "logo.valor" => return None,
+            "nav.stream" | "network" | "globe" | "remote-wifi" | "screencast" => "streaming",
+            "nav.library" => "videos",
+            "nav.select_media" => "home",
+            "nav.this_pc" | "computer" => "folder",
+            "nav.history" => "recent",
+            "nav.playlists" => "playlist",
+            "nav.favourites" | "heart" => "favorite",
+            "nav.theme" => "paint",
+            "nav.scans" | "arrows-clockwise" => "refresh",
+            "view-grid" => "grid",
+            "view-list" => "list",
+            "menu" | "hamburger" | "more-horizontal" | "more-vertical"
+            | "action.dots_vertical" | "action.dots_horizontal"
+            | "dots-three" | "dots-three-vertical" => "more",
+            "action.back" | "back" => "arrow-left",
+            "action.folder_plus" | "folder-plus" => "new-folder",
+            "action.chevron_left" | "caret-left" => "chevron-left",
+            "action.chevron_right" | "caret-right" => "chevron-right",
+            "action.chevron_up" => "chevron-up",
+            "action.chevron_down" | "caret-down" => "chevron-down",
+            "action.plus" | "plus" => "add",
+            "minus" | "trash" | "action.trash" => "remove",
+            "action.check" | "check" => "check-active",
+            "heart-fill" => "favorite-active",
+            "heart-break" | "heart-break-fill" => "heart-broken",
+            "skip-back" => "previous",
+            "skip-forward" | "dock.autonext" => "next",
+            "dock.fast_forward" | "transport.forward_10" => "forward-10-sec",
+            "transport.rewind_10" => "backward-10-sec",
+            "shuffle" => "shuffle-right",
+            "repeat" => "repeat-right",
+            "sliders" | "settings.sliders" | "dock.studio" => "eq",
+            "filter" | "arrow-up-down" => "sort",
+            "settings.external" => "open",
+            "settings.info_circle" => "info",
+            "settings.integrations" | "settings.puzzle" => "plugins",
+            "settings.shield" | "settings.permissions" => "privacy",
+            "settings.keyboard" => "hotkeys",
+            "settings.picture" | "settings.clapper" | "dock.picture" | "film-strip" => "video",
+            "settings.pointer" => "interface",
+            "settings.power" => "quit",
+            "settings.wifi" | "settings.signal" => "streaming",
+            "settings.layers" => "lists",
+            "transport.volume" => "volume-high",
+            "transport.volume_mute" | "speaker-simple-slash" => "volume-none",
+            "transport.exit_fullscreen" => "fullscreen-active",
+            "picture-in-picture" => "pip",
+            "music-note-simple" => "music",
+            "magnifying-glass" => "search",
+            "speedometer" => "speed",
+            "restart" => "replay",
+            "action.bookmark" => "bookmark",
+            "bookmark-fill" => "bookmarks",
+            "restore" => "window",
+            "sidebar-collapse" => "collapse-sidebar",
+            "sidebar-expand" => "expand-sidebar",
+            other => other.rsplit('.').next().unwrap_or(other),
+        })
+    }
+
+    fn paint(painter:&egui::Painter,rect:Rect,id:&str,color:Color32)->bool{
+        if !painter.ctx().data(|d|d.get_temp::<bool>(egui::Id::unique("valor_icon_theme")).unwrap_or(false)){
+            return false;
+        }
+        let Some(key) = Self::resolve_vlc_key(id) else {
+            return false;
+        };
+        let size = rect.width().min(rect.height());
+        crate::skins::vlc::icons::draw_svg_icon(painter, rect.center(), size, color, key);
+        true
+    }
+}
+
 pub struct IconRegistry {
     svg_overrides: RwLock<HashMap<String, String>>,
     texture_cache: RwLock<HashMap<(String, u32, u32), TextureHandle>>,
@@ -75,6 +164,7 @@ impl IconRegistry {
     }
 
     pub fn paint_icon(&self, ui: &mut Ui, semantic_id: &str, rect: Rect, tint: Color32) {
+        if Icon::paint(ui.painter(),rect,semantic_id,tint){return;}
         let rect = caret_bounds(rect, semantic_id);
         let (rect, size) = icon_pixels(ui.ctx(), rect);
         if let Some(tex) = self.get_icon(ui.ctx(), semantic_id, size, size) {
@@ -508,6 +598,36 @@ fn get_builtin_svg(id: &str) -> Option<&'static str> {
         "settings.integrations" | "globe" | "network" => Some(
             r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8"/><path d="M3.6 15h16.8"/><path d="M11.5 3a17 17 0 0 0 0 18"/><path d="M12.5 3a17 17 0 0 1 0 18"/></svg>"#,
         ),
+        "settings.sliders" => Some(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="6" y1="4" x2="6" y2="20"/><line x1="12" y1="4" x2="12" y2="20"/><line x1="18" y1="4" x2="18" y2="20"/><line x1="3.5" y1="9" x2="8.5" y2="9"/><line x1="9.5" y1="15" x2="14.5" y2="15"/><line x1="15.5" y1="10" x2="20.5" y2="10"/></svg>"#,
+        ),
+        "settings.shield" => Some(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>"#,
+        ),
+        "settings.keyboard" => Some(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="14" rx="2"/><line x1="6" y1="9" x2="6.01" y2="9"/><line x1="10" y1="9" x2="10.01" y2="9"/><line x1="14" y1="9" x2="14.01" y2="9"/><line x1="18" y1="9" x2="18.01" y2="9"/><line x1="6" y1="13" x2="6.01" y2="13"/><line x1="18" y1="13" x2="18.01" y2="13"/><line x1="8" y1="15" x2="16" y2="15"/></svg>"#,
+        ),
+        "settings.clapper" => Some(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="3" y1="10" x2="21" y2="10"/><line x1="8" y1="4" x2="6" y2="10"/><line x1="13" y1="4" x2="11" y2="10"/><line x1="18" y1="4" x2="16" y2="10"/></svg>"#,
+        ),
+        "settings.waveform" => Some(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="10" x2="4" y2="14"/><line x1="8" y1="6" x2="8" y2="18"/><line x1="12" y1="3" x2="12" y2="21"/><line x1="16" y1="7" x2="16" y2="17"/><line x1="20" y1="10" x2="20" y2="14"/></svg>"#,
+        ),
+        "settings.subtitles" => Some(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="14" rx="2"/><line x1="6" y1="11" x2="14" y2="11"/><line x1="17" y1="11" x2="18" y2="11"/><line x1="6" y1="15" x2="10" y2="15"/><line x1="13" y1="15" x2="18" y2="15"/></svg>"#,
+        ),
+        "settings.record" => Some(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3.5" fill="currentColor" stroke="none"/></svg>"#,
+        ),
+        "settings.puzzle" => Some(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19.439 7.85c-.049.322.059.648.289.878l1.568 1.568c.47.47.706 1.087.706 1.704s-.235 1.233-.706 1.704l-1.611 1.611a.98.98 0 0 1-.837.276c-.47-.07-.802-.48-.968-.925a2.501 2.501 0 1 0-3.214 3.214c.446.166.855.497.925.968a.979.979 0 0 1-.276.837l-1.61 1.61a2.404 2.404 0 0 1-1.705.707 2.402 2.402 0 0 1-1.704-.706l-1.568-1.568a1.026 1.026 0 0 0-.877-.29c-.493.074-.84.504-1.02.968a2.5 2.5 0 1 1-3.237-3.237c.464-.18.894-.527.967-1.02a1.026 1.026 0 0 0-.289-.877l-1.568-1.568A2.402 2.402 0 0 1 1.998 12c0-.617.236-1.234.706-1.704L4.23 8.77c.24-.24.581-.353.917-.303.515.077.877.528 1.073 1.01a2.5 2.5 0 1 0 3.259-3.259c-.482-.196-.933-.558-1.01-1.073-.05-.336.062-.676.303-.917l1.525-1.525A2.402 2.402 0 0 1 12 1.998c.617 0 1.234.236 1.704.706l1.568 1.568c.23.23.556.338.877.29.493-.074.84-.504 1.02-.968a2.5 2.5 0 1 1 3.237 3.237c-.464.18-.894.527-.967 1.02Z"/></svg>"#,
+        ),
+        "settings.info_circle" => Some(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9.5"/><line x1="12" y1="11" x2="12" y2="16.5"/><circle cx="12" cy="7.8" r="0.8" fill="currentColor" stroke="none"/></svg>"#,
+        ),
+        "settings.pointer" => Some(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m4 4 7 17 2.5-7.5L21 11 4 4z"/></svg>"#,
+        ),
         _ => None,
     }
 }
@@ -715,6 +835,7 @@ fn icon_pixels(ctx: &Context, rect: Rect) -> (Rect, u32) {
 }
 
 pub fn paint_asset(painter: &egui::Painter, rect: Rect, name: &'static str, tint: Color32) -> bool {
+    if Icon::paint(painter,rect,name,tint){return true;}
     let rect = caret_bounds(rect, name);
     let ctx = painter.ctx();
     let (rect, size) = icon_pixels(ctx, rect);
@@ -914,5 +1035,84 @@ fn valor_icons_render_at_menu_size() {
     for id in ["heart", "dots-three", "queue", "restart", "play", "wishlist", "4k", "remote-wifi", "episodes", "picture-in-picture", "speedometer", "subtitles", "sidebar-collapse", "nav.favourites", "nav.history", "nav.library", "nav.lists", "nav.stream", "nav.playlists", "nav.scans", "nav.this_pc", "fix-match"] {
         let image = render_svg_to_image(supplied(id).unwrap(), 20, 20).unwrap();
         assert!(image.pixels.iter().any(|pixel| pixel.a() > 128), "{id}");
+    }
+}
+
+#[test]
+fn vlc_icon_mappings_resolve_to_bundled_svgs() {
+    for preserved in [
+        "settings.tmdb",
+        "settings.omdb",
+        "settings.trakt",
+        "settings.discord",
+        "settings.opensubtitles",
+        "settings.introdb",
+        "settings.theintrodb",
+        "logo.valor",
+    ] {
+        assert_eq!(Icon::resolve_vlc_key(preserved), None, "{preserved}");
+    }
+
+    for id in [
+        "nav.stream",
+        "nav.library",
+        "nav.select_media",
+        "nav.this_pc",
+        "nav.history",
+        "nav.playlists",
+        "nav.favourites",
+        "nav.theme",
+        "nav.scans",
+        "nav.lists",
+        "heart",
+        "heart-fill",
+        "heart-break",
+        "heart-break-fill",
+        "settings.eyedropper",
+        "settings.download",
+        "settings.external",
+        "settings.info_circle",
+        "settings.integrations",
+        "settings.shield",
+        "settings.keyboard",
+        "settings.picture",
+        "settings.pointer",
+        "settings.power",
+        "settings.sliders",
+        "settings.layers",
+        "dock.autonext",
+        "dock.fast_forward",
+        "dock.picture",
+        "dock.studio",
+        "transport.volume",
+        "transport.volume_mute",
+        "transport.exit_fullscreen",
+        "transport.forward_10",
+        "transport.rewind_10",
+        "caret-left",
+        "caret-right",
+        "caret-down",
+        "arrows-clockwise",
+        "dots-three",
+        "dots-three-vertical",
+        "speaker-simple-slash",
+        "music-note-simple",
+        "magnifying-glass",
+        "film-strip",
+        "picture-in-picture",
+        "remote-wifi",
+        "screencast",
+        "speedometer",
+        "restart",
+        "action.bookmark",
+        "bookmark-fill",
+        "sidebar-collapse",
+        "sidebar-expand",
+    ] {
+        let key = Icon::resolve_vlc_key(id).unwrap_or_else(|| panic!("unmapped: {id}"));
+        assert!(
+            crate::skins::vlc::icons::svg_bytes(key).is_some(),
+            "{id} -> {key} has no bundled VLC SVG"
+        );
     }
 }

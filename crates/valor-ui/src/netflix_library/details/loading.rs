@@ -2,6 +2,18 @@ use super::*;
 
 /// Pending remote inspection uses the same surface and dismiss target as the title.
 pub fn show_loading(ctx: &Context, reduced: bool, status: Option<&str>) -> bool {
+    loading_modal(ctx, reduced, status, None, None)
+}
+
+pub fn show_archive_loading(ctx: &Context, reduced: bool, heading: Option<&str>) -> bool {
+    loading_modal(ctx, reduced, None, heading, None)
+}
+
+pub fn show_remote_loading(ctx: &Context, reduced: bool, heading: Option<&str>, art: Option<&TextureHandle>) -> bool {
+    loading_modal(ctx, reduced, None, heading, art)
+}
+
+fn loading_modal(ctx: &Context, reduced: bool, status: Option<&str>, heading: Option<&str>, art: Option<&TextureHandle>) -> bool {
     let screen = ctx.content_rect();
     let rect = detail_rect(screen);
     let modal = detail_modal(rect, 195).show(ctx, |ui| {
@@ -17,12 +29,24 @@ pub fn show_loading(ctx: &Context, reduced: bool, status: Option<&str>) -> bool 
             let r = Rect::from_min_size(origin + vec2(x, y), vec2(width, height));
             crate::motion::skeleton_rad(ui, r, radius, reduced);
         };
-        ui.painter().rect_filled(
-            Rect::from_min_size(origin, vec2(width, h)),
-            10,
-            Color32::from_rgb(36, 38, 44),
-        );
-        block(pad, h - 126., w * 0.56, 42., 5.);
+        if let Some(tex) = art {
+            let hero = Rect::from_min_size(origin, vec2(width, h));
+            crate::design_tokens::paint_cover_image(ui, tex, hero, CornerRadius::same(10));
+            ui.painter().rect_filled(hero, 10, Color32::from_black_alpha(155));
+        } else {
+            block(0., 0., width, h, 10.);
+        }
+        if let Some(heading) = heading {
+            let mut job = egui::text::LayoutJob::simple(
+                heading.to_owned(), FontId::proportional(if width > 600. { 30. } else { 21. }),
+                Color32::WHITE, w,
+            );
+            job.wrap.max_rows = 2;
+            let title = ui.painter().layout_job(job);
+            ui.painter().galley(origin + vec2(pad, h - 84. - title.size().y), title, Color32::WHITE);
+        } else {
+            block(pad, h - 126., w * 0.56, 42., 5.);
+        }
         block(pad, h - 64., 110., 40., 5.);
         for i in 0..2 {
             block(pad + 122. + i as f32 * 48., h - 64., 40., 40., 20.);

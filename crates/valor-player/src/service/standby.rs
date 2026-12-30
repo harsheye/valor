@@ -238,13 +238,28 @@ impl PlayerCore {
                 "sub-delay",
                 "sub-pos",
                 "sub-scale",
+                "panscan",
+                "video-zoom",
             ] {
                 if let Ok(value) = old.get_property::<f64>(property) {
                     let _ = mpv.set_property(property, value);
                 }
             }
-            if let Ok(mute) = old.get_property::<bool>("mute") {
-                let _ = mpv.set_property("mute", mute);
+            for property in [
+                "sub-color",
+                "sub-font",
+                "sub-border-style",
+                "sub-back-color",
+                "sub-ass-override",
+            ] {
+                if let Ok(value) = old.get_property::<String>(property) {
+                    let _ = mpv.set_property(property, value.as_str());
+                }
+            }
+            for property in ["mute", "sub-bold", "keepaspect"] {
+                if let Ok(value) = old.get_property::<bool>(property) {
+                    let _ = mpv.set_property(property, value);
+                }
             }
             // Carry the user's selected audio & subtitle tracks across episode transitions.
             if let Some(aid) = self

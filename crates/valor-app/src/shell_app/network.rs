@@ -54,7 +54,20 @@ fn save_zip_collection(
     };
     let now = chrono::Utc::now().timestamp();
     map.retain(|_, v| remote_zip::is_cached_fresh(v, retention_minutes, now));
-    map.insert(input.to_owned(), col.to_cached(now));
+    // A directory-only background check has no local-header offsets.
+    let mut next = col.to_cached(now);
+    if let Some(previous) = map.get(input) {
+        for (new, old) in next.archives.iter_mut().zip(&previous.archives) {
+            if new.url == old.url && new.len == old.len && new.tag == old.tag
+                && new.entries == old.entries
+            {
+                for (&offset, &start) in &old.starts {
+                    new.starts.entry(offset).or_insert(start);
+                }
+            }
+        }
+    }
+    map.insert(input.to_owned(), next);
     if let Ok(json) = serde_json::to_string(&map) {
         if let Err(error) = db.set_kv(ZIP_ARCHIVE_CACHE_KV, &json) {
             tracing::warn!(%error, "Could not persist network data");
@@ -62,24 +75,29 @@ fn save_zip_collection(
     }
 }
 
-fn record_zip_start(
+fn checkpoint_zip(
     db: &valor_core::db::Database,
     input: &str,
-    archive_url: &str,
-    entry_offset: u64,
-    data_start: u64,
+    stream: &Stream,
 ) {
     let Ok(Some(json)) = db.get_kv(ZIP_ARCHIVE_CACHE_KV) else { return };
     let Ok(mut map) = serde_json::from_str::<HashMap<String, remote_zip::CachedCollection>>(&json) else { return };
-    if let Some(col) = map.get_mut(input) {
-        if let Some(arch) = col.archives.iter_mut().find(|a| a.url == archive_url) {
-            if arch.starts.insert(entry_offset, data_start) != Some(data_start) {
-                if let Ok(next) = serde_json::to_string(&map) {
-                    if let Err(error) = db.set_kv(ZIP_ARCHIVE_CACHE_KV, &next) {
-                        tracing::warn!(%error, "Could not persist network data");
-                    }
-                }
+    let Some(col) = map.get_mut(input) else { return };
+    if stream.checkpoint_index(col, chrono::Utc::now().timestamp()) {
+        if let Ok(next) = serde_json::to_string(&map) {
+            if let Err(error) = db.set_kv(ZIP_ARCHIVE_CACHE_KV, &next) {
+                tracing::warn!(%error, "Could not persist ZIP resume index");
             }
+        }
+    }
+}
+
+impl Network {
+    pub(super) fn checkpoint_zip_for(&self, db: &valor_core::db::Database, path: &std::path::Path, fingerprint: &str) {
+        let Some(stream) = &self.stream else { return };
+        if !stream.urls.iter().any(|url| Some(url.as_str()) == path.to_str()) { return; }
+        if let Some(input) = self.saved.get(fingerprint) {
+            checkpoint_zip(db, input, stream);
         }
     }
 }
@@ -139,7 +157,16 @@ struct SourcePicker {
 
 #[derive(Default)]
 pub(super) struct Network {
+    request_id: u64,
+    lookup_title: String,
+    lookup: Option<mpsc::Receiver<valor_ui::shell_state::TmdbSeriesInfo>>,
+    details: Option<valor_ui::shell_state::TmdbSeriesInfo>,
+    stop: remote_zip::PreviewCancel,
+    events: Option<mpsc::Receiver<(u64, remote_zip::PreviewEvent)>>,
+    repaint: Option<egui::Context>,
+    size: Option<u64>,
     next_markers: Option<NextMarkers>,
+    preview_stream: Option<(usize, mpsc::Receiver<Option<Stream>>, Option<Stream>)>,
     pending: Option<mpsc::Receiver<Outcome>>,
     archive_hint: Option<mpsc::Receiver<()>>,
     loading_zip: bool,
@@ -260,6 +287,7 @@ impl Network {
 
 impl Network {
     pub(super) fn refresh_availability(&self, state: &mut valor_ui::shell_state::ShellState) {
+        state.history_zip_links.clone_from(&self.saved);
         let live: std::collections::HashSet<_> = self.stream.iter()
             .flat_map(|stream| stream.urls.iter().map(String::as_str)).collect();
         let live_names: std::collections::HashSet<_> = live.iter()
@@ -290,21 +318,49 @@ impl Network {
         self.pending = Some(rx);
         self.pending_since = Some(std::time::Instant::now());
         self.result = None;
+        let ctx = self.repaint.clone();
         std::thread::spawn(move || {
             let _ = tx.send(f());
+            if let Some(ctx) = ctx { ctx.request_repaint(); }
         });
     }
     pub(super) fn open(&mut self, input: String) {
         self.resume = None;
         self.submit(input);
     }
+    pub(super) fn dismiss_preview(&mut self) {
+        self.stop.cancel();
+        self.lookup = None;
+        self.details = None;
+        self.events = None;
+        self.pending = None;
+        self.result = None;
+        self.zip_preview = None;
+        self.archive = None;
+        self.source_picker = None;
+    }
     // The proxy classifies the source before we decide whether a saved
     // archive entry can be resumed. Retries use exactly the same probe.
     pub(super) fn submit(&mut self, input: String) {
+        self.stop.cancel();
+        self.lookup = None;
+        self.details = None;
+        self.lookup_title.clear();
+        self.stop = remote_zip::PreviewCancel::new();
+        self.request_id = self.request_id.wrapping_add(1);
+        let id = self.request_id;
+        let stop = self.stop.clone();
+        let ctx = self.repaint.clone();
+        let (events, rx) = mpsc::channel();
+        self.events = Some(rx);
+        self.size = None;
+        if let Some(ctx) = &ctx { ctx.request_repaint(); }
+        self.preview_stream = None;
         self.remember = true;
         self.picked_link = false;
         self.source_picker = None;
         let links = direct::links(&input);
+        tracing::info!(id, count = links.len(), "remote links resolved");
         let input = links.join("\n");
         self.input = input.clone();
         self.loading_zip = remote_zip::url_hints_zip(&input) || remote_zip::split_links(&input).len() > 1;
@@ -323,7 +379,12 @@ impl Network {
             return;
         }
         self.run(move || {
-            remote_zip::inspect_with_archive_hint(input, || { let _ = tx.send(()); }).map(|res| match res {
+            let wake = ctx.clone();
+            remote_zip::inspect_events(input, || { let _ = tx.send(()); if let Some(ctx) = &ctx { ctx.request_repaint(); } }, stop, Arc::new(move |event| {
+                if events.send((id, event)).is_ok() {
+                    if let Some(ctx) = &wake { ctx.request_repaint(); }
+                }
+            })).map(|res| match res {
                 InspectedSource::Direct(d) => NetOutcome::DirectPreview(d),
                 InspectedSource::List(c) => NetOutcome::List(c),
             })
@@ -336,7 +397,7 @@ impl Network {
             self.resume = None;
             self.opening = false;
         }
-        if !matches!(outcome, Ok(NetOutcome::List(_))) {
+        if outcome.is_err() {
             self.zip_preview = None;
         }
         self.result = Some(outcome);
@@ -346,6 +407,7 @@ impl Network {
     }
     pub(super) fn abort_resume(&mut self) {
         if self.resume.take().is_some() {
+            self.stop.cancel();
             self.pending = None;
             self.result = None;
         }
@@ -353,6 +415,43 @@ impl Network {
     pub(super) fn cancel_resume(&mut self) {
         self.resume = None;
     }
+    pub(super) fn preview_path(
+        &mut self,
+        path: &std::path::Path,
+        cache: valor_core::settings::NetworkCache,
+        ctx: &egui::Context,
+    ) -> Option<PathBuf> {
+        // The hero decoder would open a second connection and could consume
+        // the response reserved for Play on a single-use direct link.
+        if let Some(Ok(NetOutcome::DirectPreview(media))) = &self.result {
+            if path == std::path::Path::new(&media.url) { return None; }
+        }
+        let Some(index) = path.to_str()?.strip_prefix("http://127.0.0.1:0/valor-zip/") else {
+            return Some(path.to_owned());
+        };
+        let index = index.parse::<usize>().ok()?;
+        if self.preview_stream.as_ref().is_none_or(|p| p.0 != index) {
+            let Some(Ok(NetOutcome::List(collection))) = &self.result else { return None };
+            let collection = collection.clone();
+            let (tx, rx) = mpsc::channel();
+            self.preview_stream = Some((index, rx, None));
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let stream = match collection.select_with_cache(index, cache) {
+                    Ok(remote_zip::Source::Play(stream)) => Some(stream),
+                    _ => None,
+                };
+                let _ = tx.send(stream);
+                ctx.request_repaint();
+            });
+        }
+        let (_, rx, stream) = self.preview_stream.as_mut()?;
+        if stream.is_none() {
+            *stream = rx.try_recv().ok()?;
+        }
+        Some(stream.as_ref()?.url.clone().into())
+    }
+
     pub(super) fn busy(&self) -> bool {
         self.pending.is_some() || self.result.is_some() || self.source_picker.is_some()
     }
@@ -375,7 +474,22 @@ fn proxy_name(name: &str) -> String {
 type Item = valor_ui::shell_state::ServerMediaItem;
 const CATALOG: &str = "zip_library_v1";
 fn identify(name: &str) -> valor_library::parser::ParsedFilename {
-    valor_library::parser::parse_media_filename(&name.replace('\\', "/"))
+    let name = percent_encoding::percent_decode_str(name).decode_utf8_lossy();
+    let mut name = name.replace('\\', "/");
+    // A bare title can end in a year or episode token, not a file extension.
+    static END_TOKEN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\.(?:\d{4}|s\d{1,2}e\d{1,3}|\d{1,2}x\d{1,3})$").unwrap()
+    });
+    if END_TOKEN.is_match(&name) { name.push_str(".mkv"); }
+    let mut parsed = valor_library::parser::parse_media_filename(&name);
+    static TAG: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b(?:4k|576p|hdr10?|hdr|dvdrip|remux|av1|h[ .]?26[45]|dts|aac|ddp|atmos|web[ -]dl)\b").unwrap()
+    });
+    if let Some(tag) = TAG.find(&parsed.title).filter(|m| m.start() > 0) {
+        parsed.title.truncate(tag.start());
+        parsed.title = parsed.title.trim_end_matches([' ', '-', '.', '[', '(']).to_owned();
+    }
+    parsed
 }
 fn direct_item(
     media: &DirectMedia,
@@ -402,7 +516,7 @@ fn direct_item(
         .map(str::to_owned)
         .or_else(|| {
             (!parsed.title.trim().is_empty()
-                && !valor_player::is_generic_or_opaque_remote_title(&parsed.title))
+                && (!valor_player::is_generic_or_opaque_remote_title(&parsed.title) || network_titles::is_numeric_title(&parsed.title)))
             .then(|| parsed.title.trim_matches(['.', ' ', '·']).to_owned())
         })
         .filter(|s| !s.is_empty())
@@ -473,6 +587,34 @@ fn parse_resolution_height(res: &str) -> Option<u32> {
         "720P" | "HD" => Some(720),
         "480P" | "SD" => Some(480),
         _ => None,
+    }
+}
+
+fn reuse_title_details(row: &mut Item, state: &mut ShellState) {
+    let fp = &row.fingerprint;
+    let kind = if row.episode_number.is_some() { "tv" } else { "movie" };
+    let known = row.tmdb_id.filter(|id| *id > 0);
+    if !state.tmdb_library_details.contains_key(fp) {
+        let pattern = network_titles::title_pattern(&row.title);
+        let mut candidates = state.tmdb_library_details.values().filter(|info| {
+            info.media_type == kind && info.tmdb_id > 0 && match known {
+                Some(id) => info.tmdb_id == id,
+                None => row.year.is_some_and(|year| info.release_year.parse::<u32>() == Ok(year))
+                    && pattern.as_ref().is_some_and(|p| p.is_match(&info.name)),
+            }
+        });
+        if let Some(info) = candidates.next().cloned() {
+            if candidates.all(|other| other.tmdb_id == info.tmdb_id) {
+                state.tmdb_library_details.insert(fp.clone(), info);
+            }
+        }
+    }
+    if let Some(info) = state.tmdb_library_details.get(fp)
+        .filter(|d| d.media_type == kind && known.is_none_or(|id| id == d.tmdb_id)) {
+        row.tmdb_id = Some(info.tmdb_id);
+        let telemetry = state.media_telemetry.entry(fp.clone()).or_default();
+        telemetry.fingerprint = fp.clone();
+        telemetry.tmdb_id = row.tmdb_id;
     }
 }
 
@@ -1266,6 +1408,7 @@ impl ValorShellApp {
 
     pub(super) fn poll_network(&mut self, parent: &egui::Ui) {
         let ctx = parent.ctx();
+        self.network.repaint = Some(ctx.clone());
         let reduced = stream_ui::reduced_motion(&self.state);
         if let Some(since) = self.network.stream_idle_since {
             let mins = self.state.settings.network_cache.retention_minutes;
@@ -1324,6 +1467,60 @@ impl ValorShellApp {
             }
         }
         let net = &mut self.network;
+        if let Some(events) = &net.events {
+            for (id, event) in events.try_iter() {
+                if id != net.request_id { continue; }
+                match event {
+                    remote_zip::PreviewEvent::Kind(zip) => net.loading_zip = zip,
+                    remote_zip::PreviewEvent::Headers(size, _, seekable) => {
+                        net.size = size;
+                        tracing::info!(id, seekable, "received preview headers");
+                    }
+                    remote_zip::PreviewEvent::Name(name) => {
+                        selector::ZipPreview::update_name(&mut net.zip_preview, &name);
+                    }
+                }
+            }
+        }
+        if !net.loading_zip && !self.tmdb_token.trim().is_empty() {
+            if let Some(preview) = &net.zip_preview {
+                let info = &preview.info;
+                if !net.lookup_title.eq_ignore_ascii_case(&info.title) {
+                    let title = info.title.clone();
+                    net.lookup_title = title.clone();
+                    net.details = None;
+                    let year = info.year;
+                    let kind = if info.episode.is_some() { "tv" } else { "movie" };
+                    let token = self.tmdb_token.clone();
+                    let ctx = ctx.clone();
+                    let stop = net.stop.clone();
+                    let (tx, rx) = mpsc::channel();
+                    net.lookup = Some(rx);
+                    std::thread::spawn(move || {
+                        if stop.is_cancelled() { return; }
+                        let Some(id) = network_titles::search_id(&token, kind, &title, year) else {
+                            drop(tx);
+                            ctx.request_repaint();
+                            return;
+                        };
+                        if stop.is_cancelled() { return; }
+                        let publish = |info: &valor_ui::shell_state::TmdbSeriesInfo| {
+                            if !stop.is_cancelled() && tx.send(info.clone()).is_ok() { ctx.request_repaint(); }
+                        };
+                        if let Some(info) = fetch_progressive_details(&token, kind, id, publish) { publish(&info); }
+                        drop(tx);
+                        ctx.request_repaint();
+                    });
+                }
+            }
+            while let Some(rx) = &net.lookup {
+                match rx.try_recv() {
+                    Ok(info) => net.details = Some(info),
+                    Err(mpsc::TryRecvError::Disconnected) => net.lookup = None,
+                    Err(mpsc::TryRecvError::Empty) => break,
+                }
+            }
+        }
         if let Some(rx) = &net.pending {
             match rx.try_recv() {
                 Err(mpsc::TryRecvError::Empty) => {
@@ -1332,7 +1529,7 @@ impl ValorShellApp {
                 r => {
                     net.pending = None;
                     if let Some(start) = net.pending_since {
-                        tracing::debug!(elapsed_ms = start.elapsed().as_millis() as u64,
+                        tracing::info!(id = net.request_id, elapsed_ms = start.elapsed().as_millis() as u64,
                             archive = net.loading_zip, "Remote inspection complete");
                     }
                     let outcome = r.unwrap_or(Err("Unable to inspect this stream."));
@@ -1347,6 +1544,7 @@ impl ValorShellApp {
                         }
                     }
                     if let Err(error) = &outcome {
+                        tracing::warn!(id = net.request_id, cause = error, "remote inspection failed");
                         let input = net.input.clone();
                         net.reject_saved_link(&input, error, &mut self.state);
                     }
@@ -1380,7 +1578,19 @@ impl ValorShellApp {
                 }
             }
         }
+        if let Some(Ok(NetOutcome::DirectPreview(media))) = &net.result {
+            let fp = valor_core::network_history::key(&media.url);
+            if let Some(info) = net.details.take().filter(|_| !self.state.tmdb_overrides.contains_key(&fp)) {
+                self.state.tmdb_library_details.insert(fp.clone(), info);
+            }
+            valor_ui::netflix_library::details::set_preview_pending(ctx, &fp, net.lookup.is_some());
+        }
         if net.pending.is_none() && net.result.is_none() {
+            if let (Some(fp), Some(info)) = (&self.opening_art, net.details.take()) {
+                if self.opening_media.is_some() && !self.state.tmdb_overrides.contains_key(fp) {
+                    self.state.tmdb_library_details.insert(fp.clone(), info);
+                }
+            }
             return;
         }
         if matches!(net.result, Some(Ok(NetOutcome::Play(_)))) {
@@ -1388,8 +1598,8 @@ impl ValorShellApp {
             let url = stream.url.clone();
             let paths = stream.urls.iter().map(PathBuf::from).collect();
             let start_index = stream.index;
-            if let Some((a_url, e_off, d_start)) = stream.cached_start() {
-                record_zip_start(&self.db, &net.input, &a_url, e_off, d_start);
+            if self.state.settings.network_cache.retention_minutes > 0 {
+                checkpoint_zip(&self.db, &net.input, &stream);
             }
             net.stream = Some(stream);
             net.stream_idle_since = None;
@@ -1458,7 +1668,7 @@ impl ValorShellApp {
                 if self.state.settings.skin_id.eq_ignore_ascii_case("netflix") {
                     let (preview, item) = direct::preview(media, &mut self.state, &self.positions);
                     net.archive = Some(preview);
-                    if has_tmdb_key { self.refresh_matches(vec![item]); }
+                    if has_tmdb_key && net.lookup_title.is_empty() && item.episode_number.is_some() { self.refresh_matches(vec![item]); }
                 }
             } else if let Some(Ok(NetOutcome::List(collection))) = &net.result {
                 let mut rows: Vec<_> = collection.entries.iter().enumerate()
@@ -1466,6 +1676,7 @@ impl ValorShellApp {
                     .map(|(index,e)| {
                         let mut row = item(&e.name, e.size, format!("http://127.0.0.1:0/valor-zip/{index}"));
                         apply_archive_metadata(&mut row, &self.state);
+                        reuse_title_details(&mut row, &mut self.state);
                         (index, row)
                     }).collect();
                 let items: Vec<_> = rows.iter().map(|(_,r)| selector::SelectorItem {
@@ -1476,8 +1687,19 @@ impl ValorShellApp {
                     supported: true,
                 }).collect();
                 net.selector_ui.prepare(&items, &self.state, &self.positions);
-                if let Some(preview) = net.zip_preview.take() {
+                if let Some(mut preview) = net.zip_preview.take() {
+                    preview.prefetch(ctx, &self.tmdb_token);
                     preview.reconcile(&items, &mut net.selector_ui);
+                }
+                if let Some((_, row)) = rows.first_mut() {
+                    if let Some(hit) = net.selector_ui.active_match.as_ref().filter(|hit| hit.id > 0
+                        && row.tmdb_id.is_none()
+                        && (hit.media_type == "tv") == row.episode_number.is_some()
+                        && network_titles::title_pattern(&row.title).is_some_and(|p| p.is_match(&hit.title))
+                        && row.year.is_none_or(|year| hit.year == year.to_string())) {
+                        row.tmdb_id = Some(hit.id);
+                        reuse_title_details(row, &mut self.state);
+                    }
                 }
                 let mut history = HashMap::new();
                 let mut refresh = Vec::new();
@@ -1495,7 +1717,7 @@ impl ValorShellApp {
                 net.archive = Archive::new(entries, history);
                 if net.archive.is_none() {
                     net.result = Some(Err("No playable titles found in this archive."));
-                } else if has_tmdb_key {
+                } else if has_tmdb_key && (refresh.len() > 1 || refresh[0].episode_number.is_some()) {
                     self.refresh_matches(refresh);
                 }
             }
@@ -1525,15 +1747,23 @@ impl ValorShellApp {
                 }
             }
         } else if net.result.is_none() && self.state.settings.skin_id.eq_ignore_ascii_case("netflix") {
-            if let Some(preview) = &mut net.zip_preview {
+            if let Some(preview) = net.zip_preview.as_mut().filter(|_| net.loading_zip) {
                 preview.prefetch(ctx, &self.tmdb_token);
             }
-            cancel = valor_ui::netflix_library::details::show_loading(ctx, reduced, None);
+            let mut heading = net.zip_preview.as_ref().map(selector::ZipPreview::heading);
+            if let Some(size) = net.size {
+                heading = Some(heading.map_or_else(|| formatted_size(size), |s| format!("{s} · {}", formatted_size(size))));
+            }
+            let art = net.details.as_ref().and_then(|info| {
+                let path = info.backdrop_path.as_ref().or(info.poster_path.as_ref())?;
+                self.textures.get_or_request(ctx, &path.to_string_lossy(), Some(path))
+            });
+            cancel = valor_ui::netflix_library::details::show_remote_loading(ctx, reduced, heading.as_deref(), art);
         } else {
             let modal = stream_ui::contents(parent, reduced, |ui| {
                 match &net.result {
                     None => {
-                        cancel = if let Some(preview) = &mut net.zip_preview {
+                        cancel = if let Some(preview) = net.zip_preview.as_mut().filter(|_| net.loading_zip) {
                             preview.show(ui, reduced, &self.tmdb_token)
                         } else {
                             selector::show_loading(ui, !net.loading_zip, reduced)
@@ -1674,16 +1904,20 @@ impl ValorShellApp {
             ));
             cancel = true;
         }
-        if cancel || pick.is_some() {
+        let prepared = if cancel || pick.is_some() {
             net.archive = None;
-        }
+            self.hero_preview.stop();
+            net.preview_stream.take().and_then(|(index, _, stream)| {
+                stream.filter(|_| Some(index) == pick)
+            })
+        } else {
+            None
+        };
         if cancel {
+            net.dismiss_preview();
             if !edit {
                 net.resume = None;
             }
-            net.pending = None;
-            net.zip_preview = None;
-            net.result = None;
         } else if let Some(i) = pick {
             match net.result.take() {
                 Some(Ok(NetOutcome::List(a))) => {
@@ -1700,7 +1934,10 @@ impl ValorShellApp {
                     net.resume = Some((fp, seconds));
                     net.opening = true;
                     let cache = self.state.settings.network_cache;
-                    net.run(move || a.select_with_cache(i, cache).map(NetOutcome::from));
+                    net.run(move || match prepared {
+                        Some(stream) => Ok(NetOutcome::from(remote_zip::Source::Play(stream))),
+                        None => a.select_with_cache(i, cache).map(NetOutcome::from),
+                    });
                 }
                 Some(Ok(NetOutcome::DirectPreview(media))) => {
                     let seconds = start_secs.unwrap_or_else(|| self.resume_secs_for(std::path::Path::new(&media.url)));
@@ -1719,6 +1956,7 @@ impl ValorShellApp {
     }
 
     fn play_direct(&mut self, media: DirectMedia, resume_secs: f64) {
+        tracing::info!(resume = resume_secs > 0.0, "remote play");
         let reg = self.register_direct_item(&media);
         let display_title = self
             .state
@@ -1748,6 +1986,7 @@ impl ValorShellApp {
         self.player_error = None;
         self.playback_started_at = chrono::Utc::now();
         self.begin_opening(display_title);
+        self.opening_art = Some(reg.fingerprint.clone());
         self.open_remote_media(media.url, resume_secs, Some(reg));
     }
 }
@@ -1764,6 +2003,28 @@ fn should_expire_zip_stream(retention_minutes: i32, elapsed: std::time::Duration
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn zip_background_validation_preserves_only_matching_offsets() {
+        let db = valor_core::db::Database::in_memory().unwrap();
+        let mut cached = remote_zip::CachedCollection {
+            archives: vec![remote_zip::CachedArchive {
+                url: "http://127.0.0.1:1/archive".into(), len: 5000, tag: Some("v1".into()),
+                entries: vec![], starts: [(100, 145)].into(),
+            }],
+            entries: vec![], saved_at_epoch_secs: 0,
+        };
+        let save = |index| save_zip_collection(&db, 5, "link",
+            &remote_zip::Collection::from_cached(index).unwrap());
+        let starts = || load_zip_collection(&db, 5, "link").unwrap().to_cached(0).archives[0].starts.clone();
+        save(cached.clone());
+        cached.archives[0].starts.clear();
+        save(cached.clone());
+        assert_eq!(starts().get(&100), Some(&145));
+        cached.archives[0].tag = Some("v2".into());
+        save(cached);
+        assert!(starts().is_empty());
+    }
+
     #[test]
     fn direct_paste_after_archive_retry_uses_its_own_preview_and_position() {
         use std::io::{BufRead, BufReader, Write};
@@ -1786,7 +2047,81 @@ mod tests {
         assert!(!net.resuming());
         assert!(matches!(&net.result, Some(Ok(NetOutcome::DirectPreview(media)))
             if media.url == url && media.size_bytes == Some(4)));
+        assert!(net.preview_path(std::path::Path::new(&url), Default::default(), &egui::Context::default()).is_none());
         server.join().unwrap();
+    }
+
+    #[test]
+    fn archive_reuses_matching_movie_across_releases() {
+        let mut state = ShellState::new();
+        state.tmdb_library_details.insert("previous".into(), valor_ui::shell_state::TmdbSeriesInfo {
+            name: "Don't Move".into(), release_year: "2024".into(), media_type: "movie".into(),
+            tmdb_id: 1063877, overview: "Saved overview".into(), ..Default::default()
+        });
+        let mut row = item("Dont.Move.2024.2160p.mkv", 456, String::new());
+        reuse_title_details(&mut row, &mut state);
+        assert_eq!(row.tmdb_id, Some(1063877));
+        assert_eq!(state.tmdb_library_details[&row.fingerprint].overview, "Saved overview");
+        let mut other = item("Dont.Move.2004.mkv", 123, String::new());
+        reuse_title_details(&mut other, &mut state);
+        assert_eq!(other.tmdb_id, None);
+    }
+
+    #[test]
+    fn pasted_zip_refreshes_resume_after_movie_match() {
+        use egui::{Event, PointerButton, RawInput};
+        use valor_core::models::PlaybackPosition;
+
+        let ctx = egui::Context::default();
+        valor_ui::cnx_theme::install_cnx_fonts(&ctx);
+        let mut state = ShellState::new();
+        state.settings.skin_id = "netflix".into();
+        let mut old = item("The.Voyeurs.2021.1080p.mkv", 123, String::new());
+        old.tmdb_id = Some(645710);
+        let new = item("The.Voyeurs.2021.2160p.mkv", 456,
+            "http://127.0.0.1:0/valor-zip/7".into());
+        assert_ne!(old.fingerprint, new.fingerprint);
+        let mut history = HashMap::from([(old.fingerprint.clone(), PlaybackPosition {
+            fingerprint: old.fingerprint.clone(), position_secs: 3197., duration_secs: 6980.,
+            completed: false, updated_at: chrono::Utc::now(),
+        })]);
+        state.all_remote_items.push(old.clone());
+        let mut archive = Archive::new(vec![(7, new.media_item())], HashMap::new()).unwrap();
+        let mut textures = valor_ui::LruTextureCache::new();
+        let mut clicked = None;
+        let mut frame = |state: &mut ShellState, history: &HashMap<_, _>, time, events, label| {
+            let mut out = ctx.run_ui(RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1100., 920.))),
+                time: Some(time), events, ..Default::default()
+            }, |ui| {
+                if let ArchiveAction::Play(i, secs) = archive.show(ui.ctx(), state, history, &mut textures, &mut true) {
+                    clicked = Some((i, secs));
+                }
+            });
+            out.textures_delta.clear();
+            out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => Some(t.pos + t.galley.size()/2.),
+                _ => None
+            })
+        };
+        frame(&mut state, &history, 0., vec![], "Play");
+        assert!(frame(&mut state, &history, 0.5, vec![], "Play").is_some());
+        state.media_telemetry.entry(new.fingerprint).or_default().tmdb_id = Some(645710);
+        state.bump_data_revision();
+        assert!(frame(&mut state, &history, 0.6, vec![], "Resume").is_some());
+        history.get_mut(&old.fingerprint).unwrap().completed = true;
+        state.bump_data_revision();
+        assert!(frame(&mut state, &history, 0.7, vec![], "Play").is_some());
+        history.get_mut(&old.fingerprint).unwrap().completed = false;
+        state.bump_data_revision();
+        let pos = frame(&mut state, &history, 0.8, vec![], "Resume").unwrap();
+        for pressed in [true, false] {
+            frame(&mut state, &history, if pressed { 0.9 } else { 1. }, vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() },
+            ], "Resume");
+        }
+        assert_eq!(clicked, Some((7, 3197.)));
     }
 
     #[test]
@@ -1949,8 +2284,30 @@ mod tests {
 }
 
 #[test]
+fn replacing_remote_request_cancels_old_preview() {
+    let mut net = Network::default();
+    net.submit("rtsp://localhost/first".into());
+    let old = net.stop.clone();
+    let id = net.request_id;
+    net.submit("rtsp://localhost/second".into());
+    assert!(old.is_cancelled());
+    assert!(!net.stop.is_cancelled());
+    assert_ne!(net.request_id, id);
+    let result = net.pending.take().unwrap().recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+    assert!(matches!(result, Ok(NetOutcome::DirectPreview(media)) if media.url.ends_with("/second")));
+}
+
+#[test]
 fn remote_episode_tokens_and_movie_numbers() {
+    assert_eq!(identify("1917.2019").year, Some(2019));
+    assert_eq!(identify("Blade.Runner.2049.2017").title, "Blade Runner 2049");
+    assert_eq!(identify("Example.HDR10.REMUX-GRP.mkv").title, "Example");
+    for (file, title, year) in [("1917.2019.mkv", "1917", 2019), ("Blade%20Runner.2049.2017.1080p-GROUP.mkv", "Blade Runner 2049", 2017)] {
+        let parsed = identify(file);
+        assert_eq!((parsed.title.as_str(), parsed.year), (title, Some(year)));
+    }
     for (name, season, ep) in [
+        ("Show.1x02.mkv", 1, 2),
         ("On.Your.Ground.S01E01.1080p.DSNP.WEB-DL.AAC2.0.H.264-Marco.mkv", 1, 1),
         ("Show/Season 2/E03.mkv", 2, 3),
         ("Show/Season 2/04.mkv", 2, 4),

@@ -274,7 +274,7 @@ impl Music {
                         10,
                         if equalizer { t.soft_accent } else { t.accent },
                     );
-                    icons.paint_icon(
+                    music_icon(icons,
                         ui,
                         if equalizer { "sliders" } else { "folder-plus" },
                         badge.shrink(if equalizer { 7. } else { 10. }),
@@ -339,7 +339,7 @@ impl Music {
                                             vec2(38., 38.),
                                         );
                                         ui.painter().rect_filled(badge, 10, t.soft_accent);
-                                        icons.paint_icon(
+                                        music_icon(icons,
                                             ui,
                                             "transport.playlist",
                                             badge.shrink(9.),
@@ -368,7 +368,7 @@ impl Music {
                                             FontId::proportional(12.),
                                             t.text_secondary,
                                         );
-                                        icons.paint_icon(
+                                        music_icon(icons,
                                             ui,
                                             if exists {
                                                 "action.check"
@@ -853,7 +853,7 @@ impl Music {
                         _ => 0,
                     };
                 }
-                icons.paint_icon(
+                music_icon(icons,
                     ui,
                     "repeat",
                     hit.shrink(7.),
@@ -1211,7 +1211,8 @@ impl Music {
         netflix: bool,
     ) {
         use egui::{pos2, vec2, Align2, FontId, Rect, Sense};
-        let accent = if netflix {
+        let vlc = state.settings.skin_id == "vlc";
+        let accent = if vlc { state.settings.vlc_player_accent.map(|[r,g,b]|Color32::from_rgb(r,g,b)).unwrap_or(valor_ui::skins::vlc::tokens::raw::DARK_ACCENT_MAIN) } else if netflix {
             Color32::from_rgb(236, 24, 41)
         } else {
             t.accent
@@ -1258,9 +1259,9 @@ impl Music {
             state.music_summary = summary.clone();
             ui.ctx().request_repaint()
         }
-        let mut bounds = ui.max_rect().shrink2(vec2(24., 16.));
-        if netflix || !state.music_toolbar {
-            let bar = Rect::from_min_size(bounds.min, vec2(bounds.width(), 44.));
+        let mut bounds = ui.max_rect().shrink2(vec2(24., if vlc { 4. } else { 16. }));
+        if netflix || vlc || !state.music_toolbar {
+            let bar = Rect::from_min_size(bounds.min, vec2(bounds.width(), if vlc { 36. } else { 44. }));
             let mut start = bar.left();
             if netflix {
                 let heading = ui.painter().text(
@@ -1280,32 +1281,45 @@ impl Music {
                 start = count.right() + 12.;
             }
             let slot = ((bar.right() - 125. - start) / 4.).clamp(64., 106.);
-            let first = (bar.center().x - 2. * slot).max(start);
-            ui.painter().hline(
-                bar.x_range(),
-                bar.bottom(),
-                egui::Stroke::new(1., t.divider),
-            );
+            let first = if vlc { start } else { (bar.center().x - 2. * slot).max(start) };
+            if !vlc {
+                ui.painter().hline(
+                    bar.x_range(),
+                    bar.bottom(),
+                    egui::Stroke::new(1., t.divider),
+                );
+            }
             let mut active = None;
+            let n_tabs = 4usize;
+            let tab_area_w = (bar.right() - 110. - first).max(200.);
+            let tab_w = (tab_area_w / n_tabs as f32).clamp(72., 116.);
             for (i, name) in ["Tracks", "Favourites", "Queue", "Playlists"]
                 .iter()
                 .enumerate()
             {
-                let r =
-                    Rect::from_min_size(pos2(first + i as f32 * slot, bar.top()), vec2(slot, 44.));
                 let sel = i == state.music_tab;
+                let r = if vlc {
+                    Rect::from_min_size(pos2(first + i as f32 * (tab_w + 6.), bar.top()), vec2(tab_w, bar.height()))
+                } else {
+                    Rect::from_min_size(pos2(first + i as f32 * slot, bar.top()), vec2(slot, 44.))
+                };
+                let with_icon=vlc&&tab_w>=98.;
+                if with_icon{
+                    let svg=if sel{["songs-active","favorite-active","queue-two-tone","playlist-active"][i]}else{["songs","favorite","queue","playlist"][i]};
+                    valor_ui::skins::vlc::icons::draw_svg_icon(ui.painter(),r.left_center()+vec2(12.,0.),24.,if sel{accent}else{t.text_secondary},svg);
+                }
                 let label = ui.painter().text(
-                    r.center(),
-                    Align2::CENTER_CENTER,
+                    if with_icon{r.left_center()+vec2(28.,0.)}else{r.center()},
+                    if with_icon{Align2::LEFT_CENTER}else{Align2::CENTER_CENTER},
                     *name,
-                    FontId::proportional(if slot < 81. { 12. } else { 14. }),
+                    if vlc{valor_ui::skins::vlc::fonts::inter_regular(if tab_w<90.{12.}else{14.})}else{FontId::proportional(if slot < 81. { 12. } else { 14. })},
                     if sel {
-                        t.text_primary
+                        if vlc { accent } else { t.text_primary }
                     } else {
                         t.text_secondary
                     },
                 );
-                if sel {
+                if sel && !vlc {
                     active = Some(Rect::from_center_size(
                         pos2(r.center().x, r.bottom() - 1.),
                         vec2(label.width() + 14., 3.),
@@ -1321,14 +1335,16 @@ impl Music {
                     ui.ctx().request_repaint();
                 }
             }
-            if let Some(r) = valor_ui::ui_helpers::arke_glide_rect(
-                ui,
-                egui::Id::unique("audio_tab"),
-                Some(state.music_tab),
-                active,
-                state.settings_reduce_motion,
-            ) {
-                ui.painter().rect_filled(r, 2, accent);
+            if !vlc {
+                if let Some(r) = valor_ui::ui_helpers::arke_glide_rect(
+                    ui,
+                    egui::Id::unique("audio_tab"),
+                    Some(state.music_tab),
+                    active,
+                    state.settings_reduce_motion,
+                ) {
+                    ui.painter().rect_filled(r, 2, accent);
+                }
             }
             for (grid, name, offset) in [(true, "view-grid", 59.), (false, "view-list", 19.)] {
                 let c = bar.right_center() - vec2(offset, 0.);
@@ -1336,7 +1352,7 @@ impl Music {
                     ui.painter().rect_filled(
                         Rect::from_center_size(c, vec2(34., 32.)),
                         8,
-                        t.selected_fill,
+                        if vlc { accent.gamma_multiply(0.18) } else { t.selected_fill },
                     );
                 }
                 if icon(
@@ -1529,6 +1545,46 @@ impl Music {
             }
             left.min.y = card.bottom() + 16.;
         }
+        if songs.is_empty() && vlc && state.music_tab == 0 {
+            let center = left.center();
+            let icon_box = Rect::from_center_size(center - vec2(0., 56.), vec2(76., 76.));
+            ui.painter().rect(
+                icon_box,
+                16,
+                t.card_fill,
+                egui::Stroke::new(1., t.divider),
+                egui::StrokeKind::Inside,
+            );
+            valor_ui::skins::vlc::icons::draw_svg_icon(
+                ui.painter(),
+                icon_box.center(),
+                36.,
+                accent,
+                "music",
+            );
+            ui.painter().text(center + vec2(0., 23.), Align2::CENTER_CENTER, "Your music starts here", FontId::proportional(29.), t.text_primary);
+            ui.painter().text(center + vec2(0., 57.), Align2::CENTER_CENTER, "Drop audio files here or add a music folder.", FontId::proportional(14.), t.text_secondary);
+            for (offset, label) in [(-78., "Add folder"), (78., "Open files")] {
+                let button = Rect::from_center_size(center + vec2(offset, 105.), vec2(140., 42.));
+                let primary = label == "Add folder";
+                let button_style = egui::Button::new(egui::RichText::new(label)
+                    .color(if primary { t.text_on_accent } else { t.text_primary }))
+                    .fill(if primary { accent } else { t.card_fill })
+                    .stroke(egui::Stroke::new(1., t.divider))
+                    .corner_radius(5).min_size(button.size());
+                if ui.place(button, button_style).clicked() {
+                    let picker = rfd::FileDialog::new();
+                    if label == "Add folder" {
+                        if let Some(folder) = picker.pick_folder() {
+                            ui.data_mut(|data| data.insert_temp(egui::Id::unique("vlc_music_folder"), folder));
+                        }
+                    } else if let Some(paths) = picker.pick_files() {
+                        self.open_files(&paths);
+                    }
+                }
+            }
+            return;
+        }
         if songs.is_empty() {
             let (glyph, title, caption) = match state.music_tab {
                 1 => (
@@ -1553,7 +1609,7 @@ impl Music {
                 ),
             };
             let c = left.center();
-            icons.paint_icon(
+            music_icon(icons,
                 ui,
                 glyph,
                 Rect::from_center_size(c - vec2(0., 50.), egui::Vec2::splat(42.)),
@@ -1840,7 +1896,7 @@ impl Music {
                         if grid { 31. } else { 21. },
                         if new { accent } else { t.field_fill },
                     );
-                    icons.paint_icon(
+                    music_icon(icons,
                         ui,
                         if new {
                             "action.plus"
@@ -1909,13 +1965,16 @@ fn cover(ui: &mut egui::Ui, icons: &IconRegistry, info: &Info, r: egui::Rect, ac
         }
         ui.painter()
             .circle_filled(r.center(), r.width() * 0.18, accent);
-        icons.paint_icon(
+        music_icon(icons,
             ui,
             "transport.audio",
             r.shrink(r.width() * 0.39),
             Color32::WHITE,
         );
     }
+}
+fn music_icon(icons:&IconRegistry,ui:&mut egui::Ui,name:&str,r:egui::Rect,color:Color32){
+    icons.paint_icon(ui,name,r,color);
 }
 fn icon(
     ui: &mut egui::Ui,
@@ -1944,7 +2003,7 @@ fn icon(
         ("folder-plus", true, _) => "plus",
         _ => name,
     };
-    icons.paint_icon(
+    music_icon(icons,
         ui,
         glyph,
         r.shrink(if response.is_pointer_button_down_on() {

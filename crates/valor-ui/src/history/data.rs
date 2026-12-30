@@ -422,10 +422,10 @@ fn classify_kind(
 /// Legacy sessions store positions, not an elapsed-playback counter. Bound the
 /// forward position delta by elapsed time so rewinds and seeks do not become
 /// hours of watched time. This remains an estimate for paused/sped-up playback.
-fn session_watch_secs(session: &WatchSession) -> u32 {
+fn session_watch_secs(session: &WatchSession, since: chrono::DateTime<chrono::Utc>) -> f64 {
     let forward = (session.end_pos_secs - session.start_pos_secs).max(0.0);
-    let elapsed = (session.end_time - session.start_time).num_milliseconds().max(0) as f64 / 1000.0;
-    forward.min(elapsed).round() as u32
+    let elapsed = (session.end_time - since).num_milliseconds().max(0) as f64 / 1000.0;
+    forward.min(elapsed)
 }
 
 pub fn most_watched_in_range(groups: &[DayGroup], days: i64) -> Vec<MostWatchedItem> {
@@ -463,6 +463,23 @@ pub fn build_history_snapshot(
     selected_year: i32,
     trakt_connected: bool,
 ) -> Arc<HistoryState> {
+    snapshot_with_durations(sessions,items,tmdb_cache,details,trakt_watched_keys,confirmed_marks,
+        removed_session_ids,selected_year,trakt_connected,&HashMap::new())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn snapshot_with_durations(
+    sessions: &[WatchSession],
+    items: &[MediaItem],
+    tmdb_cache: &HashMap<String, TmdbSeriesInfo>,
+    details: &HashMap<String, TmdbSeriesInfo>,
+    trakt_watched_keys: &HashSet<String>,
+    confirmed_marks: &HashSet<String>,
+    removed_session_ids: &HashSet<String>,
+    selected_year: i32,
+    trakt_connected: bool,
+    durations: &HashMap<String, u32>,
+) -> Arc<HistoryState> {
     let mut item_by_fp: HashMap<&str, &MediaItem> = HashMap::with_capacity(items.len());
     for item in items {
         item_by_fp.insert(item.fingerprint.as_str(), item);
@@ -476,15 +493,36 @@ pub fn build_history_snapshot(
     let mut active_sessions: Vec<&WatchSession> = sessions
         .iter()
         .filter(|s| {
-            if removed_session_ids.contains(&s.id) {
-                return false;
-            }
             let low = s.item_title.to_lowercase();
             !low.contains("$recycle.bin") && !low.starts_with("$r")
         })
         .collect();
 
-    active_sessions.sort_by_key(|s| std::cmp::Reverse((s.end_time, s.start_time)));
+    // A progress save shares its opening timestamp with every other save
+    // in that playback. Sum only the time since the previous checkpoint, and
+    // drop the entire play if any checkpoint in it was removed.
+    active_sessions.sort_by(|a,b| (&a.fingerprint, a.start_time, a.end_time)
+        .cmp(&(&b.fingerprint, b.start_time, b.end_time)));
+    let mut seconds = HashMap::new();
+    let mut plays = Vec::new();
+    for group in active_sessions.chunk_by(|a,b| a.start_time == b.start_time && a.fingerprint == b.fingerprint) {
+        if group.iter().any(|s| removed_session_ids.contains(&s.id)) {
+            continue;
+        }
+        let mut play = (*group.last().unwrap()).clone();
+        play.start_pos_secs = group[0].start_pos_secs;
+        let mut since = play.start_time;
+        let mut watched = 0.;
+        for save in group {
+            watched += session_watch_secs(save, since);
+            since = save.end_time;
+        }
+        seconds.insert(group.last().unwrap().id.as_str(), watched.round() as u32);
+        plays.push(play);
+    }
+    plays.sort_by_key(|s| std::cmp::Reverse((s.end_time, s.start_time)));
+    let active_sessions = plays;
+    let watched_time = |s: &WatchSession| seconds[s.id.as_str()];
 
     let find_tmdb = |title: &str| -> Option<&TmdbSeriesInfo> {
         let key = crate::shell_state::ShellState::tmdb_cache_key(title);
@@ -507,7 +545,7 @@ pub fn build_history_snapshot(
 
     for s in &active_sessions {
         let d = s.start_time.with_timezone(&Local).date_naive();
-        let watched = session_watch_secs(s);
+        let watched = watched_time(s);
         total_watch_secs = total_watch_secs.saturating_add(watched);
         let stat = day_stats.entry(d).or_insert(HistoryDayStat {
             date: d,
@@ -540,12 +578,12 @@ pub fn build_history_snapshot(
         if d >= last30_start && d <= today {
             unique_now.insert(s.fingerprint.as_str());
             watch_now = watch_now.saturating_add(
-                session_watch_secs(s)
+                watched_time(s)
             );
         } else if d >= prev30_start && d <= prev30_end {
             unique_prev.insert(s.fingerprint.as_str());
             watch_prev = watch_prev.saturating_add(
-                session_watch_secs(s)
+                watched_time(s)
             );
         }
     }
@@ -592,9 +630,10 @@ pub fn build_history_snapshot(
         // A title alone cannot identify a deleted episode or a replacement file.
         let media = item_by_fp.get(s.fingerprint.as_str()).copied();
         let (title, episode) = parse_title_and_episode(&s.item_title, media);
-        let watched = session_watch_secs(s);
+        let watched = watched_time(s);
 
-        let duration = media.map(|m| m.duration.max(0.0).round() as u32).unwrap_or(0);
+        let duration = media.map(|m| m.duration.max(0.0).round() as u32).filter(|d| *d > 0)
+            .or_else(|| durations.get(&s.fingerprint).copied()).unwrap_or(0);
         let paused = s.end_pos_secs.max(0.0).round() as u32;
         let progress = if duration > 0 { (paused as f32 / duration as f32).clamp(0.0, 1.0) } else { 0.0 };
         let started_local = s.start_time.with_timezone(&Local);
@@ -618,14 +657,6 @@ pub fn build_history_snapshot(
             existing.watched_secs = existing.watched_secs.saturating_add(watched);
             existing.plays = existing.plays.saturating_add(1);
             existing.duration_secs = existing.duration_secs.max(duration);
-            // Sessions iterate newest-first, so the first-seen end position
-            // is the latest saved position; keep it (do not let earlier
-            // same-day sessions rewind the resume point).
-            if existing.plays == 1 {
-                existing.paused_at_secs = paused;
-                existing.session_id = s.id.clone();
-                existing.last_watched = started_local;
-            }
             existing.progress = if existing.duration_secs > 0 {
                 (existing.paused_at_secs as f32 / existing.duration_secs as f32).clamp(0.0, 1.0)
             } else { 0.0 };
@@ -1097,6 +1128,38 @@ mod watch_time_tests {
     }
 
     #[test]
+    fn remote_history_link_opens_the_source_and_keeps_credentials_offscreen() {
+        use egui::{pos2, vec2, Event, PointerButton, Rect};
+        let mut play = session(0., 45., 45);
+        play.fingerprint = "zip-test".into();
+        let snap = snapshot_with_durations(&[play], &[], &HashMap::new(), &HashMap::new(),
+            &HashSet::new(), &HashSet::new(), &HashSet::new(), Local::now().year(), false,
+            &[("zip-test".into(), 90)].into());
+        let item = &snap.day_groups[0].items[0];
+        assert_eq!(item.progress, 0.5);
+        let url = "https://example.org/movie.zip?token=private";
+        let mut state = crate::shell_state::ShellState::new();
+        state.history_zip_links.insert("zip-test".into(), Arc::new(url.to_owned()));
+        let ctx = egui::Context::default();
+        let pos = pos2(20.,20.);
+        let mut opened = Vec::new();
+        for frame in 0..3 {
+            let mut input = egui::RawInput::default();
+            input.events.push(Event::PointerMoved(pos));
+            if frame > 0 {
+                input.events.push(Event::PointerButton {pos, button:PointerButton::Primary,
+                    pressed:frame==1, modifiers:Default::default()});
+            }
+            let mut out = ctx.run_ui(input, |ui| {
+                opened.extend(super::super::source_links(ui, &state, item, Rect::from_min_size(pos2(10.,10.),vec2(430.,20.)),Color32::WHITE));
+            });
+            out.textures_delta.clear();
+            assert!(!out.shapes.iter().any(|s|matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains("private"))));
+        }
+        assert_eq!(opened, [url]);
+    }
+
+    #[test]
     fn network_history_restores_only_reusable_links() {
         for url in ["https://example.org/video?id=42", "https://example.org/video?expires=20"] {
             let mut stream = session(0., 45., 45);
@@ -1180,9 +1243,32 @@ mod watch_time_tests {
 
     #[test]
     fn seeks_and_rewinds_do_not_inflate_watch_time() {
-        assert_eq!(session_watch_secs(&session(3600.0, 0.0, 10)), 0);
-        assert_eq!(session_watch_secs(&session(0.0, 3600.0, 10)), 10);
-        assert_eq!(session_watch_secs(&session(60.0, 90.0, 35)), 30);
+        let watch = |s: &WatchSession| session_watch_secs(s, s.start_time).round() as u32;
+        assert_eq!(watch(&session(3600.0, 0.0, 10)), 0);
+        assert_eq!(watch(&session(0.0, 3600.0, 10)), 10);
+        assert_eq!(watch(&session(60.0, 90.0, 35)), 30);
+    }
+
+    #[test]
+    fn checkpoints_count_as_one_opening_and_keep_latest_position() {
+        let first = session(0., 20., 20);
+        let mut saves = vec![];
+        for i in 0..288 {
+            let mut s = first.clone();
+            s.id = i.to_string();
+            s.end_time += Duration::seconds(i * 20);
+            s.start_pos_secs = (i * 20) as f64;
+            s.end_pos_secs = s.start_pos_secs + 20.;
+            saves.push(s);
+        }
+        let snap = build_history_snapshot(&saves, &[], &HashMap::new(), &HashMap::new(),
+            &HashSet::new(), &HashSet::new(), &HashSet::new(), first.start_time.with_timezone(&Local).year(), false);
+        let day = &snap.day_groups[0];
+        assert_eq!(day.sessions, 1);
+        assert_eq!(day.items[0].plays, 1);
+        assert_eq!(day.items[0].sessions.len(), 1);
+        assert_eq!(day.items[0].paused_at_secs, 5760);
+        assert_eq!(day.total_secs, 5760);
     }
 
     #[test]

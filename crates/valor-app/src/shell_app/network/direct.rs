@@ -86,6 +86,7 @@ pub(super) fn preview(
     positions: &HashMap<String, valor_core::models::PlaybackPosition>,
 ) -> (Archive, valor_core::models::MediaItem) {
     let mut r = row(media, state);
+    super::reuse_title_details(&mut r, state);
     let mut history = HashMap::new();
     let mut latest = positions.get(&r.fingerprint);
     for other in state

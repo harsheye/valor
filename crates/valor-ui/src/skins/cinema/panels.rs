@@ -1415,6 +1415,28 @@ pub fn render_audio_subtitles_panel(
     panel_rect
 }
 
+fn stats_buffer_ahead(snapshot: &valor_player::PlayerSnapshot) -> f64 {
+    snapshot.ram_ranges.iter()
+        .chain(snapshot.disk_ranges.iter())
+        .filter(|(s, e)| *s <= snapshot.position_secs + 1.0 && *e >= snapshot.position_secs)
+        .map(|(_, e)| (e - snapshot.position_secs).max(0.0))
+        .fold(0.0_f64, f64::max)
+}
+
+#[test]
+fn stats_buffer_ahead_includes_disk_for_range_downloads() {
+    let mut snapshot = valor_player::PlayerSnapshot {
+        position_secs: 100.0,
+        ram_ranges: vec![(95.0, 129.1)],
+        disk_ranges: vec![(100.5, 220.0), (300.0, 500.0)],
+        range_stats: Some(Default::default()),
+        ..Default::default()
+    };
+    assert_eq!(stats_buffer_ahead(&snapshot), 120.0);
+    snapshot.disk_ranges.clear();
+    assert!((stats_buffer_ahead(&snapshot) - 29.1).abs() < 0.001);
+}
+
 pub fn render_stats_panel(
     ctx: &egui::Context,
     win_rect: Rect,
@@ -1712,13 +1734,7 @@ pub fn render_stats_panel(
                         kv(ui, "Cache hits", stats.cache_hits.to_string(), None);
                         kv(ui, "Range retries", stats.retries.to_string(), None);
                     }
-                    let buffered_ahead = snapshot
-                        .ram_ranges
-                        .iter()
-                        .chain(snapshot.disk_ranges.iter().filter(|_| snapshot.range_stats.is_none()))
-                        .filter(|(s, e)| *s <= snapshot.position_secs + 0.01 && *e >= snapshot.position_secs)
-                        .map(|(_, e)| (e - snapshot.position_secs).max(0.0))
-                        .fold(0.0_f64, f64::max);
+                    let buffered_ahead = stats_buffer_ahead(snapshot);
                     kv(
                         ui,
                         "Buffer ahead",

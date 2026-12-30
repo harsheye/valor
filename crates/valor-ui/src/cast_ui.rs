@@ -990,12 +990,12 @@ pub fn render_active_cast_bar(
 
 fn cast_icon(ui: &mut Ui, icon: CnxIcon, label: &str, tint: Color32) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(vec2(34., 34.), Sense::click());
-    ui.painter().circle_filled(
-        r.center(),
-        17.,
-        Color32::from_white_alpha(if resp.hovered() { 35 } else { 14 }),
-    );
-    draw_cnx_icon(ui.painter(), r.shrink(8.), icon, tint, 1.7);
+    if resp.hovered() {
+        ui.painter().circle_filled(r.center(), 17., Color32::from_white_alpha(24));
+    }
+    let shrink = if matches!(icon, CnxIcon::CloseX) { 5.5 } else { 8.0 };
+    let stroke = if matches!(icon, CnxIcon::CloseX) { 2.0 } else { 1.7 };
+    draw_cnx_icon(ui.painter(), r.shrink(shrink), icon, tint, stroke);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
     resp.on_hover_text(label)
         .on_hover_cursor(CursorIcon::PointingHand)
@@ -1207,6 +1207,7 @@ mod tests {
         let ctx = egui::Context::default();
         crate::cnx_theme::install_cnx_fonts(&ctx);
         let mut state = ShellState::new();
+        state.settings.prefers_reduced_motion = false;
         let tokens = ShellTokens::from_accent_and_mode("orchid", "dark", false);
         for open in [false, true, false] {
             state.cast_modal_open = open;

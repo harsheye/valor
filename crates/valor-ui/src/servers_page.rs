@@ -1,7 +1,7 @@
-use crate::cnx_kit::cnx_select;
+
 use crate::settings_components::{
     paint_focus_ring, row_divider, segmented_control,
-    setting_row, toggle, ButtonVariant, MIN_HIT_TARGET,
+    setting_row, ButtonVariant, MIN_HIT_TARGET,
 };
 use crate::shell::ShellAction;
 use crate::shell_state::ShellState;
@@ -13,6 +13,27 @@ use egui::{
 };
 use valor_cast::CastPrepStage;
 use valor_core::models::MediaItem;
+
+fn vlc_controls(ui: &Ui) -> bool {
+    ui.data(|d| d.get_temp::<bool>(egui::Id::unique("vlc_network_controls"))).unwrap_or(false)
+}
+
+fn toggle(ui: &mut Ui, id: egui::Id, value: &mut bool, label: &str, tokens: &ShellTokens) -> egui::Response {
+    if vlc_controls(ui) {
+        crate::skins::vlc::components::toggle(ui, &crate::skins::vlc::palette(ui).tokens, value)
+    } else {
+        crate::settings_components::toggle(ui, id, value, label, tokens)
+    }
+}
+
+fn network_select(ui: &mut Ui, id: egui::Id, width: f32, height: f32, current: &str, labels: &[&str], up: bool) -> Option<usize> {
+    if !vlc_controls(ui) {
+        return crate::cnx_kit::cnx_select(ui, id, width, height, current, labels, up);
+    }
+    let mut index = labels.iter().position(|l| *l == current).unwrap_or(0);
+    let items: Vec<_> = labels.iter().map(|s| crate::skins::vlc::components::DropdownItem::text(s)).collect();
+    crate::skins::vlc::components::dropdown(ui, &crate::skins::vlc::palette(ui).tokens, id, width, &items, &mut index, up, false).then_some(index)
+}
 
 fn paint_copy_icon_btn(ui: &mut Ui, id: egui::Id, tip: &str, tokens: &ShellTokens) -> bool {
     let (rect, resp) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());
@@ -241,7 +262,11 @@ fn tone_colors(tone: StatusTone, tokens: &ShellTokens) -> (Color32, Color32, Col
 
 /// Color-only status pill (no circular indicator dots).
 fn status_badge(ui: &mut Ui, label: &str, tone: StatusTone, tokens: &ShellTokens) {
-    let (fill, border, fg) = tone_colors(tone, tokens);
+    let (fill, border, fg) = if vlc_controls(ui) {
+        (tokens.card_fill, tokens.divider, tokens.text_secondary)
+    } else {
+        tone_colors(tone, tokens)
+    };
     Frame::new()
         .fill(fill)
         .stroke(Stroke::new(1.0, border))
@@ -415,7 +440,7 @@ fn net_button(
 
     ui.painter().rect(
         rect,
-        CornerRadius::same(NET_BTN_RADIUS),
+        CornerRadius::same(if vlc_controls(ui) { 5 } else { NET_BTN_RADIUS }),
         fill,
         stroke,
         StrokeKind::Inside,
@@ -508,7 +533,7 @@ fn net_error_banner(
     Frame::new()
         .fill(tokens.danger_bg)
         .stroke(Stroke::new(1.0, tokens.danger_border))
-        .corner_radius(CornerRadius::same(NET_INPUT_RADIUS))
+        .corner_radius(CornerRadius::same(if vlc_controls(ui) { 6 } else { NET_INPUT_RADIUS }))
         .inner_margin(egui::Margin::symmetric(14, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -627,7 +652,7 @@ fn styled_input(
     Frame::new()
         .fill(tokens.field_fill)
         .stroke(Stroke::new(if error { 1.5 } else { 1.0 }, stroke_col))
-        .corner_radius(CornerRadius::same(NET_INPUT_RADIUS))
+        .corner_radius(CornerRadius::same(if vlc_controls(ui) { 6 } else { NET_INPUT_RADIUS }))
         .inner_margin(egui::Margin::symmetric(12, 9))
         .show(ui, |ui| {
             let iw = (width - 24.0).max(40.0);
@@ -738,6 +763,9 @@ mod cards;
 #[path = "network_netflix.rs"]
 mod netflix;
 
+#[path = "network_vlc.rs"]
+mod vlc;
+
 fn section(ui: &mut Ui, state: &mut ShellState, tokens: &ShellTokens,
     textures: &mut LruTextureCache, action: &mut ShellAction, active: usize) {
     match active {
@@ -763,34 +791,36 @@ fn section(ui: &mut Ui, state: &mut ShellState, tokens: &ShellTokens,
 
 fn network_folders(ui: &mut Ui, state: &mut ShellState, t: &ShellTokens, action: &mut ShellAction) {
     section_card(ui, t, |ui| {
-        Frame::new()
-            .inner_margin(egui::Margin::symmetric(18, 14))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("Remote folders")
-                            .size(15.5)
-                            .strong()
-                            .color(t.text_primary),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if net_action_button(
-                            ui,
-                            "nf_add_mount",
-                            Some("folder-plus"),
-                            "Browse",
-                            ButtonVariant::Default,
-                            t,
-                        )
-                        .clicked()
-                        {
-                            *action = ShellAction::AddFolderPicker;
-                        }
+        if !state.settings.skin_id.eq_ignore_ascii_case("vlc") {
+            Frame::new()
+                .inner_margin(egui::Margin::symmetric(18, 14))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Remote folders")
+                                .size(15.5)
+                                .strong()
+                                .color(t.text_primary),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if net_action_button(
+                                ui,
+                                "nf_add_mount",
+                                Some("folder-plus"),
+                                "Browse",
+                                ButtonVariant::Default,
+                                t,
+                            )
+                            .clicked()
+                            {
+                                *action = ShellAction::AddFolderPicker;
+                            }
+                        });
                     });
                 });
-            });
-        row_divider(ui, t);
+            row_divider(ui, t);
+        }
         Frame::new()
             .inner_margin(egui::Margin::symmetric(18, 16))
             .show(ui, |ui| {
@@ -866,7 +896,14 @@ pub fn render_servers_page(
     let target = state.network_scroll_target.take();
     let active = target.unwrap_or(state.network_active_section);
     state.network_active_section = if active <= 3 { active } else { 0 };
-    netflix::render(ui, state, tokens, textures, action, target.is_some());
+    if state.settings.skin_id.eq_ignore_ascii_case("vlc") {
+        let key = egui::Id::unique("vlc_network_controls");
+        ui.data_mut(|d| d.insert_temp(key, true));
+        vlc::render(ui, state, tokens, textures, action);
+        ui.data_mut(|d| d.remove::<bool>(key));
+    } else {
+        netflix::render(ui, state, tokens, textures, action, target.is_some());
+    }
 }
 
 const PANEL_GAP: f32 = 16.;
@@ -1044,7 +1081,7 @@ fn render_this_pc_server_section(
                             Frame::new()
                                 .fill(tokens.control_track)
                                 .stroke(Stroke::new(1.0, tokens.card_border))
-                                .corner_radius(CornerRadius::same(NET_INPUT_RADIUS))
+                                .corner_radius(CornerRadius::same(if vlc_controls(ui) { 6 } else { NET_INPUT_RADIUS }))
                                 .inner_margin(egui::Margin::symmetric(12, 7))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
@@ -1241,7 +1278,12 @@ fn render_transcoding_section(
         ] {
             setting_row(ui, tokens, label, "", "", ui.available_width() < 840., |ui| {
                 let mut idx = values.iter().position(|v| v == value).unwrap_or_default();
-                if segmented_control(ui, egui::Id::unique(id), &labels, &mut idx, tokens) {
+                let changed = if vlc_controls(ui) {
+                    crate::skins::vlc::components::values_segmented(ui, &crate::skins::vlc::palette(ui).tokens, ui.available_width().min(340.), &labels, &mut idx)
+                } else {
+                    segmented_control(ui, egui::Id::unique(id), &labels, &mut idx, tokens)
+                };
+                if changed {
                     *value = values[idx];
                     *action = ShellAction::SaveTranscodeSettings;
                 }
@@ -1282,7 +1324,7 @@ fn render_transcoding_section(
                 .unwrap_or("Auto");
             let labels: Vec<&str> = opts.iter().map(|(_, lbl)| *lbl).collect();
             let w = ui.available_width().clamp(160.0, 220.0);
-            if let Some(i) = cnx_select(
+            if let Some(i) = network_select(
                 ui,
                 egui::Id::unique("net_tx_encoder"),
                 w,
@@ -1315,7 +1357,7 @@ fn render_transcoding_section(
                     .unwrap_or("HLS (m3u8)");
                 let labels: Vec<&str> = opts.iter().map(|(_, lbl)| *lbl).collect();
                 let w = ui.available_width().clamp(160.0, 220.0);
-                if let Some(i) = cnx_select(
+                if let Some(i) = network_select(
                     ui,
                     egui::Id::unique("net_tx_stream_method"),
                     w,
@@ -1568,7 +1610,7 @@ fn render_transcoding_section(
                                 Frame::new()
                                     .fill(w_fill)
                                     .stroke(Stroke::new(1.0, w_border))
-                                    .corner_radius(CornerRadius::same(NET_INPUT_RADIUS))
+                                    .corner_radius(CornerRadius::same(if vlc_controls(ui) { 6 } else { NET_INPUT_RADIUS }))
                                     .inner_margin(egui::Margin::symmetric(12, 8))
                                     .show(ui, |ui| {
                                         ui.set_width(ui.available_width());
@@ -1609,7 +1651,7 @@ fn render_sync_play_section(
                         Frame::new()
                             .fill(tokens.soft_accent)
                             .stroke(Stroke::new(1.0, tokens.accent.gamma_multiply(0.45)))
-                            .corner_radius(CornerRadius::same(NET_INPUT_RADIUS))
+                            .corner_radius(CornerRadius::same(if vlc_controls(ui) { 6 } else { NET_INPUT_RADIUS }))
                             .inner_margin(egui::Margin::symmetric(14, 7))
                             .show(ui, |ui| {
                                 ui.label(RichText::new(&room.room_code).monospace().size(32.).strong().color(tokens.text_primary));
@@ -1641,7 +1683,7 @@ fn render_sync_play_section(
                             ui.set_width(ui.available_width());
                             ui.horizontal_wrapped(|ui| {
                                 let (r, _) = ui.allocate_exact_size(vec2(38., 38.), Sense::hover());
-                                ui.painter().rect_filled(r, CornerRadius::same(NET_INPUT_RADIUS), tokens.accent);
+                                ui.painter().rect_filled(r, CornerRadius::same(if vlc_controls(ui) { 6 } else { NET_INPUT_RADIUS }), tokens.accent);
                                 crate::icons::paint_asset(ui.painter(), r.shrink(10.), if room.is_playing { "play" } else { "pause" }, tokens.text_on_accent);
                                 ui.vertical(|ui| {
                                     let title = if room.title.is_empty() { "Waiting for playback" } else { room.title.as_str() };
@@ -1692,7 +1734,7 @@ fn render_sync_play_section(
                         Frame::new()
                             .fill(tokens.field_fill)
                             .stroke(Stroke::new(1.0, tokens.card_border))
-                            .corner_radius(CornerRadius::same(NET_INPUT_RADIUS))
+                            .corner_radius(CornerRadius::same(if vlc_controls(ui) { 6 } else { NET_INPUT_RADIUS }))
                             .inner_margin(egui::Margin::symmetric(12, 7))
                             .show(ui, |ui| {
                                 ui.label(
@@ -2192,7 +2234,7 @@ fn render_connect_server_section(
                 Frame::new()
                     .fill(fill)
                     .stroke(Stroke::new(1.0, border))
-                    .corner_radius(CornerRadius::same(NET_INPUT_RADIUS))
+                    .corner_radius(CornerRadius::same(if vlc_controls(ui) { 6 } else { NET_INPUT_RADIUS }))
                     .inner_margin(egui::Margin::symmetric(14, 10))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -2420,9 +2462,7 @@ fn render_connect_server_section(
                                 .color(tokens.text_primary),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if state.network_scanning_lan {
-                                status_badge(ui, "Scanning", StatusTone::Active, tokens);
-                            } else if !unconnected_peers.is_empty() {
+                            if !unconnected_peers.is_empty() {
                                 status_badge(
                                     ui,
                                     &format!("{} ready", unconnected_peers.len()),
@@ -2435,22 +2475,7 @@ fn render_connect_server_section(
                         });
                     });
                     ui.add_space(12.0);
-                    if state.network_last_scan_at.is_some() {
-                        ui.label(RichText::new(format!("Last scan   ·   {}", last_scan(state))).size(12.).color(tokens.text_secondary));
-                        ui.add_space(6.);
-                    }
-                    if unconnected_peers.is_empty() {
-                        let message = if state.network_scanning_lan {
-                            "Devices will appear here as they respond."
-                        } else if !state.discovered_valor_peers.is_empty() {
-                            "All nearby devices are connected."
-                        } else if state.network_lan_scan_done {
-                            "No devices found. Turn on sharing on the other device, then scan again."
-                        } else {
-                            "Find Valor peers sharing media on your local network."
-                        };
-                        ui.label(RichText::new(message).size(13.).color(tokens.text_secondary));
-                    } else {
+                    if !unconnected_peers.is_empty() {
                         let peers = unconnected_peers;
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 8.0;
@@ -2470,7 +2495,7 @@ fn render_connect_server_section(
                                 let card_frame = Frame::new()
                                     .fill(fill_col)
                                     .stroke(Stroke::new(1.0, border_col))
-                                    .corner_radius(CornerRadius::same(NET_INPUT_RADIUS))
+                                    .corner_radius(CornerRadius::same(if vlc_controls(ui) { 6 } else { NET_INPUT_RADIUS }))
                                     .inner_margin(egui::Margin::symmetric(12, 10));
                                 let mut connect_peer = false;
                                 let mut copy_clicked = false;
@@ -2592,6 +2617,10 @@ fn render_connect_server_section(
         });
     };
 
+    if state.settings.skin_id.eq_ignore_ascii_case("vlc") {
+        vlc::sources(ui, state, tokens, action, render_discovered_panel, render_connect_status);
+        return;
+    }
     if ui.available_width() >= 760. {
         panel_pair(ui, true, |ui, side| {
             if side == 0 {

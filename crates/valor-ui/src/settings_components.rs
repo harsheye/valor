@@ -151,12 +151,12 @@ pub fn section_card<R>(ui: &mut Ui, tokens: &ShellTokens, add: impl FnOnce(&mut 
 
 pub fn row_divider(ui: &mut Ui, tokens: &ShellTokens) {
     let w = ui.available_width().max(40.0);
-    let (rect, _) = ui.allocate_exact_size(vec2(w, 1.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(w, 2.0), Sense::hover());
     let y = crate::layout::snap_to_pixel(rect.center().y, ui.ctx().pixels_per_point());
     ui.painter().hline(
         (rect.min.x + ROW_PAD_X)..=(rect.max.x - ROW_PAD_X),
         y,
-        Stroke::new(1.0, tokens.row_divider),
+        Stroke::new(2.0, tokens.divider_strong),
     );
 }
 
@@ -539,18 +539,11 @@ pub fn action_button(
     let (fill, stroke, fg) = match variant {
         ButtonVariant::Default => (
             if resp.hovered() {
-                tokens.hover_fill
+                Color32::from_white_alpha(24)
             } else {
-                tokens.field_fill
+                Color32::from_white_alpha(12)
             },
-            Stroke::new(
-                1.0,
-                if resp.hovered() {
-                    tokens.divider_strong
-                } else {
-                    tokens.card_border
-                },
-            ),
+            Stroke::NONE,
             tokens.text_primary,
         ),
         ButtonVariant::Primary => (

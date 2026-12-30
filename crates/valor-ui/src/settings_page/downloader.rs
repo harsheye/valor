@@ -160,54 +160,64 @@ impl Tester {
     ) {
         self.poll();
         let busy = self.pending.is_some();
-        ui.spacing_mut().item_spacing.y = 8.;
+        ui.spacing_mut().item_spacing.y = 12.;
+
+        // Header + global History selector
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("Downloader tester")
-                    .size(23.)
+                    .size(22.)
                     .strong()
                     .color(t.text_primary),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_enabled_ui(!busy, |ui| {
-                    egui::ComboBox::from_id_salt("download_history")
-                        .selected_text("History")
-                        .show_ui(ui, |ui| {
-                            if self.history.is_empty() {
-                                ui.label("No tests this session");
-                            }
-                            for (i, run) in self.history.iter().enumerate() {
-                                let host = crate::media_stats::inspect_url(&run.link).host;
-                                let speeds = run
-                                    .results
-                                    .iter()
-                                    .filter_map(|v| match v {
-                                        Some(Reading::Complete { mbps, .. }) => {
-                                            Some(format!("{mbps:.2}"))
-                                        }
-                                        _ => None,
-                                    })
-                                    .collect::<Vec<_>>()
-                                    .join(" / ");
-                                if ui
-                                    .button(format!(
-                                        "#{}   {host}   {speeds} MB/s",
-                                        self.history.len() - i
-                                    ))
-                                    .clicked()
-                                {
-                                    self.run = run.clone();
-                                    ui.close();
-                                }
-                            }
-                            if !self.history.is_empty() && ui.button("Clear history").clicked() {
-                                self.history.clear();
-                                ui.close();
-                            }
-                        });
+                    let mut hist_labels: Vec<String> = self
+                        .history
+                        .iter()
+                        .enumerate()
+                        .map(|(i, run)| {
+                            let host = crate::media_stats::inspect_url(&run.link).host;
+                            let speeds = run
+                                .results
+                                .iter()
+                                .filter_map(|v| match v {
+                                    Some(Reading::Complete { mbps, .. }) => Some(format!("{mbps:.1}")),
+                                    _ => None,
+                                })
+                                .collect::<Vec<_>>()
+                                .join(" / ");
+                            format!("#{}  {host}  ({speeds} MB/s)", self.history.len() - i)
+                        })
+                        .collect();
+                    if !hist_labels.is_empty() {
+                        hist_labels.push("Clear history".into());
+                    }
+                    let hist_refs: Vec<&str> = hist_labels.iter().map(String::as_str).collect();
+                    let title = if self.history.is_empty() {
+                        "History (0)".to_string()
+                    } else {
+                        format!("History ({})", self.history.len())
+                    };
+                    if let Some(pick) = crate::cnx_kit::cnx_select(
+                        ui,
+                        egui::Id::unique("download_history_cnx"),
+                        150.,
+                        34.,
+                        &title,
+                        &hist_refs,
+                        self.history.is_empty(),
+                    ) {
+                        if pick < self.history.len() {
+                            self.run = self.history[pick].clone();
+                        } else {
+                            self.history.clear();
+                        }
+                    }
                 });
             });
         });
+
         let old = self.run.link.clone();
         if self.paste {
             if let Some(s) = ui.input_mut(|i| {
@@ -224,78 +234,120 @@ impl Tester {
                 self.paste = false;
             }
         }
-        let narrow = ui.available_width() < 640.;
+
+        // Global input bar + global clipboard paste icon + global Source selector + primary Compare button
         let mut compare = false;
+        let id = ui.make_persistent_id("test_url");
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.;
             ui.add_enabled_ui(!busy, |ui| {
-                let width = (ui.available_width() - if narrow { 100. } else { 260. }).max(95.);
-                let id = ui.make_persistent_id("test_url");
-                let field_width = (width - 65.).max(60.);
+                let avail = ui.available_width();
+                let btn_reserve = if avail < 640. { 150. } else { 315. };
+                let bar_w = (avail - btn_reserve).max(160.);
+                let (bar_r, _) = ui.allocate_exact_size(vec2(bar_w, 38.), Sense::hover());
+                let focused = ui.memory(|m| m.has_focus(id));
+                ui.painter().rect(
+                    bar_r,
+                    10,
+                    t.field_fill,
+                    Stroke::new(1., if focused { t.accent } else { t.field_border }),
+                    egui::StrokeKind::Inside,
+                );
+
+                // Paste icon button inside right edge of the global input bar
+                let paste_r = egui::Rect::from_center_size(
+                    pos2(bar_r.right() - 19., bar_r.center().y),
+                    vec2(28., 28.),
+                );
+                let paste_resp = ui
+                    .interact(paste_r, ui.scope_id().with("dl_paste_icon"), Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Paste URL");
+                if paste_resp.hovered() {
+                    ui.painter().rect_filled(paste_r, 7, t.hover_fill);
+                }
+                crate::icons::paint_asset(
+                    ui.painter(),
+                    egui::Rect::from_center_size(paste_r.center(), vec2(16., 16.)),
+                    "clipboard",
+                    if paste_resp.hovered() { t.text_primary } else { t.text_secondary },
+                );
+                if paste_resp.clicked() {
+                    ui.memory_mut(|m| m.request_focus(id));
+                    self.paste = true;
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                }
+
+                let field_r = egui::Rect::from_min_max(
+                    bar_r.min + vec2(10., 4.),
+                    pos2(paste_r.left() - 6., bar_r.bottom() - 4.),
+                );
                 let url = crate::media_stats::inspect_url(&self.run.link);
-                if !url.host.is_empty()
-                    && !self.run.link.is_empty()
-                    && !ui.memory(|m| m.has_focus(id))
-                {
+                if !url.host.is_empty() && !self.run.link.is_empty() && !focused {
                     let title = items
                         .iter()
                         .find(|m| m.stream_url == self.run.link)
                         .map(|m| m.title.as_str());
                     let display = title
-                        .map_or_else(|| url.host.clone(), |v| format!("{}   /   {v}", url.host));
-                    if ui
-                        .add_sized(
-                            [field_width + 16., 36.],
-                            egui::Button::new(RichText::new(display).color(t.text_primary))
-                                .fill(t.field_fill)
-                                .stroke(Stroke::new(1., t.field_border))
-                                .truncate(),
-                        )
-                        .on_hover_text("Edit link")
-                        .clicked()
-                    {
+                        .map_or_else(|| url.host.clone(), |v| format!("{}  ·  {v}", url.host));
+                    let resp = ui
+                        .interact(field_r, id.with("chip"), Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::Text)
+                        .on_hover_text("Click to edit URL");
+                    let g = crate::ui_kit::layout_single_line_ellipsis(
+                        ui.ctx(),
+                        &display,
+                        FontId::proportional(13.5),
+                        t.text_primary,
+                        field_r.width().max(1.),
+                    );
+                    ui.painter().galley(
+                        pos2(field_r.left(), field_r.center().y - g.size().y * 0.5),
+                        g,
+                        t.text_primary,
+                    );
+                    if resp.clicked() {
                         ui.memory_mut(|m| m.request_focus(id));
                     }
                 } else {
-                    let edit = ui.add(
+                    let edit = ui.put(
+                        field_r,
                         egui::TextEdit::singleline(&mut self.run.link)
                             .id(id)
-                            .desired_width(field_width)
+                            .frame(egui::Frame::NONE)
                             .hint_text("Paste a media URL")
-                            .password(true)
-                            .margin(egui::Margin::symmetric(8, 10)),
+                            .password(true),
                     );
                     if edit.lost_focus() {
                         self.paste = false;
                     }
                 }
-                egui::ComboBox::from_id_salt("source_links")
-                    .width(27.)
-                    .selected_text("")
-                    .show_ui(ui, |ui| {
-                        let mut count = 0;
-                        for m in items.iter().filter(|m| m.server_kind == "network-direct") {
-                            count += 1;
-                            let host = crate::media_stats::inspect_url(&m.stream_url).host;
-                            if ui
-                                .selectable_label(
-                                    self.run.link == m.stream_url,
-                                    format!("{} · {host}", m.title),
-                                )
-                                .clicked()
-                            {
-                                self.run.link = m.stream_url.clone();
-                                ui.close();
-                            }
-                        }
-                        if count == 0 {
-                            ui.label("No saved direct links");
-                        }
-                    });
-                if action_button(ui, "Paste", ButtonVariant::Default, t).clicked() {
-                    ui.memory_mut(|m| m.request_focus(id));
-                    self.paste = true;
-                    ui.ctx()
-                        .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+
+                let direct_items: Vec<_> = items
+                    .iter()
+                    .filter(|m| m.server_kind == "network-direct")
+                    .collect();
+                let source_labels: Vec<String> = direct_items
+                    .iter()
+                    .map(|m| {
+                        let host = crate::media_stats::inspect_url(&m.stream_url).host;
+                        format!("{} · {host}", m.title)
+                    })
+                    .collect();
+                let source_refs: Vec<&str> = source_labels.iter().map(String::as_str).collect();
+                if let Some(pick) = crate::cnx_kit::cnx_select(
+                    ui,
+                    egui::Id::unique("source_links_cnx"),
+                    124.,
+                    38.,
+                    "Saved links",
+                    &source_refs,
+                    source_refs.is_empty(),
+                ) {
+                    if let Some(item) = direct_items.get(pick) {
+                        self.run.link = item.stream_url.clone();
+                    }
                 }
             });
             if busy {
@@ -304,7 +356,7 @@ impl Tester {
                     self.pending = None;
                     self.current = None;
                 }
-            } else if action_button(ui, "▶  Compare both", ButtonVariant::Primary, t).clicked() {
+            } else if action_button(ui, "Compare both", ButtonVariant::Primary, t).clicked() {
                 compare = true;
             }
         });
@@ -335,11 +387,12 @@ impl Tester {
                             .color(t.text_secondary),
                     );
                 }
-                ui.label("Runtime (min)");
+                ui.label(RichText::new("Runtime (min)").size(13.).color(t.text_secondary));
                 if ui
                     .add(
                         egui::TextEdit::singleline(&mut self.run.duration)
-                            .desired_width(66.)
+                            .desired_width(92.)
+                            .margin(egui::Margin::symmetric(10, 7))
                             .hint_text(
                                 known.map_or("Optional".into(), |s| format!("{:.1}", s / 60.)),
                             ),
@@ -349,14 +402,18 @@ impl Tester {
                     self.run.results = Default::default();
                     self.run.samples = Default::default();
                 }
-                ui.menu_button("Test one", |ui| {
-                    for (i, m) in MODES.iter().enumerate() {
-                        if ui.button(m.label()).clicked() {
-                            single = Some(i);
-                            ui.close();
-                        }
-                    }
-                });
+                let mode_labels: Vec<&str> = MODES.iter().map(|m| m.label()).collect();
+                if let Some(pick) = crate::cnx_kit::cnx_select(
+                    ui,
+                    egui::Id::unique("dl_test_one_cnx"),
+                    132.,
+                    34.,
+                    "Test one",
+                    &mode_labels,
+                    false,
+                ) {
+                    single = Some(pick);
+                }
             }
         });
         let duration = if self.run.duration.is_empty() {
@@ -433,12 +490,34 @@ impl Tester {
 }
 
 fn chart(ui: &mut Ui, t: &ShellTokens, run: &Run) {
-    let (outer, _) = ui.allocate_exact_size(vec2(ui.available_width(), 195.), Sense::hover());
-    let r = egui::Rect::from_min_max(outer.min + vec2(64., 10.), outer.max - vec2(12., 25.));
+    let (outer, _) = ui.allocate_exact_size(vec2(ui.available_width(), 228.), Sense::hover());
+    let p = ui.painter_at(outer);
+    p.rect(
+        outer,
+        12,
+        t.card_fill,
+        Stroke::new(1., t.card_border),
+        egui::StrokeKind::Inside,
+    );
+
+    // Top legend bar inside the chart card
+    let mut lx = outer.left() + 18.;
+    let ly = outer.top() + 18.;
+    for (label, color) in [
+        ("Buffer-based", t.accent),
+        ("Throughput-based", t.text_primary),
+    ] {
+        p.circle_filled(pos2(lx + 4., ly), 4., color);
+        let g = p.layout_no_wrap(label.into(), FontId::proportional(12.), t.text_secondary);
+        let gw = g.size().x;
+        p.galley(pos2(lx + 14., ly - g.size().y * 0.5), g, t.text_secondary);
+        lx += gw + 32.;
+    }
+
+    let r = egui::Rect::from_min_max(outer.min + vec2(66., 38.), outer.max - vec2(18., 30.));
     if r.width() < 40. {
         return;
     }
-    let p = ui.painter_at(outer);
     let demand = run.results.iter().find_map(|v| match v {
         Some(Reading::Complete { playback, .. }) => *playback,
         _ => None,
@@ -450,7 +529,7 @@ fn chart(ui: &mut Ui, t: &ShellTokens, run: &Run) {
         .map(|v| v.1)
         .fold(demand.unwrap_or(0.), f64::max);
     let top = if peak > 0. {
-        (peak * 1.1 / 4.).ceil() * 4.
+        (peak * 1.15 / 4.).ceil() * 4.
     } else {
         12.
     };
@@ -471,60 +550,99 @@ fn chart(ui: &mut Ui, t: &ShellTokens, run: &Run) {
             r.bottom() - r.height() * (y / top) as f32,
         )
     };
-    p.rect_filled(r, 4, t.card_fill);
+
     for i in 0..=4 {
         let value = top * i as f64 / 4.;
         let y = point(0., value).y;
         let x = point(i as f64 * step, 0.).x;
-        p.hline(r.x_range(), y, Stroke::new(1., t.divider_strong));
-        p.vline(x, r.y_range(), Stroke::new(1., t.divider));
+        p.hline(
+            r.x_range(),
+            y,
+            Stroke::new(1., if i == 0 { t.divider_strong } else { t.divider.gamma_multiply(0.55) }),
+        );
         p.text(
-            pos2(r.left() - 6., y),
+            pos2(r.left() - 10., y),
             Align2::RIGHT_CENTER,
             format!("{value:.0} MB/s"),
             FontId::proportional(11.),
-            t.text_secondary,
+            t.text_tertiary,
         );
         p.text(
-            pos2(x, r.bottom() + 7.),
+            pos2(x, r.bottom() + 9.),
             Align2::CENTER_TOP,
             format!("{}s", i as f64 * step),
             FontId::proportional(11.),
-            t.text_secondary,
+            t.text_tertiary,
         );
     }
+
     if let Some(rate) = demand {
         let y = point(0., rate).y;
         p.extend(egui::Shape::dashed_line(
             &[pos2(r.left(), y), pos2(r.right(), y)],
-            Stroke::new(1., t.text_secondary),
-            4.,
-            4.,
+            Stroke::new(1.2, t.text_secondary.gamma_multiply(0.8)),
+            5.,
+            5.,
         ));
         p.text(
-            pos2(r.right() - 6., y - 3.),
+            pos2(r.right() - 6., y - 5.),
             Align2::RIGHT_BOTTOM,
             format!("Playback {rate:.1} MB/s"),
-            FontId::proportional(12.),
+            FontId::proportional(11.5),
             t.text_secondary,
         );
     }
-    for (line, color) in run.samples.iter().zip([t.accent, t.text_primary]) {
-        if line.len() > 1 {
-            p.add(egui::Shape::line(
-                line.iter().map(|&(x, y)| point(x, y)).collect(),
-                Stroke::new(2.3, color),
-            ));
+
+    let empty = run.samples.iter().all(Vec::is_empty);
+    if empty {
+        // Subtle preview wave + clean empty pill
+        let mut wave_pts = Vec::with_capacity(48);
+        for i in 0..48 {
+            let u = i as f32 / 47.;
+            let x = egui::lerp(r.left()..=r.right(), u);
+            let y = r.center().y + (u * std::f32::consts::TAU * 1.4).sin() * (r.height() * 0.14);
+            wave_pts.push(pos2(x, y));
         }
-    }
-    if run.samples.iter().all(Vec::is_empty) {
-        p.text(
-            r.center(),
-            Align2::CENTER_CENTER,
-            "Run a test to compare speeds",
-            FontId::proportional(14.),
-            t.text_secondary,
+        p.extend(egui::Shape::dashed_line(
+            &wave_pts,
+            Stroke::new(1.5, t.accent.gamma_multiply(0.25)),
+            6.,
+            6.,
+        ));
+        let msg = "Paste a media URL and run a speed test";
+        let g = p.layout_no_wrap(msg.into(), FontId::proportional(13.), t.text_secondary);
+        let pill = egui::Rect::from_center_size(r.center(), g.size() + vec2(28., 16.));
+        p.rect(
+            pill,
+            16,
+            t.field_fill.gamma_multiply(0.92),
+            Stroke::new(1., t.divider),
+            egui::StrokeKind::Inside,
         );
+        p.galley(pill.center() - g.size() * 0.5, g, t.text_secondary);
+    } else {
+        for (line, color) in run.samples.iter().zip([t.accent, t.text_primary]) {
+            if line.len() > 1 {
+                let pts: Vec<_> = line.iter().map(|&(x, y)| point(x, y)).collect();
+                let mut mesh = egui::Mesh::default();
+                let top_col = color.gamma_multiply(0.22);
+                let bot_col = egui::Color32::TRANSPARENT;
+                for win in pts.windows(2) {
+                    let i0 = mesh.vertices.len() as u32;
+                    mesh.colored_vertex(win[0], top_col);
+                    mesh.colored_vertex(win[1], top_col);
+                    mesh.colored_vertex(pos2(win[1].x, r.bottom()), bot_col);
+                    mesh.colored_vertex(pos2(win[0].x, r.bottom()), bot_col);
+                    mesh.add_triangle(i0, i0 + 1, i0 + 2);
+                    mesh.add_triangle(i0, i0 + 2, i0 + 3);
+                }
+                p.add(mesh);
+                p.add(egui::Shape::line(pts.clone(), Stroke::new(2.5, color)));
+                if let Some(&last) = pts.last() {
+                    p.circle_filled(last, 4.5, color);
+                }
+            }
+        }
     }
 }
 
@@ -711,7 +829,8 @@ mod tests {
         }
         for label in ["Throughput-based", "Save default"] {
             let labels = frame(vec![]);
-            let pos = labels.iter().find(|(s, _)| s == label).unwrap().1;
+            // The chart legend repeats the mode name above the interactive row.
+            let pos = labels.iter().rev().find(|(s, _)| s == label).unwrap().1;
             for pressed in [true, false] {
                 frame(vec![
                     egui::Event::PointerMoved(pos),

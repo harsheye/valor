@@ -402,6 +402,7 @@ pub enum RowOutcome {
     None,
     Resume { path: PathBuf, start_secs: f64 },
     RemoveSession { session_id: String, title: String },
+    OpenSource(String),
     OpenFolder { file_path: PathBuf, folder_str: String },
     ToggleFavourite(String),
     OpenDetails(String),
@@ -448,8 +449,7 @@ pub fn render_history_row(
     let s = scale;
     let painter = ui.painter().clone();
     let row = ui.interact(row_rect, ui.scope_id().with(("history_actions", &item.session_id)), Sense::click());
-    let hovered = ui.rect_contains_pointer(row_rect);
-    if hovered { painter.rect_filled(row_rect, 10, Color32::from_white_alpha(7)); }
+
     painter.hline(row_rect.x_range(), row_rect.bottom(), Stroke::new(1., Color32::from_white_alpha(18)));
 
     let stacked = stacked_row(row_rect.width(), s);
@@ -488,6 +488,14 @@ pub fn render_history_row(
     let meta_font = font_reg(12.0 * s);
     let rating_str = item.rating.filter(|v| *v > 0.0).map(|v| format!("{v:.1}"));
 
+    let remote = valor_core::network_history::is_network(&item.fingerprint)
+        || item.fingerprint.starts_with("zip-") || item.fingerprint.starts_with("torrent-");
+    if remote {
+        if let Some(url) = super::source_links(ui, state, item, Rect::from_min_size(pos2(text_x,cy+25.*s), vec2(width,19.*s)), SECONDARY_TEXT) {
+            outcome = RowOutcome::OpenSource(url);
+        }
+    }
+    let cy = if remote { cy - 8.*s } else { cy };
     let title_y = cy - 23.0 * s;
     let title_disp_full = item.title.clone();
     let title_disp = ellipsize(
@@ -517,7 +525,7 @@ pub fn render_history_row(
     let watched = format!("{} watched", format_duration_short(item.watched_secs));
     let skips = state.media_telemetry.get(&item.fingerprint).map(|t| t.skips_used);
     let details = match skips {
-        Some(n) => format!("{watched}  ·  {n} {} total", if n == 1 { "skip" } else { "skips" }),
+        Some(n) => format!("{watched}  ·  {n} {}", if n == 1 { "skip" } else { "skips" }),
         None => watched.clone(),
     };
     let rating_str = rating_str.filter(|_| width > 255.0 * s);
@@ -526,7 +534,7 @@ pub fn render_history_row(
         .map(|rs| text_w(ui, rs, font_med(12.0 * s)) + 8.0 * s + 12.0 * s + 6.0 * s)
         .unwrap_or(0.0);
     let full = if item.duration_secs == 0 && !is_completed(item) {
-        skips.map_or_else(||meta_text.clone(), |n| format!("{meta_text}  ·  {n} skips total"))
+        skips.map_or_else(||meta_text.clone(), |n| format!("{meta_text}  ·  {n} {}", if n == 1 { "skip" } else { "skips" }))
     } else { format!("{meta_text}  ·  {details}") };
     if text_w(ui, &full, meta_font.clone()) <= width - rating_w {
         meta_text = full;

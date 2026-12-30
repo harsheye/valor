@@ -1,74 +1,10 @@
 use crate::{
     shell::{format_file_size, format_gallery_duration, ShellAction},
-    shell_state::{LibrarySubView, NavItem, ShellState},
+    shell_state::{NavItem, ShellState},
     shell_tokens::ShellTokens,
-    view_models::LibraryTab,
 };
-use egui::{vec2, Color32, Frame, Id, Mesh, Modal, Rect, RichText, Stroke, Ui};
+use egui::{vec2, Frame, Id, Modal, RichText, Stroke, Ui};
 use valor_core::models::MediaItem;
-
-fn palette(state: &ShellState) -> ([u8; 3], [u8; 3], f32, f32) {
-    use NavItem::*;
-    if state.selected_folder.is_some()
-        || (state.selected_nav == Library && state.library_subview == LibrarySubView::Folders)
-    {
-        return ([57, 169, 193], [55, 95, 204], 0.08, 0.04);
-    }
-    match state.selected_nav {
-        Home => ([196, 75, 125], [93, 58, 190], 0.75, 0.0),
-        Library if state.library_subview == LibrarySubView::Favourites => {
-            ([232, 69, 111], [181, 72, 171], 0.1, 0.35)
-        }
-        Library if state.library_tab == LibraryTab::Series => {
-            ([52, 137, 226], [113, 54, 207], 0.88, 0.1)
-        }
-        Library if state.library_tab == LibraryTab::Videos => {
-            ([38, 183, 147], [54, 121, 187], 0.4, 0.0)
-        }
-        Library if state.library_tab == LibraryTab::Movies => {
-            ([137, 83, 229], [220, 106, 57], 0.22, 0.0)
-        }
-        Library | Playlists | Music => ([233, 152, 61], [190, 63, 103], 0.86, 0.28),
-        Servers => ([37, 159, 230], [51, 197, 181], 0.95, 0.65),
-        Scans => ([92, 173, 112], [182, 156, 63], 0.12, 0.82),
-        Stats => ([113, 121, 231], [89, 181, 202], 0.55, 0.04),
-        History => ([178, 36, 60], [95, 46, 75], 0.06, 0.0),
-        Settings => ([93, 128, 175], [125, 101, 183], 0.4, 0.1),
-        Theme => ([177, 97, 213], [75, 141, 180], 0.82, 0.0),
-    }
-}
-
-pub fn paint(ui: &Ui, rect: Rect, state: &ShellState, light: bool) {
-    let (a, b, x, y) = palette(state);
-    let mut mesh = Mesh::default();
-    for row in 0..=12 {
-        for col in 0..=20 {
-            let u = col as f32 / 20.;
-            let v = row as f32 / 12.;
-            let glow = |x: f32, y: f32| (-4. * (u - x).powi(2) - 3.8 * (v - y).powi(2)).exp();
-            let first = glow(x, y);
-            let second = 0.58 * glow(1. - x, 1. - y);
-            let sum = (first + second).max(0.001);
-            let channel = |i: usize| ((a[i] as f32 * first + b[i] as f32 * second) / sum) as u8;
-            let alpha = if light { 36. } else { 54. };
-            mesh.colored_vertex(
-                rect.min + vec2(rect.width() * u, rect.height() * v),
-                Color32::from_rgba_unmultiplied(
-                    channel(0),
-                    channel(1),
-                    channel(2),
-                    (sum * alpha) as u8,
-                ),
-            );
-            if row > 0 && col > 0 {
-                let n = row * 21 + col;
-                mesh.add_triangle(n - 22, n - 21, n);
-                mesh.add_triangle(n - 22, n, n - 1);
-            }
-        }
-    }
-    ui.painter().add(mesh);
-}
 
 fn media_fields(state: &ShellState, m: &MediaItem) -> Vec<(&'static str, String)> {
     let meta = state
@@ -258,7 +194,7 @@ pub fn dialogs(
 mod tests {
     use super::*;
     use crate::history::trakt::TraktMarkPayload;
-    use egui::{Context, Event, Pos2, RawInput};
+    use egui::{Context, Event, Pos2, RawInput, Rect};
 
     fn dialog_frame(
         ctx: &Context,
@@ -348,27 +284,6 @@ mod tests {
             }
             assert!(state.history_ui.repeat_watch.is_none());
             assert_eq!(state.history_ui.trakt.pending.contains("fp"), confirm);
-        }
-    }
-
-    #[test]
-    fn library_pages_use_distinct_palettes() {
-        let mut state = ShellState::new();
-        state.selected_nav = NavItem::Library;
-        let mut colors = std::collections::HashSet::new();
-        for tab in [
-            LibraryTab::Movies,
-            LibraryTab::Series,
-            LibraryTab::Videos,
-            LibraryTab::Playlists,
-        ] {
-            state.library_tab = tab;
-            state.library_subview = LibrarySubView::Category;
-            assert!(colors.insert(palette(&state).0));
-        }
-        for view in [LibrarySubView::Folders, LibrarySubView::Favourites] {
-            state.library_subview = view;
-            assert!(colors.insert(palette(&state).0));
         }
     }
 }

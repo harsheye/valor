@@ -1,7 +1,7 @@
 use egui::Color32;
 
 pub mod dimensions {
-    pub const TITLEBAR_HEIGHT: f32 = 52.0;
+    pub const TITLEBAR_HEIGHT: f32 = 42.0;
     pub const WINDOW_BUTTON_WIDTH: f32 = 42.0;
     pub const WINDOW_BUTTON_HEIGHT: f32 = 52.0;
     pub const TITLEBAR_SETTINGS_WIDTH: f32 = 40.0;
@@ -435,12 +435,12 @@ impl ShellTokens {
                 t.content_surface = Color32::BLACK;
                 t.card_fill = Color32::from_rgb(12, 12, 14);
                 t.card_border = Color32::from_rgb(34, 34, 38);
-                t.row_divider = Color32::from_rgb(28, 28, 32);
+                t.row_divider = Color32::from_rgb(42, 42, 48);
                 t.field_fill = Color32::from_rgb(10, 10, 12);
                 t.control_track = Color32::from_rgb(6, 6, 8);
                 t.field_border = Color32::from_rgb(34, 34, 38);
-                t.divider = Color32::from_rgb(28, 28, 32);
-                t.divider_strong = Color32::from_rgb(52, 52, 58);
+                t.divider = Color32::from_rgb(38, 38, 44);
+                t.divider_strong = Color32::from_rgb(68, 68, 76);
                 t.accent = Color32::from_rgb(246, 130, 31);
                 t.accent_hover = Color32::from_rgb(255, 152, 67);
                 t.text_on_accent = Color32::from_rgb(0x1A, 0x0F, 0x05);

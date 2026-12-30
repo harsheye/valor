@@ -71,6 +71,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if self.command == "HEAD":
                 return
             for i in range(a, b, 32768):
+                if i - a == getattr(self.server, "stall_at", None):
+                    time.sleep(10)
                 if self.server.unstable and i-a == 65536:
                     if n == 1:
                         self.close_connection = True

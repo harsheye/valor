@@ -10,35 +10,36 @@ impl ValorShellApp {
 
     // Commit in input order. In particular, a fast Undo must never overtake Delete.
     pub(super) fn delete_session(&mut self, id: String) {
-        if let Err(error) = self.db.delete_watch_session(&id) {
+        let Some(selected) = self.sessions.iter().find(|s| s.id == id) else { return };
+        let same_opening = |s: &valor_core::models::WatchSession| {
+            s.fingerprint == selected.fingerprint && s.start_time == selected.start_time
+        };
+        let saves: Vec<_> = self.sessions.iter().filter(|s| same_opening(s)).cloned().collect();
+        if let Err(error) = self.db.delete_watch_checkpoints(&saves) {
             self.state.history_ui.removed_session_ids.remove(&id);
             self.state.history_ui.toast = None;
             self.persistence_error("Could not delete history entry", error);
             return;
         }
-        self.last_deleted_session = self
-            .sessions
-            .iter()
-            .position(|s| s.id == id)
-            .map(|index| self.sessions.remove(index));
+        let ids: HashSet<_> = saves.iter().map(|s| s.id.as_str()).collect();
+        self.sessions.retain(|s| !ids.contains(s.id.as_str()));
+        self.last_deleted_session = Some(saves);
         self.rebuild_network_tiles();
         self.state.bump_data_revision();
     }
 
     pub(super) fn undo_delete_session(&mut self, id: String) {
-        let Some(session) = self.last_deleted_session.as_ref().filter(|s| s.id == id) else {
+        let Some(session) = self.last_deleted_session.as_ref().filter(|saves| saves.iter().any(|s| s.id == id)) else {
             return;
         };
-        if let Err(error) = self.db.record_watch_session(session) {
+        if let Err(error) = self.db.record_watch_sessions_batch(session) {
             self.state.history_ui.removed_session_ids.insert(id);
             self.persistence_error("Could not restore history entry", error);
             return;
         }
-        if let Some(session) = self.last_deleted_session.take() {
-            let index = self
-                .sessions
-                .partition_point(|s| s.start_time > session.start_time);
-            self.sessions.insert(index, session);
+        if let Some(saves) = self.last_deleted_session.take() {
+            self.sessions.extend(saves);
+            self.sessions.sort_by_key(|s| std::cmp::Reverse((s.start_time,s.end_time)));
         }
         self.rebuild_network_tiles();
         self.state.bump_data_revision();
@@ -93,15 +94,26 @@ impl ValorShellApp {
     }
 
     // collection_items.item_id references items.id, including for files opened
-    // directly from the folder browser before the next library scan.
+    // directly from the folder browser before the next library scan and
+    // network stream URLs added to a playlist.
     pub(super) fn playlist_item_id(&mut self, path: &str) -> Result<String, DbError> {
-        self.ensure_media_item_registered(Path::new(path));
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return Err(DbError::NotFound("playlist item".into()));
+        }
+        if valor_core::network_history::is_network(trimmed) {
+            self.ensure_network_playlist_item_registered(trimmed);
+        } else {
+            self.ensure_media_item_registered(Path::new(trimmed));
+        }
         let item = self
             .items
             .iter()
-            .find(|i| i.file_path.eq_ignore_ascii_case(path))
+            .find(|i| i.file_path.eq_ignore_ascii_case(trimmed))
             .ok_or_else(|| DbError::NotFound("playlist item".into()))?;
-        if item.fingerprint.starts_with("file:") {
+        if item.fingerprint.starts_with("file:")
+            || valor_core::network_history::is_network(&item.file_path)
+        {
             self.db
                 .set_kv(&format!("playlist-path/{}", item.id), &item.file_path)?;
         }

@@ -103,11 +103,7 @@ pub fn compute_layout(win: Rect, s: f32, is_fs: bool, panel: Option<PanelKind>, 
     let title_bar = Rect::from_min_size(win.min, vec2(w, 0.0));
     let video = win;
 
-    let queue_w_reserved = if panel == Some(PanelKind::Queue) {
-        (340.0 * s).min((w * 0.48).max(220.0)).min((w - 140.0).max(180.0))
-    } else {
-        0.0
-    };
+    let queue_w_reserved = 0.0_f32;
     let stage_right = if queue_w_reserved > 0.0 {
         (video.right() - queue_w_reserved - 8.0 * s).max(video.left() + 140.0)
     } else {
@@ -156,17 +152,14 @@ pub fn compute_layout(win: Rect, s: f32, is_fs: bool, panel: Option<PanelKind>, 
 
     let mut is_sheet = false;
     let panel_rect = panel.map(|pk| {
-        if pk == PanelKind::Queue {
-            let pw = queue_w_reserved.max(200.0);
-            Rect::from_min_size(pos2(video.right() - pw, video.top()), vec2(pw, video.height()))
-        } else if is_compact {
+        if is_compact {
             is_sheet = true;
             let pw = (w - 16.0).max(240.0);
             let ph = (video.height() * 0.70).max(200.0);
             Rect::from_min_size(pos2(video.left() + 8.0, video.bottom() - ph), vec2(pw, ph))
         } else {
             let (ref_w, ref_h) = match pk {
-                PanelKind::Viewing => (480.0 * s, video.height()),
+                PanelKind::Viewing => (480.0 * s, 540.0 * s),
                 PanelKind::SubsAudio => (
                     720.0 * s,
                     if is_fs {
@@ -175,7 +168,7 @@ pub fn compute_layout(win: Rect, s: f32, is_fs: bool, panel: Option<PanelKind>, 
                         620.0 * s
                     },
                 ),
-                PanelKind::Queue => (340.0 * s, video.height()),
+                PanelKind::Queue => (340.0 * s, 520.0 * s),
                 PanelKind::Bookmarks => (285.0 * s, 260.0 * s),
             };
             let pw = ref_w.min((w - 32.0 * s).max(260.0));
@@ -183,7 +176,11 @@ pub fn compute_layout(win: Rect, s: f32, is_fs: bool, panel: Option<PanelKind>, 
             let max_bot = (video.bottom() - 120.0 * s).max(min_top + 120.0);
             let avail_h = (max_bot - min_top).max(120.0);
             let ph = ref_h.min(avail_h);
-            let top = (max_bot - ph).max(min_top);
+            let top = if pk == PanelKind::Queue {
+                min_top
+            } else {
+                (max_bot - ph).max(min_top)
+            };
             let right_m = if pk == PanelKind::Bookmarks { 22.0 * s } else { 16.0 * s };
             Rect::from_min_size(pos2((video.right() - right_m - pw).max(video.left() + 16.0 * s), top), vec2(pw, ph))
         }
@@ -329,17 +326,17 @@ pub(crate) fn show_window_actions(ui: &Ui, win_rect: Rect, state: &mut PlayerUiS
                         let max_r = Rect::from_min_size(pos2(bar_pos.x + 46.0, bar_pos.y), vec2(46.0, 34.0));
                         let close_r = Rect::from_min_size(pos2(bar_pos.x + 92.0, bar_pos.y), vec2(46.0, 34.0));
 
-                        let min_resp = ui.allocate_rect(min_r, Sense::click());
+                        let min_resp = ui.allocate_rect(min_r, Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
                         if min_resp.hovered() { ui.painter().rect_filled(min_r, CornerRadius { nw: radius.nw, sw: radius.sw, ..Default::default() }, SURFACE_HOVER); }
                         ui.painter().line_segment([pos2(min_r.center().x - 5.0, min_r.center().y), pos2(min_r.center().x + 5.0, min_r.center().y)], Stroke::new(1.2, TEXT_PRIMARY));
                         if min_resp.clicked() { action.minimize_window = true; }
 
-                        let max_resp = ui.allocate_rect(max_r, Sense::click());
+                        let max_resp = ui.allocate_rect(max_r, Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
                         if max_resp.hovered() { ui.painter().rect_filled(max_r, CornerRadius::ZERO, SURFACE_HOVER); }
                         ui.painter().rect_stroke(Rect::from_center_size(max_r.center(), vec2(10.0, 10.0)), CornerRadius::ZERO, Stroke::new(1.2, TEXT_PRIMARY), StrokeKind::Middle);
                         if max_resp.clicked() { action.maximize_window = true; }
 
-                        let close_resp = ui.allocate_rect(close_r, Sense::click());
+                        let close_resp = ui.allocate_rect(close_r, Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
                         if close_resp.hovered() { ui.painter().rect_filled(close_r, CornerRadius { ne: radius.ne, se: radius.se, ..Default::default() }, CLOSE_HOVER_BG); }
                         let cc = close_r.center();
                         ui.painter().line_segment([pos2(cc.x - 5.0, cc.y - 5.0), pos2(cc.x + 5.0, cc.y + 5.0)], Stroke::new(1.2, TEXT_PRIMARY));
@@ -466,19 +463,20 @@ pub(crate) fn paint_cached_back_edge(
             }
             let right = x(end).min(played_x);
             if right > left {
-                painter.hline(left..=right, track.bottom() + y_off, Stroke::new(1.5, color));
+                let y = (track.bottom() - y_off).clamp(track.top(), track.bottom());
+                painter.hline(left..=right, y, Stroke::new(1.5, color));
             }
         }
     };
     if has_disk {
-        draw_edge(&snapshot.disk_ranges, 176, 1.5);
+        draw_edge(&snapshot.disk_ranges, 176, 0.75);
     }
     if has_ram {
-        draw_edge(&snapshot.ram_ranges, 248, if has_disk { 3.0 } else { 1.5 });
+        draw_edge(&snapshot.ram_ranges, 248, if has_disk { 1.5 } else { 0.75 });
     }
     if !has_disk && !has_ram {
         if let Some((start, end)) = snapshot.buffered_seek {
-            draw_edge(&[(start, end)], 228, 1.5);
+            draw_edge(&[(start, end)], 228, 0.75);
         }
     }
 }
@@ -732,21 +730,20 @@ pub fn show_cnx_player(
     if win_rect.width() <= 520.0 && win_rect.height() <= 320.0 && !state.is_fullscreen {
         state.panel = None;
         let close_r = Rect::from_min_size(pos2(win_rect.right() - 36.0, win_rect.top() + 10.0), vec2(26.0, 26.0));
-        let exp_r = Rect::from_min_size(pos2(close_r.left() - 72.0, win_rect.top() + 10.0), vec2(64.0, 26.0));
-        let exp_resp = ui.allocate_rect(exp_r, Sense::click());
+        let exp_r = Rect::from_min_size(pos2(close_r.left() - 34.0, win_rect.top() + 10.0), vec2(26.0, 26.0));
+        let exp_resp = ui.allocate_rect(exp_r, Sense::click()).on_hover_text("Expand");
         if exp_resp.hovered() { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
-        ui.painter().rect_filled(exp_r, CornerRadius::same(8), Color32::from_rgba_unmultiplied(26, 22, 19, 220));
-        ui.painter().text(exp_r.center(), Align2::CENTER_CENTER, "Expand", font_outfit_medium(12.0), TEXT_PRIMARY);
+        ui.painter().rect_filled(exp_r, CornerRadius::same(8), Color32::from_rgba_unmultiplied(26, 22, 19, 190));
+        draw_cnx_icon(ui.painter(), Rect::from_center_size(exp_r.center(), vec2(13.0, 13.0)), CnxIcon::Fullscreen, TEXT_PRIMARY, 1.75);
         if exp_resp.clicked() { action.toggle_pip = true; }
 
-        let c_resp = ui.allocate_rect(close_r, Sense::click());
+        let c_resp = ui.allocate_rect(close_r, Sense::click()).on_hover_text("Close");
         if c_resp.hovered() { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
-        ui.painter().rect_filled(close_r, CornerRadius::same(8), Color32::from_rgba_unmultiplied(26, 22, 19, 220));
+        ui.painter().rect_filled(close_r, CornerRadius::same(8), Color32::from_rgba_unmultiplied(26, 22, 19, 190));
         draw_cnx_icon(ui.painter(), Rect::from_center_size(close_r.center(), vec2(12.0, 12.0)), CnxIcon::CloseX, TEXT_PRIMARY, 1.75);
         if c_resp.clicked() { action.leave = true; }
 
         let bar_r = Rect::from_min_max(pos2(win_rect.left(), win_rect.bottom() - 54.0), win_rect.max);
-        ui.painter().rect_filled(bar_r, CornerRadius::ZERO, SURFACE_PANEL);
         let cy = bar_r.center().y;
         let cx = bar_r.center().x;
         let play_r = Rect::from_center_size(pos2(cx, cy), vec2(34.0, 34.0));
@@ -973,7 +970,6 @@ pub fn show_cnx_player(
         ui.painter().galley(pos2(layout.title_block.left(), layout.title_block.top() + 24.0), sub_galley, TEXT_SECONDARY);
 
         let cast_active = ui.ctx().data(|d| d.get_temp::<bool>(Id::unique("valor_cast_active"))).unwrap_or(false);
-        ui.painter().rect_filled(layout.top_pill, CornerRadius::same(12), PILL_BG_SOLID);
         let top_icons: Vec<(CnxIcon, &str, bool)> = if layout.is_narrow {
             vec![
                 (CnxIcon::Cast, "Cast to device", cast_active),
@@ -992,7 +988,7 @@ pub fn show_cnx_player(
             let resp = if matches!(ico, CnxIcon::Cast) && cast_t > 0. {
                 let glyph = crate::cast_ui::cast_toggle(ui, br, 18., cast_t);
                 crate::cnx_kit::draw_cnx_icon(ui.painter(), glyph, *ico, Color32::WHITE.gamma_multiply(1. - cast_t), 1.8);
-                ui.allocate_rect(br, Sense::click()).on_hover_text("Close Cast")
+                ui.allocate_rect(br, Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Close Cast")
             } else {
                 cnx_icon_button(ui, Id::unique(("top_ico", idx)), br, *ico, 18.0, *act, *act, 1.0, tip)
             };
@@ -1074,7 +1070,7 @@ pub fn show_cnx_player(
         if frac > 0.001 {
             ui.painter().rect_filled(Rect::from_min_max(track_r.min, pos2(thumb_x, track_r.bottom())), CornerRadius::same(2), theme_accent);
         }
-        paint_cached_back_edge(ui, track_r, thumb_x, snapshot, 1.0);
+        paint_cached_back_tint(ui, track_r, thumb_x, snapshot, theme_accent, 1.0);
         if has_dur {
             for bm in &state.bookmarks {
                 let cat_l = bm.category.to_ascii_lowercase();
@@ -1150,7 +1146,6 @@ pub fn show_cnx_player(
         }
 
         let ctrl_y = layout.control_row.center().y;
-        ui.painter().rect_filled(layout.left_pill, CornerRadius::same(14), PILL_BG);
         let vol_btn_r = Rect::from_center_size(pos2(layout.left_pill.left() + 23.0, ctrl_y), vec2(34.0, 34.0));
         let vol_ico = if snapshot.muted || snapshot.volume <= 0.1 { CnxIcon::Mute } else { CnxIcon::Volume };
         if cnx_icon_button(ui, Id::unique("ctrl_vol"), vol_btn_r, vol_ico, 18.0, false, false, 1.0, "Mute (M)").clicked() {
@@ -1178,7 +1173,6 @@ pub fn show_cnx_player(
             ui.painter().circle_filled(pos2(kx, ctrl_y), 5.0, Color32::WHITE);
 
             let spd_r = Rect::from_center_size(pos2(layout.left_pill.right() - 21.0, ctrl_y), vec2(30.0, 30.0));
-            ui.painter().rect_filled(spd_r, CornerRadius::same(8), SURFACE_RAISED);
             if cnx_icon_button(ui, Id::unique("ctrl_spd"), spd_r, CnxIcon::SpeedGauge, 16.0, state.panel == Some(PlayerPanel::Speed), false, 1.0, "Playback speed").clicked() {
                 state.panel = if state.panel == Some(PlayerPanel::Speed) { None } else { Some(PlayerPanel::Speed) };
                 state.subtitles_popup_open = false;
@@ -1236,7 +1230,6 @@ pub fn show_cnx_player(
             }
         }
 
-        ui.painter().rect_filled(layout.right_pill, CornerRadius::same(14), PILL_BG);
         let qual_pop_id = Id::unique("cnx_quality_pop_open");
         let mut qual_pop_open: bool = ui.data(|d| d.get_temp(qual_pop_id)).unwrap_or(false);
         let mut right_btns: Vec<(CnxIcon, &str, bool, u8)> = Vec::new();
@@ -2455,7 +2448,7 @@ fn show_queue_panel(
     command_sender: &mut dyn FnMut(PlayerCommand),
     just_opened: bool,
 ) {
-    if !just_opened && !state.queue_pinned && ui.input(|i| i.pointer.any_click()) {
+    if !just_opened && ui.input(|i| i.pointer.any_click()) {
         if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
             if !p_rect.contains(p) {
                 state.panel = None;
@@ -2476,18 +2469,14 @@ fn show_queue_panel(
                 ui.label(RichText::new("Queue").font(font_outfit_semibold(16.0)).color(TEXT_PRIMARY));
                 ui.label(RichText::new(format!("({})", snapshot.queue.len())).font(font_mono(12.0)).color(TEXT_SECONDARY));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let (pill_r, _) = ui.allocate_exact_size(vec2(96.0, 36.0), Sense::hover());
+                    let (pill_r, _) = ui.allocate_exact_size(vec2(66.0, 36.0), Sense::hover());
                     ui.painter().rect_filled(pill_r, CornerRadius::same(10), SURFACE_RAISED);
                     let shuf_r = Rect::from_min_size(pos2(pill_r.left() + 4.0, pill_r.top() + 4.0), vec2(28.0, 28.0));
-                    let pin_r = Rect::from_min_size(pos2(pill_r.left() + 34.0, pill_r.top() + 4.0), vec2(28.0, 28.0));
-                    let clr_r = Rect::from_min_size(pos2(pill_r.left() + 64.0, pill_r.top() + 4.0), vec2(28.0, 28.0));
+                    let clr_r = Rect::from_min_size(pos2(pill_r.left() + 34.0, pill_r.top() + 4.0), vec2(28.0, 28.0));
                     if cnx_icon_button(ui, Id::unique("q_shuf"), shuf_r, CnxIcon::Shuffle, 15.0, snapshot.shuffle, false, 1.0, "Shuffle").clicked() {
                         command_sender(PlayerCommand::SetShuffle { token: snapshot.token, enabled: !snapshot.shuffle });
                     }
-                    if cnx_icon_button(ui, Id::unique("q_pin"), pin_r, CnxIcon::Pin, 15.0, state.queue_pinned, false, 1.0, "Pin queue").clicked() {
-                        state.queue_pinned = !state.queue_pinned;
-                    }
-                    let clr_resp = ui.allocate_rect(clr_r, Sense::click());
+                    let clr_resp = ui.allocate_rect(clr_r, Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
                     draw_cnx_icon(ui.painter(), Rect::from_center_size(clr_r.center(), vec2(14.0, 14.0)), CnxIcon::CloseX, ACCENT, 1.75);
                     if clr_resp.clicked() { state.panel = None; }
                 });
@@ -3860,12 +3849,16 @@ mod tests {
     }
 
     #[test]
-    fn queue_panel_fills_video_height_in_compact_window() {
-        let win = Rect::from_min_size(pos2(0.0, 0.0), vec2(540.0, 420.0));
-        let l = compute_layout(win, 1.0, false, Some(PanelKind::Queue), true);
-        let q = l.panel.expect("queue rect");
-        assert_eq!(q.height(), l.video.height());
-        assert_eq!(q.top(), l.video.top());
+    fn queue_panel_uses_floating_popover_like_viewing() {
+        let win = Rect::from_min_size(pos2(0.0, 0.0), vec2(1080.0, 720.0));
+        let q_layout = compute_layout(win, 1.0, false, Some(PanelKind::Queue), true);
+        let v_layout = compute_layout(win, 1.0, false, Some(PanelKind::Viewing), true);
+        let q = q_layout.panel.expect("queue rect");
+        let v = v_layout.panel.expect("viewing rect");
+        assert!(q.top() >= q_layout.top_pill.bottom());
+        assert!(q.bottom() <= q_layout.video.bottom());
+        assert_eq!(q.bottom(), v.bottom());
+        assert_eq!(q_layout.seek_row, v_layout.seek_row);
     }
 
     #[test]

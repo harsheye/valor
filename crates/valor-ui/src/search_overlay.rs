@@ -405,7 +405,10 @@ fn run_search_pass<'a>(
             if cat == MediaCategory::Series {
                 continue;
             }
-            if let Some(hl) = match_fn(&it.title, &parsed.words) {
+            if let Some(hl) = match_fn(&it.title, &parsed.words).or_else(|| {
+                let name = std::path::Path::new(&it.file_path).file_stem()?.to_str()?;
+                match_fn(name, &parsed.words).map(|_| Vec::new())
+            }) {
                 let entry = MatchedItem {
                     item: it,
                     highlights: hl,
@@ -430,6 +433,7 @@ fn run_search_pass<'a>(
 
 #[derive(Clone)]
 enum FlatRowKind {
+    Featured { file_path: String, start_secs: f64 },
     Series {
         series_id: String,
     },
@@ -551,7 +555,7 @@ fn paint_thumb(
 ) {
     let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::same(8), Color32::from_rgb(0x0E, 0x0D, 0x10));
-    if state.settings.skin_id.eq_ignore_ascii_case("netflix") {
+    if matches!(state.settings.skin_id.as_str(), "netflix" | "vlc") {
         if let Some(tex) = crate::showcase::art(ui, state, textures, fingerprint, key, false) {
             crate::design_tokens::paint_cover_image(ui, &tex, rect, CornerRadius::same(8));
             let info = crate::title_art::info(state, fingerprint, key);
@@ -616,8 +620,16 @@ fn paint_chevron(painter: &egui::Painter, center: Pos2, open: bool, color: Color
 }
 
 /// Selected row: red border + soft red wash, like the mock's active state.
-fn row_paint(painter: &egui::Painter, rect: Rect, is_sel: bool, hovered: bool) {
-    let fill = if is_sel {
+fn row_paint(painter: &egui::Painter, rect: Rect, is_sel: bool, hovered: bool, t: &ShellTokens) {
+    if t.skin.id == "vlc" {
+        if is_sel || hovered {
+            painter.rect_filled(rect, 8, Color32::from_gray(if is_sel { 35 } else { 27 }));
+        }
+        painter.hline(rect.x_range(), rect.bottom(), Stroke::new(1., Color32::from_gray(40)));
+        return;
+    }
+    let classic = t.skin.id != "netflix";
+    let fill = if classic { if is_sel {t.selected_fill} else if hovered {t.hover_fill} else {t.card_fill} } else if is_sel {
         sel_bg()
     } else if hovered {
         HOVER_BG
@@ -627,24 +639,46 @@ fn row_paint(painter: &egui::Painter, rect: Rect, is_sel: bool, hovered: bool) {
     painter.rect_filled(rect,6,fill);
     if is_sel {
         let tick = Rect::from_center_size(rect.left_center()+vec2(1.5,0.),vec2(3.,rect.height()-14.));
-        painter.rect_filled(tick,2,RED);
+        painter.rect_filled(tick,2,if classic {t.accent} else {RED});
     }
 }
 
 /// Section heading: red tick + bold uppercase label + muted count.
-fn section_heading(ui: &mut Ui, label: &str, count: usize) {
+fn section_heading(ui: &mut Ui, t: &ShellTokens, label: &str, count: usize) {
+    if t.skin.id == "vlc" { return; }
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
         let (bar_r, _) = ui.allocate_exact_size(vec2(2.0, 11.0), Sense::hover());
         ui.painter()
-            .rect_filled(bar_r, CornerRadius::same(2), RED_BRIGHT);
-        ui.label(RichText::new(label).font(semi_bold(F_SECTION)).color(Color32::WHITE));
+            .rect_filled(bar_r, CornerRadius::same(2), if t.skin.id == "netflix" {RED_BRIGHT} else {t.accent});
+        ui.label(RichText::new(label).font(semi_bold(F_SECTION)).color(t.text_primary));
         ui.label(
             RichText::new(format!("{count}"))
                 .font(regular(F_SECTION))
-                .color(Color32::from_white_alpha(150)),
+                .color(t.text_secondary),
         );
     });
+}
+
+pub(crate) fn vlc_input(ui:&mut Ui, rect:Rect, id:egui::Id, value:&mut String, hint:&str)->egui::Response {
+    use crate::skins::vlc::{palette,icons::draw_svg_icon};
+    let tk=palette(ui).tokens;
+    let focused=ui.memory(|m|m.has_focus(id));
+    ui.painter().rect(rect,6,tk.bg_b2,Stroke::new(1.,if focused {tk.accent_dim}else{tk.divider_dim}),StrokeKind::Inside);
+    draw_svg_icon(ui.painter(),rect.left_center()+vec2(16.,0.),18.,tk.fg_a2,"search");
+    let clear=Rect::from_center_size(rect.right_center()-vec2(15.,0.),vec2(26.,26.));
+    let field=Rect::from_min_max(pos2(rect.left()+36.,rect.center().y-11.),pos2(if value.is_empty(){rect.right()-6.}else{clear.left()},rect.center().y+11.));
+    let mut child=ui.new_child(egui::UiBuilder::new().id_salt(id).max_rect(field));
+    let mut resp=child.add_sized(field.size(),egui::TextEdit::singleline(value).id(id).frame(Frame::NONE)
+        .font(regular(14.)).hint_text(egui::RichText::new(hint).color(tk.fg_a3)).align(Align2::LEFT_CENTER).text_color(tk.fg_2));
+    if !value.is_empty(){
+        draw_svg_icon(ui.painter(),clear.center(),16.,tk.fg_a2,"close");
+        if ui.interact(clear,id.with("clear"),Sense::click()).on_hover_text("Clear search").clicked(){
+            value.clear(); resp.mark_changed();resp.request_focus();
+        }
+    }
+    if resp.changed(){ui.ctx().request_repaint();}
+    resp
 }
 
 pub fn render_search_header_input(
@@ -655,28 +689,50 @@ pub fn render_search_header_input(
     on_submit: &mut dyn FnMut(),
     on_change: &mut dyn FnMut(),
 ) {
+    let classic = _tc.skin.id != "netflix";
+    let vlc = _tc.skin.id == "vlc";
     let slot = Rect::from_min_size(
         ui.available_rect_before_wrap().min,
-        vec2(ui.available_width(), 36.0),
+        vec2(ui.available_width(), if vlc { 38. } else { 36. }),
     );
     let (slot, _) = ui.allocate_exact_size(slot.size(), Sense::hover());
+    if vlc {
+        let resp = vlc_input(ui, slot, egui::Id::unique("centered_library_search"), &mut state.search_query, hint);
+        if resp.changed() { on_change(); }
+        if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) { on_submit(); }
+        ui.data_mut(|d| d.insert_temp(egui::Id::unique("valor_search_bar_rect"),slot));
+        state.search_focused = resp.has_focus();
+        return;
+    }
     let focused = ui.memory(|m| m.has_focus(egui::Id::unique("centered_library_search")));
-    ui.painter().rect(
+    if !vlc { ui.painter().rect(
         slot,
-        CornerRadius::same(7),
-        FIELD_BG,
-        Stroke::new(1.0, if focused { RED } else { PANEL_STROKE }),
+        CornerRadius::same(if vlc { 9 } else { 7 }),
+        if vlc { FIELD_BG } else if classic { _tc.field_fill } else { FIELD_BG },
+        Stroke::new(
+            1.0,
+            if vlc {
+                if focused { Color32::from_gray(75) } else { PANEL_STROKE }
+            } else if classic {
+                if focused { _tc.accent } else { _tc.field_border }
+            } else if focused {
+                RED
+            } else {
+                PANEL_STROKE
+            },
+        ),
         StrokeKind::Inside,
     );
+    }
     // Magnifier, left inside the field.
     let mag_c = pos2(slot.min.x + 17.0, slot.center().y - 1.0);
-    let mag_col = if focused { RED_BRIGHT } else { Color32::WHITE };
+    let mag_col = if _tc.skin.id == "vlc" {Color32::from_rgb(141,234,209)} else if classic {_tc.accent} else if focused { RED_BRIGHT } else { Color32::WHITE };
     ui.painter().circle_stroke(mag_c, 5.5, Stroke::new(1.5, mag_col));
     ui.painter().line_segment(
         [mag_c + vec2(4.0, 4.0), mag_c + vec2(8.0, 8.0)],
         Stroke::new(1.5, mag_col),
     );
-    let clear_w = if state.search_query.is_empty() { 0.0 } else { 32.0 };
+    let clear_w = if !vlc && state.search_query.is_empty() { 0.0 } else { 32.0 };
     let text_r = Rect::from_min_max(
         pos2(slot.min.x + 34.0, slot.min.y + 5.0),
         pos2(slot.max.x - clear_w - 10.0, slot.max.y - 5.0),
@@ -686,14 +742,14 @@ pub fn render_search_header_input(
         egui::TextEdit::singleline(&mut state.search_query)
             .id(egui::Id::unique("centered_library_search"))
             .hint_text(hint)
-            .font(regular(F_INPUT))
-            .text_color(Color32::WHITE)
+            .font(if vlc { semi_bold(22.) } else { regular(F_INPUT) })
+            .text_color(_tc.text_primary)
             .frame(Frame::NONE)
             .align(Align2::LEFT_CENTER)
             .desired_width(text_r.width()),
     );
     // Clear button (×) — full-height hit strip on the right edge.
-    if !state.search_query.is_empty() {
+    if vlc || !state.search_query.is_empty() {
         let clear_r = Rect::from_min_size(
             pos2(slot.max.x - 32.0, slot.min.y),
             vec2(32.0, slot.height()),
@@ -714,7 +770,10 @@ pub fn render_search_header_input(
             [c + vec2(-s, s), c + vec2(s, -s)],
             Stroke::new(2.0, col),
         );
-        if cref.clicked() {
+        if cref.clicked() && vlc {
+            state.close_popup();
+            state.search_dropdown_dismissed = true;
+        } else if cref.clicked() {
             state.search_query.clear();
             on_change();
             resp.request_focus();
@@ -766,18 +825,18 @@ pub fn render_search_overlay(
     // Modal-gated themes (Default family + Netflix): the anchored
     // dropdown only paints as the continuation of the centered modal
     // card. Inline typing can no longer summon it under the titlebar.
-    if _tokens.search_dropdown_modal_gated
+    if (_tokens.search_dropdown_modal_gated || _tokens.skin.id == "vlc")
         && state.active_popup != Some(crate::shell_state::ActivePopupMenu::SmallSearch)
     {
         return;
     }
     let q_raw = state.search_query.trim().to_string();
-    if q_raw.is_empty() {
+    if q_raw.is_empty() && (_tokens.skin.id!="vlc" || state.active_popup!=Some(crate::shell_state::ActivePopupMenu::SmallSearch)) {
         ui.ctx().data_mut(|d| d.remove::<String>(egui::Id::unique("valor_search_last_query")));
         return;
     }
     if state.search_dropdown_dismissed
-        || state.in_settings()
+        || (state.in_settings() && _tokens.skin.id != "vlc")
         || state.theme_modal_open
     {
         return;
@@ -806,9 +865,9 @@ pub fn render_search_overlay(
     // Modal mode: the dropdown continues the search card directly (the
     // card's bottom corners open up and this surface takes over), so it
     // starts flush under the input. Standalone mode: anchored drop.
-    let drop_y = modal_bounds.map(|_| search_r.bottom() + 9.0)
+    let drop_y = modal_bounds.map(|r| if _tokens.skin.id == "vlc" { r.top() } else { search_r.bottom() + 9.0 })
         .unwrap_or_else(|| (search_r.max.y - 8.0).min(window_rect.bottom() - 140.0));
-    let max_h = (window_rect.bottom() - drop_y - 20.0).clamp(150.0, 450.0);
+    let max_h = (window_rect.bottom() - drop_y - 20.0).clamp(150.0, if _tokens.skin.id == "vlc" { 560. } else { 450. });
 
     if ui.input(|i| i.key_pressed(Key::Escape)) {
         state.search_dropdown_dismissed = true;
@@ -835,10 +894,22 @@ pub fn render_search_overlay(
     let series_list = std::sync::Arc::clone(&state.library_cache.series);
     let dedup_items = std::sync::Arc::clone(&state.library_cache.active_items);
 
-    let results = execute_tree_search(&q_raw, &series_list, &dedup_items);
+    let mut results = execute_tree_search(&q_raw, &series_list, &dedup_items);
+    if q_raw.is_empty() {
+        let mut seen=HashSet::new();
+        for item in dedup_items.iter().filter(|m|!m.is_missing) {
+            let category=classify_media_item(item);
+            if category==MediaCategory::Series || !seen.insert(item.title.to_lowercase()) {continue;}
+            let group=if category==MediaCategory::Movie {&mut results.movies} else {&mut results.videos};
+            if group.len()<8 {group.push(MatchedItem{item,highlights:Vec::new()});}
+        }
+        results.series=series_list.iter().take(6).map(|card|MatchedSeries{
+            card, title_highlights:Vec::new(), episodes:Vec::new(),matched_by_episode:false
+        }).collect();
+    }
 
     if prev_q != q_raw {
-        if prev_q.is_empty() { filter_tab = SearchFilterTab::All; }
+        if prev_q.is_empty() || _tokens.skin.id == "vlc" { filter_tab = SearchFilterTab::All; }
         sel_idx = 0;
         expanded.clear();
         for ms in &results.series {
@@ -853,13 +924,21 @@ pub fn render_search_overlay(
     let m_count = results.movies.len();
     let v_count = results.videos.len();
     let words = q_raw.split_whitespace().map(str::to_lowercase).collect::<Vec<_>>();
-    let audio: Vec<_> = state.music_search.iter().filter(|(name,_)| {
+    let audio: Vec<_> = state.music_search.iter().take(if q_raw.is_empty(){6}else{usize::MAX}).filter(|(name,_)| {
         let name=name.to_lowercase();
         words.iter().all(|word|name.contains(word))
     }).cloned().collect();
     let total_count = s_count + m_count + v_count + audio.len();
 
     let mut flat_rows: Vec<FlatRowKind> = Vec::new();
+    let featured = _tokens.skin.id == "vlc" && !q_raw.is_empty() && matches!(filter_tab, SearchFilterTab::All | SearchFilterTab::Movies) && !results.movies.is_empty();
+    if featured {
+        let item = results.movies[0].item;
+        flat_rows.push(FlatRowKind::Featured {
+            file_path: item.file_path.clone(),
+            start_secs: positions.get(&item.fingerprint).filter(|p| !p.completed).map_or(0., |p| p.position_secs),
+        });
+    }
     if matches!(filter_tab, SearchFilterTab::All | SearchFilterTab::Series) {
         for ms in &results.series {
             flat_rows.push(FlatRowKind::Series {
@@ -875,7 +954,7 @@ pub fn render_search_overlay(
         }
     }
     if matches!(filter_tab, SearchFilterTab::All | SearchFilterTab::Movies) {
-        for mv in &results.movies {
+        for mv in results.movies.iter().skip(usize::from(featured)) {
             flat_rows.push(FlatRowKind::Movie {
                 file_path: mv.item.file_path.clone(),
             });
@@ -927,6 +1006,10 @@ pub fn render_search_overlay(
         if activate_selected {
             if let Some(row) = flat_rows.get(sel_idx) {
                 match row {
+                    FlatRowKind::Featured { file_path, start_secs } => {
+                        state.search_dropdown_dismissed = true;
+                        *action = ShellAction::PlayMediaFromMiniBar { path: file_path.into(), start_secs: *start_secs, audio_only: false };
+                    }
                     FlatRowKind::Series { series_id, .. } => {
                         state.selected_nav = NavItem::Library;
                         state.selected_folder = None;
@@ -945,7 +1028,12 @@ pub fn render_search_overlay(
         }
     }
 
-    let card_bg = PANEL_BG;
+    let classic = _tokens.skin.id != "netflix";
+    let vlc = _tokens.skin.id == "vlc";
+    let accent = if vlc {crate::skins::vlc::palette(ui).tokens.accent_main} else if classic {_tokens.accent} else {RED};
+    let highlight = if vlc {accent} else if classic {_tokens.accent} else {RED_BRIGHT};
+    let ink = if classic {_tokens.text_primary} else {Color32::WHITE};
+    let card_bg = if vlc {crate::skins::vlc::palette(ui).tokens.bg_a3} else if classic {_tokens.card_fill} else {PANEL_BG};
 
     let area_resp = egui::Area::new(egui::Id::unique("valor_global_search_dropdown"))
         .order(egui::Order::Foreground)
@@ -958,8 +1046,8 @@ pub fn render_search_overlay(
             }
             Frame::new()
                 .fill(card_bg)
-                .stroke(Stroke::new(1.0, PANEL_STROKE))
-                .corner_radius(CornerRadius { nw: 0, ne: 0, sw: 12, se: 12 })
+                .stroke(Stroke::new(1.0, if classic {_tokens.divider_strong} else {PANEL_STROKE}))
+                .corner_radius(if vlc { CornerRadius::same(6) } else { CornerRadius { nw: 0, ne: 0, sw: 12, se: 12 } })
                 .shadow(egui::Shadow {
                     offset: [0, 6],
                     blur: 20,
@@ -970,6 +1058,24 @@ pub fn render_search_overlay(
                 .show(ui, |ui| {
                     ui.set_width(drop_w - 2.);
                     ui.spacing_mut().item_spacing.y = 2.;
+                    if vlc {
+                        let tk = crate::skins::vlc::palette(ui).tokens;
+                        Frame::new().inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
+                            ui.set_width(drop_w - 22.);
+                            let mut changed = false;
+                            render_search_header_input(ui, state, _tokens, "Search movies, shows, videos or music…", &mut || {}, &mut || changed = true);
+                            if changed {
+                                state.search_dropdown_dismissed = false;
+                                *action = ShellAction::Search(state.search_query.clone());
+                            }
+                            if state.request_search_focus {
+                                ui.memory_mut(|m| m.request_focus(egui::Id::unique("centered_library_search")));
+                                state.request_search_focus = false;
+                                state.search_focused = true;
+                            }
+                        });
+                        ui.painter().hline(ui.max_rect().x_range(),ui.cursor().top(),Stroke::new(1.,tk.divider_dim));
+                    }
 
                     Frame::new()
                         .inner_margin(egui::Margin::symmetric(10, 5))
@@ -977,13 +1083,23 @@ pub fn render_search_overlay(
                             ui.set_width(drop_w - 22.0);
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
-                                let chips = [
-                                    (SearchFilterTab::All, format!("All ({total_count})")),
-                                    (SearchFilterTab::Series, format!("Series ({s_count})")),
-                                    (SearchFilterTab::Movies, format!("Movies ({m_count})")),
-                                    (SearchFilterTab::Videos, format!("Videos ({v_count})")),
-                                    (SearchFilterTab::Music, format!("Music ({})",audio.len())),
-                                ];
+                                let chips = if vlc {
+                                    [
+                                        (SearchFilterTab::All, format!("All {total_count}")),
+                                        (SearchFilterTab::Movies, format!("Movies {m_count}")),
+                                        (SearchFilterTab::Series, format!("Series {s_count}")),
+                                        (SearchFilterTab::Videos, format!("Videos {v_count}")),
+                                        (SearchFilterTab::Music, format!("Music {}", audio.len())),
+                                    ]
+                                } else {
+                                    [
+                                        (SearchFilterTab::All, format!("All ({total_count})")),
+                                        (SearchFilterTab::Series, format!("Series ({s_count})")),
+                                        (SearchFilterTab::Movies, format!("Movies ({m_count})")),
+                                        (SearchFilterTab::Videos, format!("Videos ({v_count})")),
+                                        (SearchFilterTab::Music, format!("Music ({})",audio.len())),
+                                    ]
+                                };
                                 let mut chip_slots: Vec<(SearchFilterTab, String, Rect, egui::Response, bool)> = Vec::with_capacity(chips.len());
                                 let mut chip_active_rect = None;
                                 for (tab, lbl) in chips {
@@ -992,11 +1108,11 @@ pub fn render_search_overlay(
                                     let galley = ui.painter().layout_no_wrap(
                                         lbl.clone(),
                                         font,
-                                        Color32::WHITE,
+                                        ink,
                                     );
-                                    let w = galley.size().x + 14.0;
+                                    let w = galley.size().x + if vlc { 22.0 } else { 14.0 };
                                     let (r, resp) =
-                                        ui.allocate_exact_size(vec2(w, 24.0), Sense::click());
+                                        ui.allocate_exact_size(vec2(w, if vlc { 28.0 } else { 24.0 }), Sense::click());
                                     if resp.hovered() {
                                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                                     }
@@ -1005,39 +1121,51 @@ pub fn render_search_overlay(
                                     }
                                     chip_slots.push((tab, lbl, r, resp, active));
                                 }
-                                if let Some(glide_r) = crate::ui_helpers::arke_glide_rect(
-                                    ui,
-                                    egui::Id::unique("valor_search_chip_glide"),
-                                    Some(filter_tab),
-                                    chip_active_rect,
-                                    state.settings_reduce_motion,
-                                ) {
-                                    ui.painter().rect(
-                                        glide_r,
-                                        CornerRadius::same(7),
-                                        RED,
-                                        Stroke::new(1.0, RED),
-                                        StrokeKind::Inside,
-                                    );
+                                if !vlc {
+                                    if let Some(glide_r) = crate::ui_helpers::arke_glide_rect(
+                                        ui,
+                                        egui::Id::unique("valor_search_chip_glide"),
+                                        Some(filter_tab),
+                                        chip_active_rect,
+                                        state.settings_reduce_motion,
+                                    ) {
+                                        ui.painter().rect(
+                                            glide_r,
+                                            CornerRadius::same(7),
+                                            accent,
+                                            Stroke::new(1.0, accent),
+                                            StrokeKind::Inside,
+                                        );
+                                    }
                                 }
                                 for (tab, lbl, r, resp, active) in chip_slots {
-                                    let fill = if resp.hovered() && !active {
-                                        HOVER_BG
+                                    let fill = if vlc {
+                                        if active {
+                                            crate::skins::vlc::palette(ui).tokens.bg_accent_bright
+                                        } else if resp.hovered() {
+                                            HOVER_BG
+                                        } else {
+                                            Color32::TRANSPARENT
+                                        }
+                                    } else if resp.hovered() && !active {
+                                        if classic {_tokens.hover_fill} else {HOVER_BG}
                                     } else {
-                                        CHIP_BG
+                                        if classic {_tokens.field_fill} else {CHIP_BG}
                                     };
-                                    let fg = if active {
-                                        Color32::WHITE
+                                    let fg = if vlc {
+                                        if active { accent } else { _tokens.text_secondary }
+                                    } else if active {
+                                        if classic {_tokens.text_on_accent} else {ink}
                                     } else {
-                                        Color32::from_white_alpha(210)
+                                        if classic {_tokens.text_secondary} else {Color32::from_white_alpha(210)}
                                     };
                                     let font = if active { semi_bold(F_CHIP) } else { medium(F_CHIP) };
-                                    if !active {
+                                    if vlc || !active {
                                         ui.painter().rect(
                                             r,
-                                            CornerRadius::same(7),
+                                            CornerRadius::same(if vlc { 5 } else { 7 }),
                                             fill,
-                                            Stroke::NONE,
+                                            if vlc && !active { Stroke::new(1.0, Color32::from_gray(58)) } else { Stroke::NONE },
                                             StrokeKind::Inside,
                                         );
                                     }
@@ -1062,10 +1190,66 @@ pub fn render_search_overlay(
                         Stroke::new(1.0, ROW_STROKE.gamma_multiply(0.7)),
                     );
 
-                    let body_max_h = (max_h - 86.0).max(120.0);
-                    let row_h = 40.0;
+                    let mut feature_height = 0.;
+                    if featured {
+                        if let Some(top) = results.movies.first() {
+                            let item = top.item;
+                            let (outer, _) = ui.allocate_exact_size(vec2(ui.available_width(), 188.), Sense::hover());
+                            let rect = outer.shrink2(vec2(12., 8.));
+                            let response = ui.interact(rect, ui.scope_id().with("vlc_search_hero"), Sense::click())
+                                .on_hover_cursor(CursorIcon::PointingHand);
+                            let art = crate::showcase::art(ui, state, textures, &item.fingerprint, None, false);
+                            if let Some(art) = art {
+                                crate::design_tokens::paint_cover_image(ui, &art, rect, CornerRadius::same(5));
+                            } else {
+                                ui.painter().rect_filled(rect, 5, crate::skins::vlc::palette(ui).tokens.bg_a4);
+                            }
+                            let mut mesh = egui::Mesh::default();
+                            for (p, a) in [
+                                (rect.left_top(), 240u8),
+                                (rect.right_top(), 35u8),
+                                (rect.right_bottom(), 45u8),
+                                (rect.left_bottom(), 245u8),
+                            ] {
+                                mesh.colored_vertex(p, Color32::from_black_alpha(a));
+                            }
+                            mesh.add_triangle(0, 1, 2);
+                            mesh.add_triangle(0, 2, 3);
+                            ui.painter().add(mesh);
+
+                            let mut job = egui::text::LayoutJob::simple_singleline(item.title.clone(), semi_bold(30.), Color32::WHITE);
+                            job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width()-40.);
+                            let title_g = ui.painter().layout_job(job);
+                            ui.painter().galley(rect.min + vec2(20., 20.), title_g, Color32::WHITE);
+
+                            let start = positions.get(&item.fingerprint).filter(|p| !p.completed).map_or(0., |p| p.position_secs);
+                            let mut meta_parts = vec!["Movie".to_string()];
+                            if let Some(h) = item.height {
+                                meta_parts.push(if h >= 2160 { "4K".into() } else { format!("{h}p") });
+                            }
+                            if start > 0. && item.duration > start {
+                                let mins = ((item.duration - start) / 60.).ceil() as u64;
+                                meta_parts.push(format!("{mins} min left"));
+                            } else if item.duration > 0. {
+                                meta_parts.push(crate::view_models::format_duration_compact(item.duration));
+                            }
+                            let meta_g = ui.painter().layout_no_wrap(meta_parts.join("  ·  "), regular(12.5), Color32::from_gray(195));
+                            ui.painter().galley(rect.min + vec2(20., 67.), meta_g, Color32::from_gray(195));
+
+                            let mut controls = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(rect.min + vec2(20.,108.),vec2(114.,32.))));
+                            let play = crate::skins::vlc::components::button(&mut controls,&crate::skins::vlc::palette(ui).tokens,114.,Some("play"),if start>0. {"Resume"} else {"Play"},true).clicked();
+                            if play || response.clicked() {
+                                state.close_popup();
+                                state.search_dropdown_dismissed = true;
+                                *action = ShellAction::PlayMediaFromMiniBar { path: item.file_path.clone().into(), start_secs: start, audio_only: false };
+                            }
+                            feature_height = outer.height();
+                        }
+                    }
+                    let body_max_h = (max_h - 86.0 - feature_height).max(100.0);
+                    let row_h = if vlc { 62.0 } else { 40.0 };
                     let ep_h = 30.0;
-                    let mut row_counter = 0usize;
+                    let mut row_counter = usize::from(feature_height > 0.);
 
                     egui::ScrollArea::vertical()
                         .id_salt("valor_search_tree_scroll")
@@ -1082,7 +1266,7 @@ pub fn render_search_overlay(
                                             ui.label(
                                                 RichText::new("No matching media found")
                                                     .font(regular(12.5))
-                                                    .color(Color32::from_white_alpha(170)),
+                                                    .color(if classic {_tokens.text_secondary} else {Color32::from_white_alpha(170)}),
                                             );
                                         });
                                         ui.add_space(3.);
@@ -1094,7 +1278,7 @@ pub fn render_search_overlay(
                                         SearchFilterTab::All | SearchFilterTab::Series
                                     ) && !results.series.is_empty()
                                     {
-                                        section_heading(ui, "SERIES", s_count);
+                                        section_heading(ui, _tokens, "SERIES", s_count);
                                         ui.add_space(3.);
 
                                         for ms in &results.series {
@@ -1111,7 +1295,7 @@ pub fn render_search_overlay(
                                                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                                             }
 
-                                            row_paint(ui.painter(), r, is_sel, resp.hovered());
+                                            row_paint(ui.painter(), r, is_sel, resp.hovered(), _tokens);
 
                                             let arrow_c = pos2(r.min.x + 22.0, r.center().y);
                                             paint_chevron(
@@ -1119,15 +1303,15 @@ pub fn render_search_overlay(
                                                 arrow_c,
                                                 is_exp,
                                                 if is_exp {
-                                                    RED_BRIGHT
+                                                    highlight
                                                 } else {
-                                                    Color32::from_white_alpha(190)
+                                                    if classic {_tokens.text_secondary} else {Color32::from_white_alpha(190)}
                                                 },
                                             );
                                             let arrow_r = Rect::from_center_size(arrow_c, vec2(28.0, 28.0));
 
                                             // Wide 16:9 backdrop thumb (reference rows are ~76×44).
-                                            let thumb_w = 50.0;
+                                            let thumb_w = if vlc { 92.0 } else { 50.0 };
                                             let thumb_h = thumb_w * 9.0 / 16.0;
                                             let thumb_r = Rect::from_min_size(
                                                 pos2(arrow_r.max.x + 8.0, r.center().y - thumb_h * 0.5),
@@ -1154,7 +1338,7 @@ pub fn render_search_overlay(
                                             let meta_galley = ui.painter().layout_no_wrap(
                                                 meta_txt,
                                                 meta_font,
-                                                Color32::WHITE,
+                                                ink,
                                             );
                                             let meta_w = meta_galley.size().x;
                                             let prog_frac = if ms.card.episode_count > 0 {
@@ -1170,7 +1354,7 @@ pub fn render_search_overlay(
                                             ui.painter().galley(
                                                 pos2(r.max.x - 18.0 - meta_w, meta_cy - meta_galley.size().y * 0.5),
                                                 meta_galley,
-                                                Color32::WHITE,
+                                                ink,
                                             );
                                             if !ms.matched_by_episode {
                                                 let bar_w = meta_w.max(84.0);
@@ -1191,7 +1375,7 @@ pub fn render_search_overlay(
                                                     ui.painter().rect_filled(
                                                         fill_r,
                                                         CornerRadius::same(3),
-                                                        RED,
+                                                        accent,
                                                     );
                                                 }
                                             }
@@ -1200,15 +1384,15 @@ pub fn render_search_overlay(
                                                 &ms.card.title,
                                                 &ms.title_highlights,
                                                 semi_bold(F_ROW),
-                                                Color32::WHITE,
-                                                RED_BRIGHT,
+                                                ink,
+                                                highlight,
                                             );
                                             title_job.wrap = egui::text::TextWrapping::truncate_at_width((r.right()-title_x-meta_w.max(84.)-28.).max(30.));
                                             let title_galley = ui.painter().layout_job(title_job);
                                             ui.painter().galley(
                                                 pos2(title_x, r.center().y - title_galley.size().y * 0.5),
                                                 title_galley,
-                                                Color32::WHITE,
+                                                ink,
                                             );
 
                                             if resp.clicked() {
@@ -1255,7 +1439,7 @@ pub fn render_search_overlay(
                                                             Align2::LEFT_CENTER,
                                                             format!("Season {}", ep.season),
                                                             regular(12.5),
-                                                            Color32::from_white_alpha(150),
+                                                            if classic {_tokens.text_secondary} else {Color32::from_white_alpha(150)},
                                                         );
                                                     }
 
@@ -1294,9 +1478,9 @@ pub fn render_search_overlay(
                                                         ui.painter().rect(
                                                             card_r,
                                                             CornerRadius::same(7),
-                                                            if ep_sel { sel_bg() } else { HOVER_BG },
+                                                            if ep_sel { if classic {_tokens.selected_fill} else {sel_bg()} } else { if classic {_tokens.hover_fill} else {HOVER_BG} },
                                                             if ep_sel {
-                                                                Stroke::new(1.2, RED)
+                                                                Stroke::new(1.2, accent)
                                                             } else {
                                                                 Stroke::NONE
                                                             },
@@ -1310,15 +1494,15 @@ pub fn render_search_overlay(
                                                         Align2::LEFT_CENTER,
                                                         &enum_txt,
                                                         FontId::new(12.5, FontFamily::Name("JetBrainsMono".into())),
-                                                        RED_BRIGHT,
+                                                        highlight,
                                                     );
 
                                                     let mut ep_title_job = build_highlighted_job(
                                                         &ep.item.title,
                                                         &ep.highlights,
                                                         regular(F_EP),
-                                                        Color32::WHITE,
-                                                        RED_BRIGHT,
+                                                        ink,
+                                                        highlight,
                                                     );
                                                     ep_title_job.wrap = egui::text::TextWrapping::truncate_at_width((card_r.width()-180.).max(30.));
                                                     let ep_galley = ui.painter().layout_job(ep_title_job);
@@ -1328,7 +1512,7 @@ pub fn render_search_overlay(
                                                             card_r.center().y - ep_galley.size().y * 0.5,
                                                         ),
                                                         ep_galley,
-                                                        Color32::WHITE,
+                                                        ink,
                                                     );
 
                                                     let rt = fmt_runtime(ep.item.duration);
@@ -1374,7 +1558,7 @@ pub fn render_search_overlay(
                                                             Align2::RIGHT_CENTER,
                                                             &rt,
                                                             regular(12.5),
-                                                            Color32::from_white_alpha(170),
+                                                            if classic {_tokens.text_secondary} else {Color32::from_white_alpha(170)},
                                                         );
                                                         let bar_r = Rect::from_min_size(
                                                             pos2(right_x - 42.0, card_r.center().y - 2.0),
@@ -1392,7 +1576,7 @@ pub fn render_search_overlay(
                                                         ui.painter().rect_filled(
                                                             fill_r,
                                                             CornerRadius::same(2),
-                                                            RED,
+                                                            accent,
                                                         );
                                                     } else {
                                                         ui.painter().text(
@@ -1400,7 +1584,7 @@ pub fn render_search_overlay(
                                                             Align2::RIGHT_CENTER,
                                                             &rt,
                                                             regular(12.5),
-                                                            Color32::from_white_alpha(170),
+                                                            if classic {_tokens.text_secondary} else {Color32::from_white_alpha(170)},
                                                         );
                                                     }
 
@@ -1424,7 +1608,7 @@ pub fn render_search_overlay(
                                                 return;
                                             }
                                             ui.add_space(3.);
-                                            section_heading(ui, heading, items.len());
+                                            section_heading(ui, _tokens, heading, items.len());
                                             ui.add_space(3.);
                                             for mi in items {
                                                 let cur_idx = row_counter;
@@ -1437,10 +1621,10 @@ pub fn render_search_overlay(
                                                 if resp.hovered() {
                                                     ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                                                 }
-                                                row_paint(ui.painter(), r, is_sel, resp.hovered());
+                                                row_paint(ui.painter(), r, is_sel, resp.hovered(), _tokens);
                                                 // Movies/Videos: thumb starts near the
                                                 // row's left edge (no chevron column).
-                                                let thumb_w = 50.0;
+                                                let thumb_w = if vlc { 92.0 } else { 50.0 };
                                                 let thumb_h = thumb_w * 9.0 / 16.0;
                                                 let thumb_r = Rect::from_min_size(
                                                     pos2(r.min.x + 14.0, r.center().y - thumb_h * 0.5),
@@ -1452,8 +1636,8 @@ pub fn render_search_overlay(
                                                     &mi.item.title,
                                                     &mi.highlights,
                                                     semi_bold(F_ROW),
-                                                    Color32::WHITE,
-                                                    RED_BRIGHT,
+                                                    ink,
+                                                    highlight,
                                                 );
                                                 title_job.wrap = egui::text::TextWrapping::truncate_at_width((r.right()-thumb_r.right()-96.).max(30.));
                                                 let title_galley = ui.painter().layout_job(title_job);
@@ -1463,7 +1647,7 @@ pub fn render_search_overlay(
                                                         r.center().y - title_galley.size().y * 0.5,
                                                     ),
                                                     title_galley,
-                                                    Color32::WHITE,
+                                                    ink,
                                                 );
 
                                                 let rt = fmt_runtime(mi.item.duration);
@@ -1472,7 +1656,7 @@ pub fn render_search_overlay(
                                                     Align2::RIGHT_CENTER,
                                                     &rt,
                                                     regular(F_META),
-                                                    Color32::from_white_alpha(190),
+                                                    if classic {_tokens.text_secondary} else {Color32::from_white_alpha(190)},
                                                 );
 
                                                 if resp.clicked() {
@@ -1489,7 +1673,7 @@ pub fn render_search_overlay(
                                         filter_tab,
                                         SearchFilterTab::All | SearchFilterTab::Movies
                                     ) {
-                                        render_flat_group("MOVIES", &results.movies, textures);
+                                        render_flat_group("MOVIES", &results.movies[usize::from(feature_height > 0.)..], textures);
                                     }
                                     if matches!(
                                         filter_tab,
@@ -1499,13 +1683,13 @@ pub fn render_search_overlay(
                                     }
                                     if !audio.is_empty() && matches!(filter_tab, SearchFilterTab::All | SearchFilterTab::Music) {
                                         ui.add_space(3.);
-                                        section_heading(ui,"MUSIC",audio.len());
+                                        section_heading(ui, _tokens,"MUSIC",audio.len());
                                         for (title,path) in &audio {
                                             let (r,resp)=ui.allocate_exact_size(vec2(ui.available_width(),row_h),Sense::click());
-                                            row_paint(ui.painter(),r,row_counter==sel_idx,resp.hovered());
+                                            row_paint(ui.painter(),r,row_counter==sel_idx,resp.hovered(),_tokens);
                                             row_counter+=1;
                                             crate::icons::paint_asset(ui.painter(),Rect::from_center_size(r.left_center()+vec2(30.,0.),vec2(24.,24.)),"music-note-simple",_tokens.accent);
-                                            ui.painter().with_clip_rect(r.shrink(6.)).text(r.left_center()+vec2(56.,0.),Align2::LEFT_CENTER,title,semi_bold(F_ROW),Color32::WHITE);
+                                            ui.painter().with_clip_rect(r.shrink(6.)).text(r.left_center()+vec2(56.,0.),Align2::LEFT_CENTER,title,semi_bold(F_ROW),ink);
                                             if resp.on_hover_cursor(CursorIcon::PointingHand).clicked(){
                                                 state.search_dropdown_dismissed=true;
                                                 *action=ShellAction::PlayMedia(PathBuf::from(path));

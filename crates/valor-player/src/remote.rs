@@ -32,7 +32,6 @@ pub(crate) struct Remote {
     pub switch: Option<Switch>,
     pub fallback: Option<(PathBuf, SwitchMode)>,
     pub restore: Option<(bool, f64)>,
-    pub paused_for_resume: bool,
     pub direct_start: bool,
     sample: Option<Instant>,
     pub timeline_sample: Option<Instant>,

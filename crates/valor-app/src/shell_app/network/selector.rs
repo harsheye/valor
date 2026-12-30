@@ -639,16 +639,34 @@ fn footer(ui: &mut Ui, remember: Option<&mut bool>, reduced: bool) {
 /// Filename metadata is provisional. Only the verified ZIP directory can
 /// supply playable entries, fingerprints and saved matches.
 pub(super) struct ZipPreview {
-    info: valor_library::parser::ParsedFilename,
+    pub(super) info: valor_library::parser::ParsedFilename,
     lookup: SelectorUiState,
 }
 
 impl ZipPreview {
+    pub(super) fn update_name(slot: &mut Option<Self>, name: &str) {
+        let info = identify(name);
+        if info.title.is_empty() || (valor_player::is_generic_or_opaque_remote_title(&info.title)
+            && !super::network_titles::is_numeric_title(&info.title)) { return; }
+        if let Some(old) = slot.as_mut().filter(|old| old.info.title.eq_ignore_ascii_case(&info.title)) {
+            old.info = info;
+        } else {
+            *slot = Some(Self { info, lookup: SelectorUiState::default() });
+        }
+    }
     pub(super) fn from_link(input: &str) -> Option<Self> {
         let links = valor_player::remote_zip::split_links(input);
         let [link] = links.as_slice() else { return None };
         if !valor_player::remote_zip::url_hints_zip(link) {
-            return None;
+            let mut preview = None;
+            let mut path = url::Url::parse(link).ok()?;
+            path.set_query(None);
+            path.set_fragment(None);
+            let leaf = path.path_segments()?.next_back()?;
+            if leaf.contains('.') && matches!(path.scheme(), "http" | "https") {
+                Self::update_name(&mut preview, leaf);
+            }
+            return preview;
         }
         // Decode just the basename, never the signed path or query string.
         let mut path = url::Url::parse(link).ok()?;
@@ -664,7 +682,7 @@ impl ZipPreview {
             return None;
         }
         let info = identify(media);
-        if info.episode.is_none()
+        if (info.episode.is_none() && info.year.is_none() && info.resolution.is_none())
             || info.title.trim().is_empty()
             || valor_player::is_generic_or_opaque_remote_title(&info.title)
         {
@@ -681,6 +699,17 @@ impl ZipPreview {
         show_loading(ui, false, reduced)
     }
 
+    pub(super) fn heading(&self) -> String {
+        let mut heading = self.info.title.clone();
+        if let Some(year) = self.info.year {
+            heading.push_str(&format!(" ({year})"));
+        }
+        if let Some(resolution) = &self.info.resolution {
+            heading.push_str(&format!(" · {}", resolution.replace('P', "p")));
+        }
+        heading
+    }
+
     pub(super) fn prefetch(&mut self, ctx: &egui::Context, token: &str) {
         let lookup = &mut self.lookup;
         if !lookup.auto_searched && !token.trim().is_empty() {
@@ -690,7 +719,7 @@ impl ZipPreview {
             lookup.requested = lookup.query.clone();
             lookup.search(ctx.clone(), token.to_owned(), lookup.query.clone());
         }
-        lookup.poll(true, self.info.year);
+        lookup.poll(self.info.episode.is_some(), self.info.year);
         lookup.poll_artwork();
     }
 
@@ -700,7 +729,7 @@ impl ZipPreview {
         if target.active_match.is_some()
             || !self.lookup.auto_searched
             || !actual.title.eq_ignore_ascii_case(&self.info.title)
-            || actual.episode.is_none()
+            || actual.episode.is_some() != self.info.episode.is_some()
             || actual.year != self.info.year
         {
             return;
@@ -1855,6 +1884,8 @@ mod matching_tests {
         let mut preview = ZipPreview::from_link(link).unwrap();
         assert_eq!(preview.info.title, "Walking on Thin Ice");
         assert_eq!(preview.info.episode, Some(1));
+        let movie = ZipPreview::from_link("https://example.org/Dont.Move.2024.2160p.NF.WEB-DL.DUAL.DDP5.1.DV.HDR.H.265-4kHdHub.Com.mkv.zip").unwrap();
+        assert_eq!(movie.heading(), "Dont Move (2024) · 2160p");
         assert!(ZipPreview::from_link("https://example.org/opaque.zip").is_none());
         assert!(ZipPreview::from_link(&format!("{link}\n{link}")).is_none());
         let ctx = egui::Context::default();

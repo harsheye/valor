@@ -46,6 +46,100 @@ fn default_subtitle_font() -> String {
 
 fn default_vlc_gap() -> u8 { 16 }
 
+fn default_vlc_appearance() -> String {
+    "dark".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VideoEffectsSettings {
+    pub deband_range: f32,
+    pub film_grain: f32,
+    pub crop_top: i32,
+    pub crop_bottom: i32,
+    pub crop_left: i32,
+    pub crop_right: i32,
+    pub negate_colors: bool,
+    pub posterize: bool,
+    pub cartoon: bool,
+    pub sepia_intensity: f32,
+    pub color_extract: bool,
+    pub color_extract_rgb: [u8; 3],
+    pub color_threshold: f32,
+}
+
+impl Default for VideoEffectsSettings {
+    fn default() -> Self {
+        Self {
+            deband_range: 16.0,
+            film_grain: 0.0,
+            crop_top: 0,
+            crop_bottom: 0,
+            crop_left: 0,
+            crop_right: 0,
+            negate_colors: false,
+            posterize: false,
+            cartoon: false,
+            sepia_intensity: 0.0,
+            color_extract: false,
+            color_extract_rgb: [255, 0, 0],
+            color_threshold: 0.25,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioEffectsSettings {
+    pub preamp_db: f32,
+    pub compressor_enabled: bool,
+    pub compressor_rms: bool,
+    pub compressor_attack_ms: f32,
+    pub compressor_release_ms: f32,
+    pub compressor_threshold_db: f32,
+    pub compressor_ratio: f32,
+    pub compressor_knee_db: f32,
+    pub compressor_makeup_db: f32,
+    pub spatializer_enabled: bool,
+    pub spatializer_size: f32,
+    pub spatializer_width: f32,
+    pub spatializer_wet: f32,
+    pub spatializer_dry: f32,
+    pub spatializer_damp: f32,
+    pub widener_enabled: bool,
+    pub widener_delay_ms: f32,
+    pub widener_feedback: f32,
+    pub widener_crossfeed: f32,
+    pub widener_drymix: f32,
+}
+
+impl Default for AudioEffectsSettings {
+    fn default() -> Self {
+        Self {
+            preamp_db: 0.0,
+            compressor_enabled: false,
+            compressor_rms: true,
+            compressor_attack_ms: 20.0,
+            compressor_release_ms: 250.0,
+            compressor_threshold_db: -18.0,
+            compressor_ratio: 2.0,
+            compressor_knee_db: 2.8,
+            compressor_makeup_db: 0.0,
+            spatializer_enabled: false,
+            spatializer_size: 0.5,
+            spatializer_width: 0.5,
+            spatializer_wet: 0.35,
+            spatializer_dry: 0.85,
+            spatializer_damp: 0.3,
+            widener_enabled: false,
+            widener_delay_ms: 20.0,
+            widener_feedback: 0.3,
+            widener_crossfeed: 0.3,
+            widener_drymix: 0.8,
+        }
+    }
+}
+
 fn default_subtitle_scale_pct() -> u8 {
     100
 }
@@ -455,9 +549,25 @@ impl NetworkCache {
     }
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PictureSettings {
+    pub enabled: bool,
+    pub lighting: i32,
+    pub shadows: i32,
+    pub contrast: i32,
+    pub sharpness: i32,
+    pub vibrance: i32,
+    pub hue: i32,
+    pub deband: bool,
+    pub hdr_boost: i32,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub player_picture: PictureSettings,
+    pub playback_speed: f64,
     pub network_cache: NetworkCache,
     pub music_eq: MusicEq,
     pub version: u32,
@@ -466,6 +576,16 @@ pub struct Settings {
     pub is_muted: bool,
     pub player_eq_preset: String,
     pub player_eq_bands: [f32; 10],
+    #[serde(default)]
+    pub player_audio_effects: AudioEffectsSettings,
+    #[serde(default)]
+    pub player_video_effects: VideoEffectsSettings,
+    #[serde(default = "default_true")]
+    pub vlc_waveform_seekbar: bool,
+    #[serde(default)]
+    pub vlc_sidebar_collapsed: bool,
+    #[serde(default = "default_true")]
+    pub vlc_subtitle_timeline: bool,
     pub audio_boost_preset: String,
     pub audio_downmix: String,
     pub audio_delay_secs: f64,
@@ -504,6 +624,20 @@ pub struct Settings {
     pub subtitle_scale_pct: u8,
     #[serde(default = "default_vlc_gap")]
     pub vlc_subtitle_gap: u8,
+    #[serde(default)]
+    pub vlc_player_accent: Option<[u8; 3]>,
+    #[serde(default = "default_vlc_appearance")]
+    pub vlc_appearance: String,
+    #[serde(default)]
+    pub vlc_custom_controls: Option<Vec<String>>,
+    #[serde(default)]
+    pub vlc_shortcuts: std::collections::BTreeMap<String,String>,
+    #[serde(default)]
+    pub vlc_start_compact: bool,
+    #[serde(default = "default_true")]
+    pub vlc_show_file_in_title: bool,
+    #[serde(default = "default_true")]
+    pub vlc_show_controls_in_fullscreen: bool,
     #[serde(default = "default_subtitle_color")]
     pub subtitle_color: String,
     #[serde(default = "default_subtitle_backdrop")]
@@ -593,7 +727,14 @@ impl Default for Settings {
             volume: 1.0,
             is_muted: false,
             player_eq_preset: "Disabled".into(),
+            player_picture: PictureSettings::default(),
+            playback_speed: 1.,
             player_eq_bands: [0.; 10],
+            player_audio_effects: AudioEffectsSettings::default(),
+            player_video_effects: VideoEffectsSettings::default(),
+            vlc_waveform_seekbar: true,
+            vlc_sidebar_collapsed: false,
+            vlc_subtitle_timeline: true,
             audio_boost_preset: "off".into(),
             audio_downmix: "auto".into(),
             audio_delay_secs: 0.,
@@ -624,6 +765,13 @@ impl Default for Settings {
             subtitle_font: default_subtitle_font(),
             subtitle_scale_pct: default_subtitle_scale_pct(),
             vlc_subtitle_gap: default_vlc_gap(),
+            vlc_player_accent: None,
+            vlc_appearance: default_vlc_appearance(),
+            vlc_custom_controls: None,
+            vlc_shortcuts: Default::default(),
+            vlc_start_compact: false,
+            vlc_show_file_in_title: true,
+            vlc_show_controls_in_fullscreen: true,
             subtitle_color: default_subtitle_color(),
             subtitle_backdrop: default_subtitle_backdrop(),
             scoped_removable_drive_access: default_removable_drive_access(),

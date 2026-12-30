@@ -1,4 +1,4 @@
-use crate::history::data::{build_history_snapshot, format_duration_short, most_watched_in_range, DayGroup};
+use crate::history::data::{format_duration_short, most_watched_in_range, DayGroup};
 use crate::history::heatmap::{
     activity_days, activity_height, chart_height, most_height, render_analytics_panel, tools_height, RailOutcome,
 };
@@ -126,7 +126,7 @@ pub fn render_history_page(
         || state.history_ui.cached_key != cache_key
         || state.history_ui.cached_revision != revision
     {
-        let snap = build_history_snapshot(
+        let snap = super::data::snapshot_with_durations(
             sessions,
             items,
             &state.tmdb_series_cache,
@@ -136,6 +136,7 @@ pub fn render_history_page(
             &state.history_ui.removed_session_ids,
             selected_year,
             trakt_connected,
+            &state.history_ui.durations,
         );
         state.history_ui.cached_snapshot = Some(snap);
         state.history_ui.cached_key = cache_key;
@@ -885,6 +886,7 @@ fn handle_row_outcome(
             });
             *action = ShellAction::DeleteHistorySession(session_id);
         }
+        RowOutcome::OpenSource(url) => *action = ShellAction::OpenHistorySource(url),
         RowOutcome::OpenFolder { file_path, folder_str } => {
             if !open_folder_in_os(&file_path, &folder_str) {
                 state.history_ui.toast = Some(ToastState {
@@ -1350,8 +1352,8 @@ mod layout_tests {
                 assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
                     egui::Shape::Rect(panel) if panel.rect.contains(point)
                         && panel.rect.height() <= 40. && panel.rect.width() > 100.
-                        && panel.corner_radius == CornerRadius::same(5)
-                )), "sort trigger must be rectangular");
+                        && panel.corner_radius == CornerRadius::same((panel.rect.height() / 2.).ceil() as u8)
+                )), "sort trigger must be a pill");
             }
             for shape in output.shapes {
                 if let egui::Shape::Rect(panel) = &shape.shape {

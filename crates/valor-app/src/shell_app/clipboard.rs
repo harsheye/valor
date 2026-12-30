@@ -14,6 +14,7 @@ fn read_source(text: std::result::Result<String, arboard::Error>) -> Result {
 }
 
 pub(super) fn source(value: &str) -> Result {
+    tracing::info!("remote paste");
     let text = value.trim().trim_matches('"');
     if text.is_empty() { return Err("VAL-120"); }
     if !text.contains("://") && Path::new(text).is_file() {
@@ -167,7 +168,12 @@ impl StreamBar {
             ..Default::default()
         }
     }
-    pub(super) fn show(&mut self, ctx: &egui::Context) -> StreamAction {
+    #[cfg(test)]
+    fn show(&mut self, ctx: &egui::Context) -> StreamAction {
+        self.show_themed(ctx, &valor_ui::shell_tokens::ShellTokens::from_skin_id("netflix"))
+    }
+
+    pub(super) fn show_themed(&mut self, ctx: &egui::Context, t: &valor_ui::shell_tokens::ShellTokens) -> StreamAction {
         use egui::{
             vec2, Button, Color32, CornerRadius, Frame, Id, Key, Margin,
             RichText, Stroke, TextEdit,
@@ -175,23 +181,40 @@ impl StreamBar {
         let id = Id::unique("network_stream_bar");
         let mut close = false;
         let mut submit = false;
-        let surface = style::FIELD;
-        let border = style::EDGE;
-        let dialog=stream_ui::dialog(id).frame(style::panel());
+        let netflix = t.skin.id == "netflix";
+        let surface = if netflix {style::FIELD} else {t.field_fill};
+        let border = if netflix {style::EDGE} else {t.field_border};
+        let accent = if netflix {style::PRIMARY} else {t.accent};
+        let link = if netflix {style::LINK} else {t.accent};
+        let ink = if netflix {Color32::WHITE} else {t.text_primary};
+        let muted = if netflix {style::MUTED} else {t.text_secondary};
+        let panel = if netflix { style::panel() } else {
+            Frame::new().fill(t.card_fill).stroke(Stroke::new(1.,t.divider_strong))
+                .inner_margin(20).corner_radius(12)
+        };
+        let dialog=stream_ui::dialog(id).frame(panel)
+            .backdrop_color(Color32::from_black_alpha(if netflix {212} else {115}));
         let modal = dialog.show(ctx, |ui| {
-                let width = stream_ui::width(ctx, 430.);
+                let width = stream_ui::width(ctx, if netflix {430.} else {460.});
                 let roomy = ctx.content_rect().height() >= 640. && self.extra.is_empty();
                 ui.set_width(width);
                 ui.spacing_mut().item_spacing = vec2(8., if ctx.content_rect().height()<480. {4.} else {8.});
-                ui.visuals_mut().override_text_color = Some(Color32::WHITE);
-                let muted = style::MUTED;
-
-
-                close=stream_ui::stream_header(ui,if self.resume{"Resume playback"}else{"Open a stream"});
-                ui.vertical_centered(|ui|{
-                    ui.label(RichText::new(if self.resume{"Paste the original ZIP to resume or a new link to open it."}else{"Paste a video, playlist, torrent or ZIP link."}).size(14.).color(muted));
-                });
-                ui.add_space(if roomy {22.}else{6.});
+                ui.visuals_mut().override_text_color = Some(ink);
+                let title = if self.resume {"Resume playback"} else {"Open a stream"};
+                let hint = if self.resume {"Paste the original ZIP to resume or a new link to open it."} else {"Paste a video, playlist, torrent or ZIP link."};
+                if netflix {
+                    close=stream_ui::stream_header(ui,title);
+                    ui.vertical_centered(|ui| {ui.label(RichText::new(hint).size(14.).color(muted));});
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(title).strong().size(21.));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            close = ui.add(Button::new("×").frame(false).min_size(vec2(28.,28.))).clicked();
+                        });
+                    });
+                    ui.label(RichText::new(hint).size(14.).color(muted));
+                }
+                ui.add_space(if roomy && netflix {22.}else{6.});
 
                 // macOS delivers Ctrl+V as a key event. Feed it through the
                 // same paste handling as Cmd+V without duplicating native pastes.
@@ -243,15 +266,15 @@ impl StreamBar {
                     };
                     let (cr, cresp) = ui.allocate_exact_size(vec2(width, 46.), egui::Sense::click());
                     let p = ui.painter();
-                    p.rect_filled(cr, CornerRadius::same(23), surface);
+                    p.rect_filled(cr, CornerRadius::same(if netflix {23} else {8}), surface);
                     p.rect_stroke(
                         cr,
-                        CornerRadius::same(23),
+                        CornerRadius::same(if netflix {23} else {8}),
                         Stroke::new(1., if cresp.hovered() { Color32::from_white_alpha(52) } else { border }),
                         egui::StrokeKind::Inside,
                     );
                     let pill_r = egui::Rect::from_center_size(cr.left_center()+vec2(26.,0.),vec2(18.,18.));
-                    link_icon(p,pill_r.center());
+                    link_icon(p,pill_r.center(),link);
                     let clear_r = egui::Rect::from_center_size(egui::pos2(cr.right() - 20., cr.center().y), vec2(26., 26.));
                     let paste_r = egui::Rect::from_center_size(egui::pos2(clear_r.left() - 22., cr.center().y), vec2(32., 26.));
                     let text_max = (paste_r.left() - pill_r.right() - 49.).max(60.);
@@ -264,7 +287,7 @@ impl StreamBar {
                         egui::Align2::LEFT_CENTER,
                         short_txt,
                         egui::FontId::proportional(12.5),
-                        Color32::from_gray(232),
+                        ink,
                     );
                     let paste_resp = ui
                         .interact(paste_r, id.with("card_paste"), egui::Sense::click())
@@ -275,7 +298,7 @@ impl StreamBar {
                         CornerRadius::same(6),
                         Color32::from_white_alpha(if paste_resp.hovered() { 32 } else { 14 }),
                     );
-                    p.text(paste_r.center(), egui::Align2::CENTER_CENTER, "Paste", egui::FontId::proportional(10.5), Color32::WHITE);
+                    p.text(paste_r.center(), egui::Align2::CENTER_CENTER, "Paste", egui::FontId::proportional(10.5), ink);
                     if paste_resp.clicked() {
                         match read().and_then(|clip|pasted_link(&clip)) {
                             Ok(clip)=>*self=Self::with_parts(&clip,self.resume,false),
@@ -307,8 +330,8 @@ impl StreamBar {
                     let active = !self.focused || ui.memory(|m| m.has_focus(id.with("url")));
                     let field_frame = Frame::new()
                         .fill(surface)
-                        .corner_radius(CornerRadius::same(23))
-                        .stroke(Stroke::new(1., if active || self.error.is_some() { style::PRIMARY } else { border }))
+                        .corner_radius(CornerRadius::same(if netflix {23} else {8}))
+                        .stroke(Stroke::new(1., if active || self.error.is_some() { accent } else { border }))
                         .inner_margin(Margin { left: 46, right: 44, top: 14, bottom: 14 });
                     let field = field_frame
                         .show(ui, |ui| {
@@ -322,7 +345,7 @@ impl StreamBar {
                             )
                         })
                         .inner;
-                    link_icon(ui.painter(),field.rect.left_center()-vec2(22.,0.));
+                    link_icon(ui.painter(),field.rect.left_center()-vec2(22.,0.),link);
                     if pasted_link(self.input.trim()).is_ok(){
                         check_icon(ui.painter(),field.rect.right_center()+vec2(20.,0.));
                     }
@@ -428,12 +451,12 @@ impl StreamBar {
                 ui.add_space(6.);
                 let enabled = self.error.is_none() && !self.input.trim().is_empty() && self.extra.iter().all(|part| !part.trim().is_empty());
                 let valid = enabled && pasted_link(self.input.trim()).is_ok();
-                if self.extra.len()<15 && ui.add(Button::new(RichText::new(if zip_parts { "+ Add part" } else { "+ Add link" }).size(14.).color(style::LINK)).frame(false)).clicked(){
+                if self.extra.len()<15 && ui.add(Button::new(RichText::new(if zip_parts { "+ Add part" } else { "+ Add link" }).size(14.).color(link)).frame(false)).clicked(){
                     self.extra.push(String::new());
                     self.error=None;
                 }
-                if roomy {ui.add_space(10.);}
-                if width>=300. && ctx.content_rect().height()>480. && (self.error.is_none() || ctx.content_rect().height()>575.) {
+                if roomy && netflix {ui.add_space(10.);}
+                if netflix && width>=300. && ctx.content_rect().height()>480. && (self.error.is_none() || ctx.content_rect().height()>575.) {
                     let url=self.input.trim().to_ascii_lowercase();
                     let path=url.split(['?', '#']).next().unwrap_or_default();
                     let kind=if zip_parts {Some(3)}
@@ -447,14 +470,21 @@ impl StreamBar {
                         let r=egui::Rect::from_min_size(bar.min+vec2(i as f32*width/4.,0.),vec2(width/4.,48.)).shrink(3.);
                         let active=valid&&kind==Some(i);
                         if active{ui.painter().rect(r,9,style::SELECTED,Stroke::new(1.,Color32::from_rgb(224,115,138)),egui::StrokeKind::Inside);}
-                        let ink=if active{Color32::WHITE}else{muted};
+                        let ink=if active{ink}else{muted};
                         ui.painter().text(r.center(),egui::Align2::CENTER_CENTER,*label,egui::FontId::proportional(14.),ink);
                     }
                 }
-                if roomy {ui.add_space(18.);}
-                ui.vertical_centered(|ui|{
-                    let cta=stream_ui::primary(if self.resume{"Resume"}else{"Play"},width.min(240.),if roomy{52.}else{40.});
+                if roomy {ui.add_space(if netflix {18.} else {6.});}
+                let layout = if netflix {egui::Layout::top_down(egui::Align::Center)} else {egui::Layout::right_to_left(egui::Align::Center)};
+                ui.with_layout(layout, |ui| {
+                    let label = if self.resume {"Resume"} else {"Play"};
+                    let cta = if netflix {stream_ui::primary(label,width.min(240.),if roomy{52.}else{40.})}
+                        else {Button::new(RichText::new(label).strong().color(t.text_on_accent))
+                            .fill(accent).corner_radius(8).min_size(vec2(106.,38.))};
                     let play=ui.add_enabled(enabled,cta);
+                    if !netflix && ui.add(Button::new("Cancel").frame(false).min_size(vec2(76.,38.))).clicked() {
+                        close = true;
+                    }
                     submit=enabled&&(play.clicked()||field_enter||(show_card&&ui.input(|i|i.key_pressed(Key::Enter))));
                 });
                 if ctx.current_pass_index()==0 && ui.min_rect().center().distance(ctx.content_rect().center())>1. {
@@ -489,8 +519,8 @@ fn check_icon(p:&egui::Painter,c:egui::Pos2){
     p.circle_stroke(c,8.,pen);
     p.add(egui::Shape::line(vec![c+vec2(-4.,0.),c+vec2(-1.,3.),c+vec2(4.,-3.)],pen));
 }
-fn link_icon(p:&egui::Painter,c:egui::Pos2){
-    let pen=Stroke::new(1.6,Color32::from_rgb(231,114,137));
+fn link_icon(p:&egui::Painter,c:egui::Pos2,color:egui::Color32){
+    let pen=Stroke::new(1.6,color);
     for k in [-1.,1.] {
         p.add(egui::Shape::line([(1.,3.),(-1.,3.),(-3.,1.),(-3.,-2.),(1.,-6.),(4.,-7.),(7.,-4.),(6.,-1.),(4.,1.)].map(|(x,y)|c+vec2(x*k,y*k)).to_vec(),pen));
     }
@@ -558,14 +588,15 @@ mod tests {
     }
     #[test]
     fn invalid_paste_keeps_recovery_inside_the_window() {
-        for multipart in [false,true] {
+        for (skin, multipart) in [("netflix",false), ("netflix",true), ("cnx",false), ("cnx",true)] {
+            let tokens = valor_ui::shell_tokens::ShellTokens::from_skin_id(skin);
             let ctx=egui::Context::default();
             let mut bar=StreamBar::default();
             if multipart { bar.extra.push(String::new()); }
             bar.error=Some("VAL-118");
             let screen=egui::Rect::from_min_size(egui::Pos2::ZERO,vec2(360.,400.));
             for frame in 0..4 {
-                let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{bar.show(ui.ctx());});
+                let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{bar.show_themed(ui.ctx(), &tokens);});
                 out.textures_delta.clear();
                 if frame==3 {
                     for label in ["Open a stream","Check the link","+ Add link","Play"] {

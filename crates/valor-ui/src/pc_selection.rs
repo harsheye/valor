@@ -3,8 +3,6 @@ use egui::{Color32, Key, Response, Ui};
 use std::path::{Path, PathBuf};
 use valor_core::models::MediaItem;
 
-struct Drag(Vec<PathBuf>);
-
 pub fn files(state: &ShellState) -> &[MediaItem] {
     &state.folder_cache.visible_videos
 }
@@ -17,14 +15,6 @@ fn selected(state: &ShellState) -> Vec<PathBuf> {
         .filter(|p| p.is_absolute())
         .collect()
 }
-fn group(state: &ShellState, path: PathBuf) -> Vec<PathBuf> {
-    let paths = selected(state);
-    if paths.contains(&path) {
-        paths
-    } else {
-        vec![path]
-    }
-}
 
 pub fn interact(
     ui: &Ui,
@@ -36,9 +26,6 @@ pub fn interact(
 ) -> bool {
     if !Path::new(path).is_absolute() {
         return false;
-    }
-    if resp.drag_started_by(egui::PointerButton::Primary) {
-        resp.dnd_set_drag_payload(Drag(group(state, path.into())));
     }
     let m = ui.input(|i| i.modifiers);
     let toggle = m.command || m.ctrl;
@@ -135,7 +122,7 @@ pub fn target(ui: &Ui, r: &Response, path: &Path, accent: Color32, action: &mut 
     if native {
         external_drop(ui, Some(path), action);
     }
-    if !path.is_absolute() || !native && r.dnd_hover_payload::<Drag>().is_none() {
+    if !path.is_absolute() || !native {
         return;
     }
     ui.painter().rect_stroke(
@@ -144,26 +131,9 @@ pub fn target(ui: &Ui, r: &Response, path: &Path, accent: Color32, action: &mut 
         egui::Stroke::new(2., accent),
         egui::StrokeKind::Inside,
     );
-    if let Some(payload) = r.dnd_release_payload::<Drag>() {
-        *action = ShellAction::MoveFiles(payload.0.clone(), Some(path.to_owned()));
-    }
 }
 
 pub fn footer(ui: &mut Ui, state: &mut ShellState, action: &mut ShellAction) -> bool {
-    if let Some(payload) = egui::DragAndDrop::payload::<Drag>(ui.ctx()) {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-        if let Some(pos) = ui.ctx().pointer_hover_pos() {
-            egui::Area::new(egui::Id::unique("pc_drag_count"))
-                .order(egui::Order::Tooltip)
-                .interactable(false)
-                .fixed_pos(pos + egui::vec2(14., 14.))
-                .show(ui.ctx(), |ui| {
-                    egui::Frame::popup(ui.style()).show(ui, |ui| {
-                        ui.label(format!("Move {} selected", payload.0.len()));
-                    });
-                });
-        }
-    }
     let keyboard = !ui.ctx().egui_wants_keyboard_input()
         && !egui::Popup::is_any_open(ui.ctx())
         && ui.ctx().memory(|m| m.top_modal_layer().is_none());
@@ -206,9 +176,6 @@ pub fn footer(ui: &mut Ui, state: &mut ShellState, action: &mut ShellAction) -> 
         return false;
     }
     match action {
-        ShellAction::MoveFile(p) if paths.contains(p) => {
-            *action = ShellAction::MoveFiles(paths.clone(), None)
-        }
         ShellAction::DeleteFile(p) if paths.contains(p) => {
             *action = ShellAction::DeleteFiles(paths.clone())
         }
@@ -216,9 +183,6 @@ pub fn footer(ui: &mut Ui, state: &mut ShellState, action: &mut ShellAction) -> 
     }
     ui.horizontal(|ui| {
         ui.label(format!("{} selected", paths.len()));
-        if ui.button("Move to…").clicked() {
-            *action = ShellAction::MoveFiles(paths.clone(), None)
-        }
         if ui.button("Delete…").clicked()
             || keyboard
                 && ui.input(|i| {

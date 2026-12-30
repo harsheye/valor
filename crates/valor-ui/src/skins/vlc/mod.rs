@@ -1,33 +1,117 @@
+mod bar;
+pub mod components;
+mod customize;
+pub mod data;
+pub mod fonts;
+pub mod gallery;
+mod icon_data;
 pub mod icons;
+pub mod mini;
+mod menus;
+mod panels;
+mod quick;
+pub(crate) mod shortcuts;
+pub mod settings;
+pub mod settings_pages;
 pub mod tokens;
 
-use self::icons::{draw_vlc_cone, draw_vlc_icon, VlcIcon};
-use self::tokens::VlcTokens;
+use self::icons::{draw_vlc_icon, VlcIcon};
+use self::tokens::{VlcPalette, VlcTokens};
 use crate::player_controller::PlayerController;
-use crate::skins::PlayerSkin;
 use crate::player_ui::PlayerPanel;
+use crate::skins::PlayerSkin;
 use egui::{
-    Align2, Color32, CursorIcon, FontId, Id, Key, Order, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2,
+    Align2, Color32, CursorIcon, FontId, Id, Key, Order, Pos2, Rect, Sense, Stroke, StrokeKind, Ui,
+    Vec2,
 };
 use std::time::{Duration, Instant};
+
+const ORANGE: Color32 = Color32::from_rgb(211, 121, 24);
 
 /// Per-skin transient state, stored in egui's temp data (same pattern as
 /// the Cinema skin) so it survives frames without touching the shared
 /// `PlayerUiState`.
 #[derive(Clone, Default)]
 struct VlcState {
+    prefs_synced: bool,
+    start_compact: bool,
     seek_hold: Option<(f64, Instant)>,
     is_dragging_seek: bool,
     seek_preview: Option<f64>,
     last_mouse_move: Option<Instant>,
+    fs_top_bar_last_hover: Option<Instant>,
     playlist_open: bool,
+    right_panel_tab: u8,
+    selected_bookmark: Option<String>,
+    queue_sort: Option<usize>,
+    quick_panel_open: bool,
+    quick_panel_tab: u8,
+    quick_advanced: Option<u8>,
+    sleep_timer: Option<(usize, std::time::Instant)>,
+    visualizer: usize,
+    quick_options: quick::Options,
+    quick_preset: Option<usize>,
+    local_video_track: Option<Option<i64>>,
+    local_audio_off: bool,
+    editing_external: bool,
+    queue_picker_open: bool,
+    sidebar_open: bool,
+    sidebar_section: u8,
+    sidebar_folder: Option<std::path::PathBuf>,
+    sidebar_music_view: Option<u8>,
+    sidebar_music_group: Option<String>,
+    sidebar_nav_back: Vec<(u8, Option<std::path::PathBuf>, Option<u8>)>,
+    sidebar_nav_fwd: Vec<(u8, Option<std::path::PathBuf>, Option<u8>)>,
+    sidebar_search_open: bool,
+    sidebar_sort: u8,
+    sidebar_grid: bool,
+    profile_name: String,
+    hide_chrome: bool,
     show_remaining: bool,
+    playlist_filter: String,
+    new_playlist: Option<String>,
+    new_playlist_files: Vec<String>,
+    preferences_tab: Option<usize>,
+    color_grading_open: bool,
+    meter: bool,
+    status: bool,
+    compact: bool,
+    advanced: bool,
+    custom_controls: Option<Vec<String>>,
+    custom_controls_draft: Vec<String>,
+    dialog: Option<menus::Dialog>,
+    destination: f64,
+    delays: [f64; 2],
+    url: String,
+    network_playlist_name: String,
+    shortcut_editor: Option<shortcuts::Editor>,
+    welcome_step: u8,
+    last_tracks: Option<(u64, Option<i64>, Option<i64>)>,
+    skipped: Option<(f64, Instant)>,
     osd: Option<(String, Instant)>,
 }
 
 impl VlcState {
+    fn toggle_chrome(&mut self, c: &mut PlayerController<'_>) {
+        self.hide_chrome = !self.hide_chrome;
+        self.playlist_open = false;
+        self.quick_panel_open = false;
+        self.color_grading_open = false;
+        c.ui_state_mut().panel = None;
+        c.ui_state_mut().subtitles_popup_open = false;
+    }
+
     fn osd_push(&mut self, text: impl Into<String>) {
         self.osd = Some((text.into(), Instant::now()));
+    }
+
+    fn active_controls(&self) -> Vec<String> {
+        self.custom_controls
+            .clone()
+            .unwrap_or_else(bar::default_custom_controls)
+            .into_iter()
+            .take(bar::MAX_CUSTOM_CONTROLS)
+            .collect()
     }
 }
 
@@ -62,89 +146,176 @@ impl PlayerSkin for VlcSkin {
 
 use super::fmt_time;
 
-fn vlc_button(
-    ui: &mut Ui,
-    rect: Rect,
-    id: Id,
-    icon: VlcIcon,
-    tk: &VlcTokens,
-    active: bool,
-    label: &str,
-) -> egui::Response {
-    let resp = ui.interact(rect, id, Sense::click());
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-    let bg = if resp.is_pointer_button_down_on() || active {
-        tk.button_active
-    } else if resp.hovered() {
-        tk.button_hover
-    } else {
-        tk.button_bg
-    };
-    ui.painter().rect_filled(rect, tk.pill_radius, bg);
-    let color = if active { tk.accent } else { tk.text_primary };
-    draw_vlc_icon(ui.painter(), rect.center(), tk.btn_icon, tk.btn_icon_stroke, color, icon);
-    if resp.has_focus() {
-        ui.painter().rect_stroke(
-            rect,
-            tk.pill_radius,
-            Stroke::new(tk.px(2.0).max(1.5), tk.focus_ring),
-            StrokeKind::Inside,
-        );
-    }
-    resp.on_hover_text(label)
+pub(super) fn palette_from_ctx(ctx: &egui::Context) -> VlcPalette {
+    ctx.data(|data| data.get_temp(Id::unique("vlc_palette")))
+        .unwrap_or_else(|| VlcPalette::resolve(ctx, "dark", ORANGE))
+}
+
+pub(crate) fn palette(ui: &Ui) -> VlcPalette {
+    palette_from_ctx(ui.ctx())
 }
 
 fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
     let ctx = ui.ctx().clone();
+    fonts::install_vlc_fonts(&ctx);
     let win_rect = ui.max_rect();
-    let tk = VlcTokens::for_viewport(win_rect, controller.tokens().accent);
+    let accent = controller
+        .ui_state()
+        .vlc_preferences
+        .accent
+        .map(|[r, g, b]| Color32::from_rgb(r, g, b))
+        .unwrap_or(ORANGE);
+    let pal = VlcPalette::resolve(
+        &ctx,
+        &controller.ui_state().vlc_preferences.appearance,
+        accent,
+    );
+    ctx.data_mut(|data| {
+        data.insert_temp(Id::unique("vlc_palette"), pal);
+        data.insert_temp(Id::unique("vlc_player_accent"), accent);
+    });
+
+    let mut tk = VlcTokens::for_viewport(win_rect, accent);
+    tk.track_bg = pal.input_bg;
+    tk.seek_h = 10.;
+    tk.seek_hover_h = 12.;
 
     let mut state = ctx
         .data(|d| d.get_temp::<VlcState>(Id::unique("vlc_skin_state")))
         .unwrap_or_default();
 
-    let mut opened = false;
-    let options = controller.ui_state().panel == Some(PlayerPanel::Viewing)
-        || controller.ui_state().subtitles_popup_open;
-    let canvas = Rect::from_min_max(win_rect.min, win_rect.max - egui::vec2(0., tk.bar_h + tk.px(14.)));
-    let video = ui.interact(canvas, Id::unique("vlc_video"), Sense::click());
-    if video.double_clicked() { controller.toggle_fullscreen(); }
-    let menu_open = video.context_menu_opened();
-    video.context_menu(|ui| {
-        ui.set_min_width(190.);
-        ui.spacing_mut().interact_size.y = 30.;
-        if ui.button(if controller.playing { "Pause" } else { "Play" }).clicked() { controller.toggle(); ui.close(); }
-        if ui.button(if controller.muted { "Unmute" } else { "Mute" }).clicked() { controller.set_muted(!controller.muted); ui.close(); }
-        ui.separator();
-        for (title, tab) in [("Viewing options", 0), ("Playback speed", 1), ("Chapters", 2), ("Media information", 3)] {
-            if ui.button(title).clicked() {
-                controller.ui_state_mut().viewing_tab = tab;
-                show_options(controller, false);
-                opened = true;
-                ui.close();
+    if let Some((_, deadline)) = state.sleep_timer {
+        if let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) {
+            ctx.request_repaint_after(remaining);
+        } else {
+            state.sleep_timer = None;
+            if controller.playing {
+                controller.pause();
             }
         }
-        if ui.button("Audio & subtitles").clicked() {
-            show_options(controller, true);
-            opened = true;
-            ui.close();
-        }
-        ui.separator();
-        if ui.selectable_label(state.playlist_open, "Playlist").clicked() { state.playlist_open = !state.playlist_open; ui.close(); }
-        if ui.button("Picture in picture").clicked() { controller.action_mut().toggle_pip = true; ui.close(); }
-        if ui.button(if controller.fullscreen { "Exit fullscreen" } else { "Fullscreen" }).clicked() { controller.toggle_fullscreen(); ui.close(); }
-        if ui.button("Stop").clicked() { controller.exit(); ui.close(); }
-    });
-    let margin = ((win_rect.bottom() - canvas.bottom() + f32::from(controller.ui_state().vlc_subtitle_gap))
-        * 720. / win_rect.height().max(1.)).ceil() as i64;
-    if let Some(cmd) = crate::cnx_player::subtitle_margin_change(ui, controller.snapshot().token, margin) {
-        controller.raw_command(cmd);
     }
 
-    // Expire the held seek position once playback catches up.
+    state.status = controller.ui_state().vlc_preferences.stats_overlay;
+    if !state.prefs_synced || state.start_compact != controller.ui_state().vlc_preferences.start_compact {
+        state.start_compact = controller.ui_state().vlc_preferences.start_compact;
+        state.prefs_synced = true;
+        state.compact = controller.ui_state().vlc_preferences.start_compact;
+        state.custom_controls = controller
+            .ui_state()
+            .vlc_preferences
+            .custom_controls
+            .clone();
+        if let Some(custom) = &state.custom_controls {
+            if !custom.is_empty() {
+                state.advanced = true;
+            }
+        }
+    }
+
+    let editing = state.dialog == Some(menus::Dialog::Customize);
+    let saved_layout = (state.advanced, state.compact);
+    if editing {
+        state.advanced = true;
+        state.compact = false;
+    }
+    let mut opened = false;
+    if !state.quick_panel_open {
+        state.quick_advanced = None;
+    }
+    let options = state.quick_panel_open
+        || controller.ui_state().panel == Some(PlayerPanel::Viewing)
+        || controller.ui_state().subtitles_popup_open
+        || state.color_grading_open;
+    let expanded = ctx.animate_bool_with_time(
+        Id::unique("vlc_expanded"),
+        !state.compact,
+        if controller.ui_state().prefers_reduced_motion {
+            0.
+        } else {
+            0.18
+        },
+    );
+    tk.bar_h = 44. + expanded * if state.advanced { 46. } else { 12. };
+    if win_rect.width() >= 900. && !state.compact {
+        tk.bar_h = if state.advanced { 108. } else { 54. };
+    }
+    controller.fullscreen = crate::player_ui::fullscreen_layout(&ctx, controller.fullscreen);
+    let fullscreen = controller.fullscreen;
+    let lift = if fullscreen { 32. } else { 0. };
+    let width = if fullscreen {
+        (win_rect.width() - 24.).clamp(1., 900.)
+    } else {
+        win_rect.width()
+    };
+    let bar_rect = Rect::from_center_size(
+        Pos2::new(
+            win_rect.center().x,
+            win_rect.bottom() - lift - tk.bar_h / 2.,
+        ),
+        Vec2::new(width, tk.bar_h),
+    );
+    if width > 900. && !state.compact {
+        tk.seek_h = 28.;
+        tk.seek_hover_h = 28.;
+    }
+    let mut canvas = if fullscreen || state.hide_chrome {
+        win_rect
+    } else {
+        Rect::from_min_max(win_rect.min + egui::vec2(0., 40.), bar_rect.right_top())
+    };
+    let sidebar = if state.sidebar_open && !fullscreen && !state.hide_chrome {
+        let width = (win_rect.width() * 0.24)
+            .clamp(210., 340.)
+            .min(win_rect.width() * 0.58);
+        let rect = Rect::from_min_max(
+            canvas.min,
+            Pos2::new(canvas.left() + width, canvas.bottom()),
+        );
+        canvas.min.x = rect.right();
+        Some(rect)
+    } else {
+        None
+    };
+
+    let video = ui.interact(canvas, Id::unique("vlc_video"), Sense::click());
+    let menu_open = egui::Popup::is_any_open(&ctx) || state.dialog.is_some();
+    if video.double_clicked() && !menu_open {
+        controller.toggle_fullscreen();
+    }
+    egui::Popup::context_menu(&video)
+        .frame(bar::menu_frame(&pal))
+        .show(|ui| bar::context(ui, controller, &mut state, &mut opened));
+
+    let tracks = (
+        controller.snapshot().token,
+        controller.active_audio,
+        controller.active_subtitle,
+    );
+    if let Some((token, audio, sub)) = state.last_tracks {
+        if token != tracks.0 {
+            state.selected_bookmark = None;
+            state.local_video_track = None;
+            state.local_audio_off = false;
+            state.editing_external = false;
+            state.seek_hold = None;
+            state.skipped = None;
+            state.osd = None;
+        } else if audio != tracks.1 || sub != tracks.2 {
+            let (name, list, id) = if audio != tracks.1 {
+                ("Audio", &controller.audio_tracks, tracks.1)
+            } else {
+                ("Subtitles", &controller.subtitle_tracks, tracks.2)
+            };
+            let text = list
+                .iter()
+                .find(|t| Some(t.id) == id)
+                .map(menus::label)
+                .unwrap_or_else(|| "Off".into());
+            state.osd_push(format!("{name} · {text}"));
+        }
+    }
+    state.last_tracks = Some(tracks);
+
     if let Some((held, ts)) = state.seek_hold {
         if ui_state_skip_idle(controller)
             && (ts.elapsed() > Duration::from_millis(900)
@@ -158,479 +329,506 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
     let seeking = controller.snapshot().seek_in_progress;
     crate::player_ui::poll_skip_transition(controller.ui_state_mut(), seeking);
 
-    // Background + video.
-    ui.painter().rect_filled(win_rect, tk.bar_radius, Color32::BLACK);
-    if let Some(shape) = controller.take_video_shape() {
-        ui.painter().add(shape);
-    }
-
-    // Error card (VLC style: plain dark box with a message and Retry/Back).
     if let Some(err) = controller.error().map(str::to_string) {
         match crate::playback_dialog::show(ui.ctx(), &err, false) {
             Some(crate::playback_dialog::Choice::Retry) => {
                 controller.action_mut().retry_playback = true;
                 let token = controller.snapshot().token;
-                controller.raw_command(valor_player::PlayerCommand::Retry {token});
+                controller.raw_command(valor_player::PlayerCommand::Retry { token });
             }
             Some(crate::playback_dialog::Choice::Back) => controller.exit(),
             None => {}
         }
     }
 
-    // ------------------------------------------------------------------
-    // Chrome visibility: VLC keeps its controls up unless the user is
-    // inside the video area and idle; it auto-hides in fullscreen only.
-    // ------------------------------------------------------------------
-    let pointer_moved = ctx.input(|i| i.pointer.delta().length_sq() > 0.25 || i.pointer.any_pressed());
-    if pointer_moved {
+    let pointer_moved =
+        ctx.input(|i| i.pointer.delta().length_sq() > 0.25 || i.pointer.any_pressed());
+    if pointer_moved || state.last_mouse_move.is_none() {
         state.last_mouse_move = Some(Instant::now());
     }
     let idle = state
         .last_mouse_move
         .map(|t| t.elapsed() > Duration::from_secs(2))
         .unwrap_or(false);
-    let chrome_visible = options || opened || menu_open || !controller.fullscreen
-        || !idle
-        || (controller.snapshot().state == valor_player::PlaybackState::Paused && controller.ui_state().skip_transition.is_none())
-        || state.playlist_open
-        || state.is_dragging_seek
-        || state.seek_preview.is_some()
-        || pointer_over_bar(&ctx, win_rect, &tk);
+    let allow_fs_controls = controller
+        .ui_state()
+        .vlc_preferences
+        .show_controls_in_fullscreen;
+    let chrome_visible = !state.hide_chrome
+        && (options
+            || opened
+            || menu_open
+            || !controller.fullscreen
+            || (allow_fs_controls
+                && (!idle
+                    || (controller.snapshot().state == valor_player::PlaybackState::Paused
+                        && controller.ui_state().skip_transition.is_none())
+                    || state.playlist_open
+                    || state.is_dragging_seek
+                    || state.seek_preview.is_some()
+                    || ctx.input(|i| {
+                        i.pointer
+                            .hover_pos()
+                            .is_some_and(|p| bar_rect.expand(3.).contains(p))
+                    }))));
+    let margin = ((if fullscreen && chrome_visible {
+        tk.bar_h + lift
+    } else {
+        0.
+    } + f32::from(controller.ui_state().vlc_subtitle_gap))
+        * 720.
+        / win_rect.height().max(1.))
+    .ceil() as i64;
+    if let Some(cmd) =
+        crate::cnx_player::subtitle_margin_change(ui, controller.snapshot().token, margin)
+    {
+        controller.raw_command(cmd);
+    }
+
     if controller.fullscreen && !chrome_visible {
         ctx.set_cursor_icon(CursorIcon::None);
     }
 
-    // ------------------------------------------------------------------
-    // Keyboard shortcuts (VLC's own): Space play/pause, arrows seek,
-    // up/down volume, f fullscreen, m mute, s subtitles cycle.
-    // ------------------------------------------------------------------
-    if !menu_open && !ctx.egui_wants_keyboard_input() {
-        ui.input(|i| {
-            if i.key_pressed(Key::Space) {
-                controller.toggle();
-            }
-            for _ in 0..i.num_presses(Key::ArrowLeft) {
-                trigger_skip(controller, &mut state, -controller.ui_state().skip_secs.max(1.0));
-            }
-            for _ in 0..i.num_presses(Key::ArrowRight) {
-                trigger_skip(controller, &mut state, controller.ui_state().skip_secs.max(1.0));
-            }
-            if i.key_pressed(Key::ArrowUp) {
-                let v = (controller.volume + 5.0).clamp(0.0, valor_player::MAX_VOLUME);
-                controller.set_volume(v);
-                state.osd_push(format!("Volume {:.0}%", v));
-            }
-            if i.key_pressed(Key::ArrowDown) {
-                let v = (controller.volume - 5.0).clamp(0.0, valor_player::MAX_VOLUME);
-                controller.set_volume(v);
-                state.osd_push(format!("Volume {:.0}%", v));
-            }
-            if i.key_pressed(Key::F) || i.key_pressed(Key::F11) {
-                controller.toggle_fullscreen();
-            }
-            if i.key_pressed(Key::M) {
-                controller.set_muted(!controller.muted);
-            }
-            if i.key_pressed(Key::S) { cycle_subtitles(controller); }
-            if i.key_pressed(Key::Escape) {
-                if options {
-                    controller.ui_state_mut().panel = None;
-                    controller.ui_state_mut().subtitles_popup_open = false;
-                } else if state.playlist_open { state.playlist_open = false; }
-                else { controller.exit(); }
-            }
-        });
-    }
-
-    // ------------------------------------------------------------------
-    // Bottom chrome: seek line + control bar (VLC's classic layout).
-    // ------------------------------------------------------------------
-    let bar_h = tk.bar_h;
-    let bar_rect = Rect::from_min_max(Pos2::new(win_rect.left(), win_rect.bottom() - bar_h), win_rect.max);
-    let seek_rect = Rect::from_min_max(
-        Pos2::new(win_rect.left(), bar_rect.top() - tk.px(14.0)),
-        Pos2::new(win_rect.right(), bar_rect.top()),
-    );
-
-    // Seek interaction first (it can start the fade via drag release).
-    let seek_hit = Rect::from_min_max(
-        Pos2::new(seek_rect.left(), seek_rect.center().y - tk.px(10.0)),
-        Pos2::new(seek_rect.right(), seek_rect.center().y + tk.px(10.0)),
-    );
-    let can_seek = controller.can_seek() && controller.duration > 0.;
-    let seek_resp = ui.allocate_rect(seek_hit, if can_seek { Sense::click_and_drag() } else { Sense::hover() });
-    let has_dur = controller.duration.is_finite() && controller.duration > 0.0;
-    let max_pos = if has_dur { controller.duration } else { 1.0 };
-    let cur_pos = state
-        .seek_preview
-        .or_else(|| state.seek_hold.map(|(p, _)| p))
-        .unwrap_or(controller.current_time)
-        .clamp(0.0, max_pos);
-    let was_dragging = state.is_dragging_seek;
-    if can_seek && seek_resp.hovered() || seek_resp.dragged() {
-        ctx.set_cursor_icon(CursorIcon::PointingHand);
-        if let Some(p) = ctx.input(|i| i.pointer.interact_pos()) {
-            let frac = ((p.x - seek_hit.left()) / seek_hit.width().max(1.0)).clamp(0.0, 1.0);
-            state.seek_preview = Some(f64::from(frac) * max_pos);
-            if seek_resp.dragged() {
-                state.is_dragging_seek = true;
-            }
-        }
-    } else if !state.is_dragging_seek {
-        state.seek_preview = None;
-    }
-    // Commit one seek on release without changing the pause state.
-    if was_dragging && !seek_resp.dragged() {
-        state.is_dragging_seek = false;
-        if let Some(target) = state.seek_preview.take() {
-            state.seek_hold = Some((target, Instant::now()));
-            controller.seek(target);
-        }
-    }
-    if seek_resp.clicked() {
-        if let Some(p) = ctx.input(|i| i.pointer.interact_pos()) {
-            let frac = ((p.x - seek_hit.left()) / seek_hit.width().max(1.0)).clamp(0.0, 1.0);
-            let target = f64::from(frac) * max_pos;
-            controller.seek(target);
-        }
-    }
-
-    // Paint seek bar.
-    let seek_h = if can_seek && seek_resp.hovered() || state.is_dragging_seek {
-        tk.seek_hover_h
-    } else {
-        tk.seek_h
-    };
-    let track = Rect::from_min_max(
-        Pos2::new(seek_rect.left(), seek_rect.center().y - seek_h * 0.5),
-        Pos2::new(seek_rect.right(), seek_rect.center().y + seek_h * 0.5),
-    );
-    ui.painter().rect_filled(track, tk.pill_radius, tk.track_bg);
-    crate::cnx_player::paint_buffered_seek(ui, track, controller.snapshot());
-    let frac = (cur_pos / max_pos).clamp(0.0, 1.0) as f32;
-    let fill_x = track.left() + track.width() * frac;
-    if frac > 0.0 {
-        ui.painter().rect_filled(
-            Rect::from_min_max(track.min, Pos2::new(fill_x, track.bottom())),
-            tk.pill_radius,
-            tk.accent,
-        );
-    }
-    // Bookmarks / segments as thin ticks above the line, like VLC's
-    // chapter marks.
-    if has_dur {
-        for bm in &controller.ui_state().bookmarks {
-            let x = track.left() + track.width() * (bm.start_secs / max_pos).clamp(0.0, 1.0) as f32;
-            ui.painter().line_segment(
-                [Pos2::new(x, track.top() - tk.px(4.0)), Pos2::new(x, track.bottom())],
-                Stroke::new(tk.px(2.0).max(1.0), tk.accent.gamma_multiply(0.7)),
-            );
-        }
-    }
-    if can_seek && seek_resp.hovered() || state.is_dragging_seek {
-        ui.painter().circle_filled(Pos2::new(fill_x, track.center().y), tk.handle_r, tk.accent);
-        if let Some(preview) = state.seek_preview {
-            let tip = fmt_time(preview);
-            let g = ui.painter().layout_no_wrap(tip, FontId::proportional(tk.px(11.0)), tk.text_primary);
-            let tr = Rect::from_center_size(
-                Pos2::new(fill_x.clamp(track.left() + tk.px(20.0), track.right() - tk.px(20.0)), track.top() - tk.px(16.0)),
-                g.size() + Vec2::new(tk.px(10.0), tk.px(4.0)),
-            );
-            ui.painter().rect_filled(tr, tk.pill_radius, Color32::from_rgba_unmultiplied(0, 0, 0, 210));
-            ui.painter().galley(tr.center() - g.size() * 0.5, g, tk.text_primary);
-        }
-    }
-
-    if chrome_visible {
-        // Bar background + hairline top border.
-        ui.painter().rect_filled(bar_rect, tk.bar_radius, tk.bar_bg);
-        ui.painter().line_segment(
-            [bar_rect.left_top(), bar_rect.right_top()],
-            Stroke::new(1.0, tk.bar_border),
-        );
-
-        let row_cy = bar_rect.center().y;
-        let pad = tk.px(10.0);
-        let btn = tk.btn_size;
-        let gap = tk.group_gap;
-
-        // ---- Left transport group: playlist, prev, play, next, stop,
-        //      back10, fwd10 (VLC's classic order).
-        let mut x = bar_rect.left() + pad;
-        let slot = |x: &mut f32| -> Rect {
-            let r = Rect::from_center_size(Pos2::new(*x + btn * 0.5, row_cy), Vec2::splat(btn));
-            *x += btn + gap;
-            r
-        };
-
-        let playlist_r = slot(&mut x);
-        if vlc_button(ui, playlist_r, Id::unique("vlc_playlist"), VlcIcon::Playlist, &tk, state.playlist_open, "Playlist").clicked() {
-            state.playlist_open = !state.playlist_open;
-        }
-        let prev_r = slot(&mut x);
-        if vlc_button(ui, prev_r, Id::unique("vlc_prev"), VlcIcon::Prev, &tk, false, "Previous").clicked() {
-            controller.prev();
-        }
-        let play_r = slot(&mut x);
-        let play_icon = if controller.playing { VlcIcon::Pause } else { VlcIcon::Play };
-        if vlc_button(ui, play_r, Id::unique("vlc_play"), play_icon, &tk, false, "Play / Pause").clicked() {
-            controller.toggle();
-        }
-        let next_r = slot(&mut x);
-        if vlc_button(ui, next_r, Id::unique("vlc_next"), VlcIcon::Next, &tk, false, "Next").clicked() {
-            controller.next();
-        }
-        let stop_r = slot(&mut x);
-        if vlc_button(ui, stop_r, Id::unique("vlc_stop"), VlcIcon::Stop, &tk, false, "Stop").clicked() {
-            controller.exit();
-        }
-        let back_r = slot(&mut x);
-        if vlc_button(ui, back_r, Id::unique("vlc_back10"), VlcIcon::Back10, &tk, false, "Back 10s").clicked() {
-            trigger_skip(controller, &mut state, -controller.ui_state().skip_secs.max(1.0));
-        }
-        let fwd_r = slot(&mut x);
-        if vlc_button(ui, fwd_r, Id::unique("vlc_fwd10"), VlcIcon::Fwd10, &tk, false, "Forward 10s").clicked() {
-            trigger_skip(controller, &mut state, controller.ui_state().skip_secs.max(1.0));
-        }
-
-        // ---- Time display (VLC: "current / duration", click toggles
-        //      remaining time).
-        let time_text = if state.show_remaining && has_dur {
-            format!("-{}", fmt_time(max_pos - cur_pos))
-        } else if has_dur {
-            format!("{} / {}", fmt_time(cur_pos), fmt_time(max_pos))
+    ui.painter().rect_filled(
+        win_rect,
+        0,
+        if pal.is_dark {
+            Color32::BLACK
         } else {
-            fmt_time(cur_pos)
-        };
-        let time_font = FontId::monospace(tk.time_font);
-        let time_galley = ui.painter().layout_no_wrap(time_text, time_font, tk.text_secondary);
-        let time_w = time_galley.size().x + tk.px(16.0);
-        let time_r = Rect::from_center_size(Pos2::new(x + time_w * 0.5, row_cy), Vec2::new(time_w, btn));
-        ui.painter().galley(time_r.center() - time_galley.size() * 0.5, time_galley, tk.text_secondary);
-        if ui.allocate_rect(time_r, Sense::click()).on_hover_text("Toggle elapsed / remaining").clicked() {
-            state.show_remaining = !state.show_remaining;
-        }
-        x += time_w + gap * 2.0;
-
-        // ---- Title, elided, VLC-ish (cone + title).
-        let right_start = bar_rect.right() - pad;
-        // Right group from the right edge: fullscreen, settings, speed,
-        // subtitles, volume slider + mute.
-        let fs_r = Rect::from_center_size(Pos2::new(right_start - btn * 0.5, row_cy), Vec2::splat(btn));
-        let fs_icon = if controller.fullscreen { VlcIcon::FullscreenExit } else { VlcIcon::Fullscreen };
-        if vlc_button(ui, fs_r, Id::unique("vlc_fs"), fs_icon, &tk, false, "Fullscreen (F)").clicked() {
-            controller.toggle_fullscreen();
-        }
-        let set_r = Rect::from_center_size(Pos2::new(fs_r.left() - gap - btn * 0.5, row_cy), Vec2::splat(btn));
-        if vlc_button(ui, set_r, Id::unique("vlc_settings"), VlcIcon::Settings, &tk, controller.ui_state().panel == Some(PlayerPanel::Viewing), "Viewing options").clicked() {
-            if controller.ui_state().panel == Some(PlayerPanel::Viewing) {
-                controller.ui_state_mut().panel = None;
-            } else {
-                show_options(controller, false);
-                opened = true;
-            }
-        }
-        let speed_r = Rect::from_center_size(Pos2::new(set_r.left() - gap - btn * 0.5, row_cy), Vec2::splat(btn));
-        if vlc_button(ui, speed_r, Id::unique("vlc_speed"), VlcIcon::Speed, &tk, false, &format!("Speed {:.2}x", controller.speed)).clicked() {
-            let next = match controller.speed {
-                s if s < 0.75 => 0.75,
-                s if s < 1.0 => 1.0,
-                s if s < 1.25 => 1.25,
-                s if s < 1.5 => 1.5,
-                s if s < 2.0 => 2.0,
-                _ => 0.5,
-            };
-            controller.set_speed(next);
-            state.osd_push(format!("Speed {next:.2}x"));
-        }
-        let subs_r = Rect::from_center_size(Pos2::new(speed_r.left() - gap - btn * 0.5, row_cy), Vec2::splat(btn));
-        let subs_active = controller.active_subtitle.is_some();
-        if vlc_button(ui, subs_r, Id::unique("vlc_subs"), VlcIcon::Subtitles, &tk, subs_active, "Subtitles").clicked() {
-            if controller.ui_state().subtitles_popup_open {
-                controller.ui_state_mut().subtitles_popup_open = false;
-            } else {
-                show_options(controller, true);
-                opened = true;
-            }
-        }
-
-        // Volume: mute button + horizontal slider (VLC's right-side slider).
-        let mute_r = Rect::from_center_size(Pos2::new(subs_r.left() - gap - btn * 0.5, row_cy), Vec2::splat(btn));
-        let vol_icon = if controller.muted || controller.volume <= 0.1 {
-            VlcIcon::VolumeMuted
-        } else if controller.volume < 55.0 {
-            VlcIcon::VolumeLow
-        } else {
-            VlcIcon::VolumeHigh
-        };
-        if vlc_button(ui, mute_r, Id::unique("vlc_mute"), vol_icon, &tk, false, "Mute (M)").clicked() {
-            controller.set_muted(!controller.muted);
-        }
-        let vol_track_r = Rect::from_center_size(
-            Pos2::new(mute_r.left() - gap - tk.vol_track_w * 0.5, row_cy),
-            Vec2::new(tk.vol_track_w, tk.px(18.0)),
-        );
-        let vol_resp = ui.allocate_rect(vol_track_r, Sense::click_and_drag());
-        if vol_resp.hovered() || vol_resp.dragged() {
-            ctx.set_cursor_icon(CursorIcon::PointingHand);
-        }
-        let vol_frac = if controller.muted {
-            0.0
-        } else {
-            (controller.volume / valor_player::MAX_VOLUME).clamp(0.0, 1.0) as f32
-        };
-        if vol_resp.dragged() || vol_resp.clicked() {
-            if let Some(p) = ctx.input(|i| i.pointer.interact_pos()) {
-                let f = ((p.x - vol_track_r.left()) / vol_track_r.width()).clamp(0.0, 1.0);
-                controller.set_volume(f64::from(f) * valor_player::MAX_VOLUME);
-                if controller.muted {
-                    controller.set_muted(false);
+            Color32::from_gray(44)
+        },
+    );
+    if let Some(mut shape) = controller.take_video_shape() {
+        if !controller.fullscreen {
+            fn resize_surface(shape: &mut egui::Shape, canvas: Rect) {
+                match shape {
+                    egui::Shape::Callback(callback) => callback.rect = canvas,
+                    egui::Shape::Vec(shapes) => {
+                        for child in shapes {
+                            resize_surface(child, canvas)
+                        }
+                    }
+                    _ => {}
                 }
             }
+            resize_surface(&mut shape, canvas);
         }
-        let vt = Rect::from_min_max(
-            Pos2::new(vol_track_r.left(), row_cy - tk.vol_track_h * 0.5),
-            Pos2::new(vol_track_r.right(), row_cy + tk.vol_track_h * 0.5),
-        );
-        ui.painter().rect_filled(vt, tk.pill_radius, tk.volume_track);
-        let vx = vt.left() + vt.width() * vol_frac;
-        if vol_frac > 0.0 {
-            ui.painter().rect_filled(
-                Rect::from_min_max(vt.min, Pos2::new(vx, vt.bottom())),
-                tk.pill_radius,
-                tk.accent,
-            );
-        }
-        ui.painter().circle_filled(Pos2::new(vx, row_cy), tk.vol_handle_r, tk.text_primary);
-
-        // Title between the transport group and the right group.
-        let title_left = x + tk.px(12.0);
-        let title_right = vol_track_r.left() - tk.px(16.0);
-        if title_right > title_left + tk.px(40.0) {
-            let cone = Rect::from_center_size(Pos2::new(title_left + tk.px(8.0), row_cy), Vec2::splat(tk.px(16.0)));
-            draw_vlc_cone(ui.painter(), cone, tk.accent);
-            let title = controller
-                .current_item
-                .as_ref()
-                .map(|i| i.title.clone())
-                .unwrap_or_default();
-            let avail = title_right - cone.right() - tk.px(8.0);
-            let g = elide(ui.painter(), &title, FontId::proportional(tk.title_font), tk.text_primary, avail);
-            ui.painter().galley(
-                Pos2::new(cone.right() + tk.px(8.0), row_cy - g.size().y * 0.5),
-                g,
-                tk.text_primary,
-            );
-        }
+        ui.painter().add(shape);
     }
 
-    // ------------------------------------------------------------------
-    // Playlist panel (VLC's classic left/bottom playlist): a compact list
-    // of the queue with the current item highlighted. Drawn above the bar.
-    // ------------------------------------------------------------------
-    if state.playlist_open {
-        let panel_h = (win_rect.height() * 0.42).min(tk.px(360.0));
-        let panel = Rect::from_min_max(
-            Pos2::new(win_rect.left(), win_rect.bottom() - tk.bar_h - panel_h),
-            Pos2::new(win_rect.right(), win_rect.bottom() - tk.bar_h),
+    if state.meter && chrome_visible {
+        let rail = Rect::from_min_size(
+            canvas.left_bottom() + egui::vec2(20., -30.),
+            Vec2::new(120., 6.),
         );
-        ui.painter().rect_filled(panel, tk.bar_radius, Color32::from_rgba_unmultiplied(0x1A, 0x1A, 0x1A, 246));
-        ui.painter().line_segment([panel.left_top(), panel.right_top()], Stroke::new(1.0, tk.bar_border));
-        let header = Rect::from_min_size(panel.min, Vec2::new(panel.width(), tk.px(30.0)));
+        ui.painter()
+            .rect_filled(rail, 3, Color32::from_black_alpha(150));
+        ui.painter().rect_filled(
+            Rect::from_min_size(
+                rail.min,
+                Vec2::new(120. * controller.audio_peak.clamp(0., 1.), 6.),
+            ),
+            3,
+            Color32::from_rgb(99, 221, 196),
+        );
+    }
+    if controller.ui_state().vlc_recording {
+        let badge = Rect::from_min_size(
+            canvas.right_top() + egui::vec2(-80., 14.),
+            egui::vec2(65., 25.),
+        );
+        ui.painter()
+            .rect_filled(badge, 6, Color32::from_rgb(178, 30, 40));
         ui.painter().text(
-            Pos2::new(header.left() + tk.px(12.0), header.center().y),
-            Align2::LEFT_CENTER,
-            "Playlist",
-            FontId::proportional(tk.px(13.0)),
-            tk.text_primary,
+            badge.center(),
+            Align2::CENTER_CENTER,
+            "● REC",
+            FontId::proportional(13.),
+            Color32::WHITE,
         );
-        let close_r = Rect::from_center_size(Pos2::new(header.right() - tk.px(16.0), header.center().y), Vec2::splat(tk.px(22.0)));
-        if vlc_button(ui, close_r, Id::unique("vlc_playlist_close"), VlcIcon::Close, &tk, false, "Close playlist").clicked() {
-            state.playlist_open = false;
-        }
-        let queue = controller.snapshot().queue.clone();
-        let cur_idx = controller.snapshot().queue_index;
-        let row_h = tk.px(26.0);
-        let mut y = header.bottom() + tk.px(2.0);
-        for (i, item) in queue.iter().enumerate() {
-            if y + row_h > panel.bottom() {
-                break;
+    }
+    if state.status && chrome_visible {
+        let stats = format!(
+            "{} × {}   ·   {:.2} fps   ·   {:.2}×",
+            controller.snapshot().video_width,
+            controller.snapshot().video_height,
+            controller.snapshot().video_fps,
+            controller.speed
+        );
+        ui.painter().text(
+            canvas.left_top() + egui::vec2(16., 16.),
+            Align2::LEFT_TOP,
+            stats,
+            FontId::monospace(13.),
+            Color32::WHITE,
+        );
+    }
+
+    // Keyboard shortcuts
+    if !menu_open
+        && !ctx.egui_wants_keyboard_input()
+        && ctx.memory(|m| m.top_modal_layer().is_none())
+    {
+        let events=ui.input(|i| i.events.clone());
+        for event in events {
+            if let egui::Event::Key{key,pressed:true,modifiers,repeat,..}=event {
+                shortcuts::dispatch(controller,&mut state,key,modifiers,repeat,options,fullscreen,&mut opened);
             }
-            let row = Rect::from_min_size(Pos2::new(panel.left(), y), Vec2::new(panel.width(), row_h));
-            let resp = ui.interact(row, Id::unique(("vlc_pl_row", i)), Sense::click());
-            if resp.hovered() {
-                ctx.set_cursor_icon(CursorIcon::PointingHand);
-            }
-            let is_cur = i == cur_idx;
-            if is_cur {
-                ui.painter().rect_filled(row, tk.bar_radius, tk.button_active);
-            } else if resp.hovered() {
-                ui.painter().rect_filled(row, tk.bar_radius, tk.button_hover);
-            }
-            if is_cur {
-                draw_vlc_icon(ui.painter(), Pos2::new(row.left() + tk.px(14.0), row.center().y), tk.px(10.0), tk.btn_icon_stroke, tk.accent, VlcIcon::Play);
-            }
-            let g = elide(
-                ui.painter(),
-                &item.title,
-                FontId::proportional(tk.px(12.5)),
-                if is_cur { tk.accent } else { tk.text_primary },
-                row.width() - tk.px(48.0),
-            );
-            ui.painter().galley(
-                Pos2::new(row.left() + tk.px(28.0), row.center().y - g.size().y * 0.5),
-                g,
-                if is_cur { tk.accent } else { tk.text_primary },
-            );
-            if resp.clicked() {
-                let token = controller.snapshot().token;
-                controller.raw_command(valor_player::PlayerCommand::JumpToQueue { token, index: i });
-            }
-            y += row_h;
         }
     }
 
-    // ------------------------------------------------------------------
-    // Transient OSD (volume/speed), VLC draws it top-center briefly.
-    // ------------------------------------------------------------------
+    // Fullscreen top bar appears when cursor reaches the top edge, stays while hovered,
+    // and hides shortly after the cursor leaves.
+    let top_bar_rect = Rect::from_min_size(win_rect.min, Vec2::new(win_rect.width(), 40.));
+    let fs_top_bar_visible = if fullscreen && !state.hide_chrome {
+        let hover_pos = ctx.input(|i| i.pointer.hover_pos());
+        let at_top_edge = hover_pos.is_some_and(|p| p.y <= win_rect.top() + 12.);
+        let hovering_bar = hover_pos.is_some_and(|p| top_bar_rect.expand(4.).contains(p));
+        let was_visible = state
+            .fs_top_bar_last_hover
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(1200));
+        if at_top_edge || (was_visible && (hovering_bar || menu_open)) {
+            state.fs_top_bar_last_hover = Some(Instant::now());
+            true
+        } else if was_visible {
+            ctx.request_repaint_after(Duration::from_millis(120));
+            true
+        } else {
+            false
+        }
+    } else {
+        state.fs_top_bar_last_hover = None;
+        false
+    };
+    if fs_top_bar_visible {
+        ctx.set_cursor_icon(CursorIcon::Default);
+        bar::header(ui, top_bar_rect, controller, &mut state, &mut opened);
+    }
+
+    // Header + Bottom bar + Seek bar
+    if chrome_visible {
+        if fullscreen {
+            ui.painter()
+                .rect_filled(bar_rect.expand(3.), 18, Color32::from_black_alpha(95));
+        }
+        ui.painter().rect(
+            bar_rect,
+            if fullscreen { 16 } else { 0 },
+            if fullscreen {
+                pal.surface
+            } else {
+                pal.tokens.bg_a3_transparent
+            },
+            Stroke::new(1., pal.divider),
+            StrokeKind::Inside,
+        );
+        if !fullscreen {
+            bar::header(
+                ui,
+                Rect::from_min_size(win_rect.min, Vec2::new(win_rect.width(), 40.)),
+                controller,
+                &mut state,
+                &mut opened,
+            );
+        }
+
+        let seek_rect = bar::seek_rect_for(bar_rect, &state);
+        let seek_hit = Rect::from_min_max(
+            Pos2::new(
+                seek_rect.left(),
+                seek_rect.center().y - tk.px(10.0).max(8.0),
+            ),
+            Pos2::new(
+                seek_rect.right(),
+                seek_rect.center().y + tk.px(10.0).max(8.0),
+            ),
+        );
+        let can_seek = controller.can_seek() && controller.duration > 0.;
+        let seek_resp = ui.allocate_rect(
+            seek_hit,
+            if can_seek {
+                Sense::click_and_drag()
+            } else {
+                Sense::hover()
+            },
+        );
+        let has_dur = controller.duration.is_finite() && controller.duration > 0.0;
+        let max_pos = if has_dur {
+            controller.duration
+        } else {
+            controller.current_time.max(1.)
+        };
+        let cur_pos = state
+            .seek_preview
+            .or_else(|| state.seek_hold.map(|(p, _)| p))
+            .unwrap_or(controller.current_time)
+            .clamp(0.0, max_pos);
+        let was_dragging = state.is_dragging_seek;
+        if (can_seek && seek_resp.hovered()) || seek_resp.dragged() {
+            ctx.set_cursor_icon(CursorIcon::PointingHand);
+            if let Some(p) = ctx.input(|i| i.pointer.interact_pos()) {
+                let frac = ((p.x - seek_hit.left()) / seek_hit.width().max(1.0)).clamp(0.0, 1.0);
+                state.seek_preview = Some(f64::from(frac) * max_pos);
+                if seek_resp.dragged() {
+                    state.is_dragging_seek = true;
+                }
+            }
+        } else if !state.is_dragging_seek {
+            state.seek_preview = None;
+        }
+        if was_dragging && !seek_resp.dragged() {
+            state.is_dragging_seek = false;
+            if let Some(target) = state.seek_preview.take() {
+                state.seek_hold = Some((target, Instant::now()));
+                controller.seek(target);
+            }
+        }
+        if seek_resp.clicked() {
+            if let Some(p) = ctx.input(|i| i.pointer.interact_pos()) {
+                let frac = ((p.x - seek_hit.left()) / seek_hit.width().max(1.0)).clamp(0.0, 1.0);
+                let target = f64::from(frac) * max_pos;
+                controller.seek(target);
+            }
+        }
+
+        // Paint Figma recessed pill seek bar (`Controls` sheet):
+        // dark recessed track + subtle border + accent_dim fill + bright vertical pill playhead
+        let seek_h = if (can_seek && seek_resp.hovered()) || state.is_dragging_seek {
+            tk.seek_hover_h
+        } else {
+            tk.seek_h
+        };
+        let track = Rect::from_min_max(
+            Pos2::new(seek_rect.left(), seek_rect.center().y - seek_h * 0.5),
+            Pos2::new(seek_rect.right(), seek_rect.center().y + seek_h * 0.5),
+        );
+        ui.painter().rect_filled(track, 5, pal.input_bg);
+        ui.painter()
+            .rect_stroke(track, 5, Stroke::new(1., pal.border), StrokeKind::Inside);
+        crate::cnx_player::paint_cache_ranges(
+            ui,
+            track.shrink(1.),
+            controller.snapshot(),
+            0.22,
+            egui::CornerRadius::same(4),
+        );
+        let frac = if has_dur {
+            (cur_pos / max_pos).clamp(0.0, 1.0) as f32
+        } else {
+            0.
+        };
+        let fill_x = track.left() + track.width() * frac;
+        if frac > 0.0 {
+            ui.painter().rect_filled(
+                Rect::from_min_max(
+                    track.min + egui::vec2(1., 1.),
+                    Pos2::new(fill_x, track.bottom() - 1.),
+                ),
+                4,
+                pal.tokens.bg_accent_bright,
+            );
+        }
+        let ui_st = controller.ui_state();
+        if has_dur && ui_st.sub_timeline_enabled && !ui_st.sub_timeline_cues.is_empty() {
+            let cue_col = if !pal.is_dark {
+                Color32::from_rgba_unmultiplied(18, 92, 168, 86)
+            } else {
+                Color32::from_rgba_unmultiplied(235, 235, 240, 62)
+            };
+            let cue_active = pal.accent.gamma_multiply(0.55);
+            let inner_top = track.top() + 2.0;
+            let inner_bot = track.bottom() - 2.0;
+            for &(cs, ce) in &ui_st.sub_timeline_cues {
+                let x0 = track.left() + track.width() * (cs / max_pos).clamp(0.0, 1.0) as f32;
+                let x1 = (track.left() + track.width() * (ce / max_pos).clamp(0.0, 1.0) as f32)
+                    .max(x0 + 1.5);
+                if x1 < track.left() || x0 > track.right() {
+                    continue;
+                }
+                let col = if x0 <= fill_x { cue_active } else { cue_col };
+                ui.painter().rect_filled(
+                    Rect::from_min_max(
+                        Pos2::new(x0.max(track.left() + 1.0), inner_top),
+                        Pos2::new(x1.min(track.right() - 1.0), inner_bot),
+                    ),
+                    1.5,
+                    col,
+                );
+            }
+        }
+        if has_dur && ui_st.waveform_enabled && !ui_st.waveform_peaks.is_empty() {
+            let peaks = &ui_st.waveform_peaks;
+            let n = peaks.len();
+            let inner_w = (track.width() - 4.0).max(1.0);
+            let step = inner_w / n as f32;
+            let bar_w = (step * 0.62).clamp(1.0, 3.0);
+            let max_half = (track.height() * 0.42).max(2.0);
+            let cy = track.center().y;
+            let wave_muted = pal.text_muted.gamma_multiply(0.42);
+            let wave_played = pal.accent.gamma_multiply(0.88);
+            for (i, &pk) in peaks.iter().enumerate() {
+                let x = track.left() + 2.0 + (i as f32 + 0.5) * step;
+                let hh = (pk.clamp(0.08, 1.0) * max_half).max(1.2);
+                let col = if x <= fill_x { wave_played } else { wave_muted };
+                ui.painter().rect_filled(
+                    Rect::from_center_size(Pos2::new(x, cy), Vec2::new(bar_w, hh * 2.0)),
+                    1.0,
+                    col,
+                );
+            }
+        }
+        if has_dur {
+            for bm in &controller.ui_state().bookmarks {
+                let x =
+                    track.left() + track.width() * (bm.start_secs / max_pos).clamp(0.0, 1.0) as f32;
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(x, track.top() - 2.0),
+                        Pos2::new(x, track.bottom() + 2.0),
+                    ],
+                    Stroke::new(2.0, pal.accent.gamma_multiply(0.7)),
+                );
+            }
+        }
+        // Vertical pill playhead handle (matches Figma Controls sheet)
+        if has_dur {
+            let pill_h = if seek_resp.hovered() || state.is_dragging_seek {
+                20.0
+            } else {
+                18.0
+            };
+            ui.painter().rect_filled(
+                Rect::from_center_size(
+                    Pos2::new(fill_x, track.center().y),
+                    if seek_h == 28. {
+                        Vec2::new(8., 24.)
+                    } else {
+                        Vec2::new(4.5, pill_h)
+                    },
+                ),
+                3,
+                pal.accent,
+            );
+        }
+        if (can_seek && seek_resp.hovered()) || state.is_dragging_seek {
+            if let Some(preview) = state.seek_preview {
+                let tip = fmt_time(preview);
+                let g =
+                    ui.painter()
+                        .layout_no_wrap(tip, FontId::proportional(11.5), Color32::WHITE);
+                let tr = Rect::from_center_size(
+                    Pos2::new(
+                        fill_x.clamp(track.left() + 20., track.right() - 20.),
+                        track.top() - 16.0,
+                    ),
+                    g.size() + Vec2::new(12.0, 5.0),
+                );
+                ui.painter()
+                    .rect_filled(tr, 4, Color32::from_rgba_unmultiplied(0, 0, 0, 215));
+                ui.painter()
+                    .galley(tr.center() - g.size() * 0.5, g, Color32::WHITE);
+            }
+        }
+
+        bar::controls(ui, bar_rect, controller, &mut state, cur_pos, &mut opened);
+    }
+
+    let modal_open = state.dialog.is_some();
+    if editing {
+        (state.advanced, state.compact) = saved_layout;
+    }
+    menus::modal(&ctx, controller, &mut state);
+    opened |= modal_open && state.dialog.is_none();
+
+    if state.quick_panel_open {
+        state.playlist_open = false;
+    }
+    if let Some(rect) = sidebar {
+        panels::saved_playlists(ui, controller, &mut state, rect);
+    }
+    if state.playlist_open {
+        panels::playlist(ui, controller, &mut state, canvas, bar_rect.top());
+    }
+    if state.quick_panel_open {
+        panels::quick_panel(ui, controller, &mut state, canvas, bar_rect.top());
+    }
+    if state.status != controller.ui_state().vlc_preferences.stats_overlay {
+        controller.ui_state_mut().vlc_preferences.stats_overlay = state.status;
+        controller.action_mut().vlc_settings = Some(controller.ui_state().vlc_preferences.clone());
+    }
+
     if let Some((text, ts)) = state.osd.clone() {
-        if ts.elapsed() < Duration::from_millis(1400) {
+        let age = ts.elapsed().as_secs_f32();
+        if age < 2.2 {
+            let opacity = if controller.ui_state().prefers_reduced_motion {
+                1.
+            } else {
+                (age / 0.14).min((2.2 - age) / 0.22).clamp(0., 1.)
+            };
+            let top_offset = if fullscreen { 56. } else { 52. };
             egui::Area::new(Id::unique("vlc_osd"))
-                .order(Order::Foreground)
-                .anchor(Align2::CENTER_TOP, Vec2::new(0.0, tk.px(18.0)))
+                .order(Order::Tooltip)
+                .fade_in(false)
                 .interactable(false)
+                .anchor(
+                    Align2::CENTER_TOP,
+                    Vec2::new(0., top_offset - 4. * (1. - opacity)),
+                )
                 .show(&ctx, |ui| {
-                    let g = ui.painter().layout_no_wrap(text.clone(), FontId::proportional(tk.px(14.0)), tk.text_primary);
-                    let r = Rect::from_center_size(ui.cursor().min + Vec2::new(g.size().x * 0.5, g.size().y * 0.5), g.size() + Vec2::new(tk.px(24.0), tk.px(12.0)));
-                    ui.painter().rect_filled(r, tk.pill_radius, Color32::from_rgba_unmultiplied(0, 0, 0, 200));
-                    ui.painter().galley(r.center() - g.size() * 0.5, g, tk.text_primary);
+                    ui.multiply_opacity(opacity);
+                    egui::Frame::new()
+                        .fill(pal.tokens.bg_a3)
+                        .stroke(Stroke::new(1., pal.tokens.divider_bright))
+                        .inner_margin(egui::Margin::symmetric(14, 8))
+                        .corner_radius(18)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.;
+                                let (dot, _) = ui.allocate_exact_size(Vec2::splat(6.), Sense::hover());
+                                ui.painter().circle_filled(dot.center(), 3., pal.accent);
+                                ui.label(
+                                    egui::RichText::new(text)
+                                        .font(fonts::inter_medium(13.5))
+                                        .color(pal.tokens.fg_1),
+                                );
+                            });
+                        });
                 });
-            ctx.request_repaint_after(Duration::from_millis(50));
+            ctx.request_repaint_after(Duration::from_millis(60));
         } else {
             state.osd = None;
         }
     }
 
-    // ------------------------------------------------------------------
-    // Buffering / loading
-    // ------------------------------------------------------------------
     if (controller.buffering || seeking) && controller.error().is_none() {
-        crate::spinner::buffering_loader(ui, win_rect, tk.accent,
-            controller.ui_state().prefers_reduced_motion, controller.snapshot());
+        crate::spinner::buffering_loader(
+            ui,
+            win_rect,
+            tk.accent,
+            controller.ui_state().prefers_reduced_motion,
+            controller.snapshot(),
+        );
     }
 
-    // Subtitles (VLC renders them low, in a plain sans font).
     if !controller.cues.trim().is_empty() {
-
         let g = ui.painter().layout(
             controller.cues.clone(),
             FontId::proportional(tk.sub_font_size),
             Color32::WHITE,
             win_rect.width() * 0.8,
         );
-        let y = canvas.bottom() - f32::from(controller.ui_state().vlc_subtitle_gap) - g.size().y * 0.5;
-        let bg = Rect::from_center_size(Pos2::new(win_rect.center().x, y), g.size() + Vec2::new(tk.px(16.0), tk.px(6.0)));
-        ui.painter().rect_filled(bg, tk.bar_radius, Color32::from_black_alpha(120));
+        let y = (if fullscreen && chrome_visible {
+            bar_rect.top()
+        } else {
+            canvas.bottom()
+        }) - f32::from(controller.ui_state().vlc_subtitle_gap)
+            - g.size().y * 0.5;
+        let bg = Rect::from_center_size(
+            Pos2::new(win_rect.center().x, y),
+            g.size() + Vec2::new(tk.px(16.0), tk.px(6.0)),
+        );
+        ui.painter()
+            .rect_filled(bg, tk.bar_radius, Color32::from_black_alpha(120));
         ui.painter().galley(
             Pos2::new(win_rect.center().x - g.size().x * 0.5, y - g.size().y * 0.5),
             g,
@@ -638,29 +836,21 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         );
     }
 
-    controller.show_options(ui, opened);
+    ui.scope(|ui| {
+        bar::theme(ui);
+        controller.show_options(ui, opened);
+    });
     ctx.data_mut(|d| d.insert_temp(Id::unique("vlc_skin_state"), state));
-}
-
-fn show_options(controller: &mut PlayerController<'_>, tracks: bool) {
-    let state = controller.ui_state_mut();
-    state.panel = (!tracks).then_some(PlayerPanel::Viewing);
-    state.subtitles_popup_open = tracks;
 }
 
 fn ui_state_skip_idle(controller: &PlayerController<'_>) -> bool {
     controller.ui_state().skip_transition.is_none()
 }
 
-fn pointer_over_bar(ctx: &egui::Context, win_rect: Rect, tk: &VlcTokens) -> bool {
-    ctx.input(|i| i.pointer.hover_pos())
-        .map(|p| p.y >= win_rect.bottom() - tk.bar_h - tk.px(20.0))
-        .unwrap_or(false)
-}
-
-/// Kick off a Netflix-style skip from the VLC skin, reusing the shared
-/// transition so the fade looks identical to the other player surfaces.
 fn trigger_skip(controller: &mut PlayerController<'_>, state: &mut VlcState, delta: f64) {
+    if !controller.can_seek() {
+        return;
+    }
     let base = state
         .seek_hold
         .filter(|(_, ts)| ts.elapsed() < Duration::from_millis(900))
@@ -672,9 +862,22 @@ fn trigger_skip(controller: &mut PlayerController<'_>, state: &mut VlcState, del
     } else {
         (base + delta).max(0.0)
     };
+    let target = controller.snapshot().seek_target(target);
     state.seek_hold = Some((target, Instant::now()));
+    controller.action_mut().skips_delta += 1;
     controller.skip_to(target, true);
-    state.osd_push(format!("{} {}", if delta >= 0.0 { "+" } else { "-" }, delta.abs().round()));
+    let total = state
+        .skipped
+        .filter(|(v, t)| t.elapsed() < Duration::from_millis(1400) && v.signum() == delta.signum())
+        .map_or(0., |v| v.0)
+        + target
+        - base;
+    state.skipped = Some((total, Instant::now()));
+    state.osd_push(format!(
+        "{} {:.0} s",
+        if delta > 0. { "Forward" } else { "Back" },
+        total.abs()
+    ));
 }
 
 fn cycle_subtitles(controller: &mut PlayerController<'_>) {
@@ -691,70 +894,782 @@ fn cycle_subtitles(controller: &mut PlayerController<'_>) {
     }
 }
 
-fn elide(
-    painter: &egui::Painter,
-    text: &str,
-    font: FontId,
-    color: Color32,
-    max_w: f32,
-) -> std::sync::Arc<egui::Galley> {
-    if max_w <= 1.0 {
-        return painter.layout_no_wrap(String::new(), font, color);
-    }
-    let g = painter.layout_no_wrap(text.to_string(), font.clone(), color);
-    if g.size().x <= max_w {
-        return g;
-    }
-    let ell = "…";
-    let chars: Vec<char> = text.chars().collect();
-    let mut lo = 0usize;
-    let mut hi = chars.len();
-    while lo < hi {
-        let mid = (lo + hi).div_ceil(2);
-        let candidate: String = chars[..mid].iter().collect::<String>() + ell;
-        let cg = painter.layout_no_wrap(candidate, font.clone(), color);
-        if cg.size().x <= max_w {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    let candidate: String = chars[..lo].iter().collect::<String>() + ell;
-    painter.layout_no_wrap(candidate, font, color)
-}
-
 #[test]
 fn vlc_toolbar_opens_options_and_tracks() {
     let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 720.));
     let tokens = crate::shell_tokens::ShellTokens::default();
-    let tk = VlcTokens::for_viewport(rect, tokens.accent);
     let snapshot = valor_player::PlayerSnapshot::default();
-    for (slot, panel) in [(1., "cnx_viewing_panel"), (3., "cnx_subs_audio_panel"), (0., "context")] {
+    for (slot, expected_tab, is_context) in
+        [(169., 5u8, false), (127., 6u8, false), (0., 0u8, true)]
+    {
         let ctx = egui::Context::default();
         let mut state = crate::player_ui::PlayerUiState::default();
-        let pos = rect.max - Vec2::new(
-            tk.px(10.) + tk.btn_size * 0.5 + slot * (tk.btn_size + tk.group_gap),
-            tk.bar_h * 0.5,
-        );
-        let (pos, button) = if panel == "context" {
-            (rect.center(), egui::PointerButton::Secondary)
-        } else { (pos, egui::PointerButton::Primary) };
+        let pos = if is_context {
+            rect.center()
+        } else {
+            Pos2::new(rect.right() - slot, rect.bottom() - 28.)
+        };
+        let button = if is_context {
+            egui::PointerButton::Secondary
+        } else {
+            egui::PointerButton::Primary
+        };
         for press in [None, Some(true), Some(false)] {
             let mut events = vec![egui::Event::PointerMoved(pos)];
             if let Some(pressed) = press {
                 events.push(egui::Event::PointerButton {
-                    pos, pressed, button, modifiers: egui::Modifiers::NONE,
+                    pos,
+                    pressed,
+                    button,
+                    modifiers: egui::Modifiers::NONE,
                 });
             }
-            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), events, ..Default::default() }, |ui| {
-                render_vlc(ui, &mut PlayerController::new(&snapshot, &tokens, None, &mut state, None, &mut |_| {}));
-            });
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    render_vlc(
+                        ui,
+                        &mut PlayerController::new(
+                            &snapshot,
+                            &tokens,
+                            None,
+                            &mut state,
+                            None,
+                            &mut |_| {},
+                        ),
+                    );
+                },
+            );
             output.textures_delta.clear();
         }
-        if panel == "context" {
+        if is_context {
             assert!(egui::Popup::is_any_open(&ctx));
         } else {
-            assert!(ctx.memory(|m| m.area_rect(Id::unique(panel)).is_some()), "{panel}");
+            let st = ctx
+                .data(|d| d.get_temp::<VlcState>(Id::unique("vlc_skin_state")))
+                .unwrap();
+            assert!(st.quick_panel_open);
+            assert_eq!(st.quick_panel_tab, expected_tab);
+            assert!(ctx.memory(|m| m.area_rect(Id::unique("vlc_quick_panel")).is_some()));
         }
+    }
+}
+
+#[test]
+fn header_menu_opens_all_eight_submenus() {
+    let snapshot = valor_player::PlayerSnapshot::default();
+    let tokens = crate::shell_tokens::ShellTokens::default();
+    for (name, expected) in menus::HEADERS.into_iter().zip([
+        "Open file…",
+        "Stop",
+        "Audio track",
+        "Take snapshot…",
+        "Add subtitle file…",
+        "Effects and filters…",
+        "Always on top",
+        "Keyboard shortcuts…",
+    ]) {
+        let ctx = egui::Context::default();
+        let mut state = crate::player_ui::PlayerUiState::default();
+        let mut commands = Vec::new();
+        let mut targets = std::collections::HashMap::new();
+        let mut path: Vec<&str> = vec!["__menu__", name];
+        if name == "Tools" {
+            path.push("Track synchronization…");
+            path.push("Apply");
+        } else if name == "Playback" {
+            path.push("Speed");
+            path.push("1.5×");
+        }
+        for &label in &path {
+            let mut target = if label == "__menu__" {
+                Pos2::new(65., 20.)
+            } else {
+                targets.get(label).copied().unwrap_or(Pos2::ZERO)
+            };
+            let mut visible = Vec::new();
+            for press in [None, Some(true), Some(false), None, None] {
+                let mut events = vec![egui::Event::PointerMoved(target)];
+                if let Some(pressed) = press {
+                    events.push(egui::Event::PointerButton {
+                        pos: target,
+                        pressed,
+                        button: egui::PointerButton::Primary,
+                        modifiers: Default::default(),
+                    });
+                }
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 720.))),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        render_vlc(
+                            ui,
+                            &mut PlayerController::new(
+                                &snapshot,
+                                &tokens,
+                                None,
+                                &mut state,
+                                None,
+                                &mut |cmd| commands.push(cmd),
+                            ),
+                        );
+                    },
+                );
+                out.textures_delta.clear();
+                visible.clear();
+                for shape in out.shapes {
+                    if let egui::Shape::Text(t) = shape.shape {
+                        targets.insert(t.galley.text().to_owned(), t.pos + t.galley.size() * 0.5);
+                        if t.galley.text() == label {
+                            target = t.pos + t.galley.size() * 0.5;
+                        }
+                        visible.push(t.galley.text().to_owned());
+                    }
+                }
+            }
+            if label == name {
+                assert!(
+                    visible.iter().any(|s| s.contains(expected)),
+                    "{name} menu: {visible:?}"
+                );
+            }
+        }
+        if name == "Playback" {
+            assert!(
+                commands.iter().any(
+                    |c| matches!(c, valor_player::PlayerCommand::SetSpeed { speed, .. } if *speed == 1.5)
+                ),
+                "{targets:?}"
+            );
+        }
+        if name == "Tools" {
+            assert!(
+                commands
+                    .iter()
+                    .any(|c| matches!(c, valor_player::PlayerCommand::SetAudioDelay { .. })),
+                "{targets:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn vlc_transport_and_feedback() {
+    let ctx = egui::Context::default();
+    let tokens = crate::shell_tokens::ShellTokens::from_skin_id("vlc");
+    let mut state = crate::player_ui::PlayerUiState::default();
+    state.skip_secs = 10.;
+    state.prefers_reduced_motion = true;
+    let mut commands = Vec::new();
+    let mut run = |snapshot: &valor_player::PlayerSnapshot, pos: Pos2, pressed: Option<bool>| {
+        let mut events = vec![egui::Event::PointerMoved(pos)];
+        if let Some(pressed) = pressed {
+            events.push(egui::Event::PointerButton {
+                pos,
+                pressed,
+                button: egui::PointerButton::Primary,
+                modifiers: Default::default(),
+            });
+        }
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 720.))),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                render_vlc(
+                    ui,
+                    &mut PlayerController::new(
+                        snapshot,
+                        &tokens,
+                        None,
+                        &mut state,
+                        None,
+                        &mut |cmd| commands.push(cmd),
+                    ),
+                );
+            },
+        );
+        out.textures_delta.clear();
+        ctx.data(|d| d.get_temp::<VlcState>(Id::unique("vlc_skin_state")))
+            .unwrap()
+    };
+    let mut snap = valor_player::PlayerSnapshot {
+        token: 35,
+        duration_secs: 600.,
+        position_secs: 60.,
+        ..Default::default()
+    };
+    let mut last = VlcState::default();
+    // The right edge of the exported volume bar and the Lists button.
+    for x in [1076., 1245.] {
+        for pressed in [None, Some(true), Some(false)] {
+            last = run(&snap, Pos2::new(x, 693.), pressed);
+        }
+    }
+    assert!(last.playlist_open);
+    snap.tracks.push(valor_player::PlayerTrack {
+        kind: "audio".into(),
+        id: 3,
+        title: Some("Japanese".into()),
+        selected: true,
+        ..Default::default()
+    });
+    let changed = run(&snap, Pos2::ZERO, None);
+    assert_eq!(changed.osd.unwrap().0, "Audio · Japanese");
+    assert!(commands.iter().any(
+        |cmd| matches!(cmd, valor_player::PlayerCommand::SetVolume { volume, .. } if *volume == 200.)
+    ));
+}
+
+#[test]
+fn vlc_fullscreen_floats_without_header() {
+    let tokens = crate::shell_tokens::ShellTokens::from_skin_id("vlc");
+    let snap = valor_player::PlayerSnapshot::default();
+    for width in [760., 1280., 3440.] {
+        let ctx = egui::Context::default();
+        let mut state = crate::player_ui::PlayerUiState::default();
+        state.is_fullscreen = true;
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 1440.));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            },
+            |ui| {
+                render_vlc(
+                    ui,
+                    &mut PlayerController::new(&snap, &tokens, None, &mut state, None, &mut |_| {}),
+                );
+            },
+        );
+        out.textures_delta.clear();
+        let mut found = false;
+        let expected_surface = tokens::VlcPalette::resolve(&ctx, "dark", ORANGE).surface;
+        for shape in out.shapes {
+            match shape.shape {
+                egui::Shape::Text(t) => assert!(
+                    t.pos.y > 40.,
+                    "Unexpected fullscreen header {}",
+                    t.galley.text()
+                ),
+                egui::Shape::Rect(r) if r.fill == expected_surface => {
+                    assert_eq!(r.rect.center().x, rect.center().x);
+                    assert_eq!(r.rect.width(), (width - 24.).min(900.));
+                    assert_eq!(r.rect.bottom(), rect.bottom() - 32.);
+                    found = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(found);
+    }
+}
+
+#[test]
+fn vlc_settings_and_playlist_send_player_commands() {
+    let tokens = crate::shell_tokens::ShellTokens::from_skin_id("vlc");
+    let snap = valor_player::PlayerSnapshot {
+        token: 14,
+        queue: (1..=3)
+            .map(|index| valor_player::PlayerQueueEntry {
+                title: format!("Episode {index}"),
+                path: Default::default(),
+                duration_secs: None,
+            })
+            .collect(),
+        ..Default::default()
+    };
+    for tab in ["", "Playback", "Video", "Audio", "Subtitles"] {
+        let settings = !tab.is_empty();
+        let (w, h) = if settings { (960., 680.) } else { (1000., 520.) };
+        let ctx = egui::Context::default();
+        let mut st = crate::player_ui::PlayerUiState::default();
+        let mut commands = Vec::new();
+        let mut opened = None;
+        let mut targets = std::collections::HashMap::new();
+        let toolbar = Pos2::new(w - if settings { 85. } else { 35. }, h - 28.);
+        let clicks: &[&str] = if settings {
+            &[
+                "toolbar",
+                tab,
+                "Open Advanced Settings",
+            ]
+        } else {
+            &["toolbar", "Episode 2"]
+        };
+        for &name in clicks {
+            let pos = if name == "toolbar" {
+                toolbar
+            } else {
+                *targets
+                    .get(name)
+                    .unwrap_or_else(|| panic!("Missing {name} in {targets:?}"))
+            };
+            for pressed in [None, Some(true), Some(false), None, None] {
+                let mut events = vec![egui::Event::PointerMoved(pos)];
+                if let Some(pressed) = pressed {
+                    events.push(egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    });
+                }
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let mut send = |cmd| commands.push(cmd);
+                        let mut controller = PlayerController::new(&snap, &tokens, None, &mut st, None, &mut send);
+                        render_vlc(ui, &mut controller);
+                        opened = controller.action_mut().vlc_open_settings.or(opened);
+                    },
+                );
+                out.textures_delta.clear();
+                targets.clear();
+                for shape in out.shapes {
+                    if let egui::Shape::Text(t) = shape.shape {
+                        targets
+                            .entry(t.galley.text().to_owned())
+                            .or_insert(t.pos + t.galley.size() * 0.5);
+                    }
+                }
+            }
+        }
+        if settings {
+            assert_eq!(opened, None);
+            assert!(targets.contains_key(&format!("Advanced {tab}")), "{targets:?}");
+            assert!(!targets.contains_key("Search"));
+        } else {
+            assert!(commands.iter().any(|cmd| matches!(cmd, valor_player::PlayerCommand::JumpToQueue { index: 1, .. })));
+        }
+    }
+}
+
+#[test]
+fn vlc_sidebar_filter_and_hidden_ui_restore() {
+    let ctx = egui::Context::default();
+    let tokens = crate::shell_tokens::ShellTokens::from_skin_id("vlc");
+    let snapshot = valor_player::PlayerSnapshot::default();
+    let mut player = crate::player_ui::PlayerUiState::default();
+    player.vlc_library.playlists = vec![
+        ("one".into(), "Cool Songs".into()),
+        ("two".into(), "Anime to Watch".into()),
+    ];
+    let id = Id::unique("vlc_skin_state");
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            id,
+            VlcState {
+                sidebar_open: true,
+                playlist_filter: "SONG".into(),
+                ..Default::default()
+            },
+        )
+    });
+    let mut frame = |key: Option<Key>| {
+        let mut modifiers = egui::Modifiers::default();
+        modifiers.ctrl = key == Some(Key::Backslash);
+        let events = std::iter::once(egui::Event::ModifiersChanged(modifiers))
+            .chain(key.into_iter().map(|key| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }))
+            .collect();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000., 640.))),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                render_vlc(
+                    ui,
+                    &mut PlayerController::new(
+                        &snapshot,
+                        &tokens,
+                        None,
+                        &mut player,
+                        None,
+                        &mut |_| {},
+                    ),
+                )
+            },
+        );
+        out.textures_delta.clear();
+        out.shapes
+            .into_iter()
+            .filter_map(|shape| match shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let visible = frame(None);
+    assert!(visible.iter().any(|text| text == "Cool Songs"));
+    assert!(!visible.iter().any(|text| text == "Anime to Watch"));
+    frame(Some(Key::Backslash));
+    assert!(
+        ctx.data(|d| d.get_temp::<VlcState>(id))
+            .unwrap()
+            .hide_chrome
+    );
+    assert!(!frame(None).iter().any(|text| text == "Cool Songs"));
+    frame(Some(Key::Escape));
+    assert!(frame(None).iter().any(|text| text == "Cool Songs"));
+}
+
+#[test]
+fn vlc_quick_panel_right_tabs_customize_and_welcome_work() {
+    let tokens = crate::shell_tokens::ShellTokens::from_skin_id("vlc");
+    let mut snap = valor_player::PlayerSnapshot {
+        token: 42,
+        duration_secs: 300.,
+        position_secs: 60.,
+        ..Default::default()
+    };
+    snap.chapters.push(valor_player::PlayerChapter {
+        title: "Opening Scene".into(),
+        start_secs: 30.,
+    });
+    let ctx = egui::Context::default();
+    let mut st = crate::player_ui::PlayerUiState::default();
+    st.bookmarks.push(valor_core::models::Bookmark {
+        id: "bm-1".into(),
+        fingerprint: "fp".into(),
+        title: "Key Moment".into(),
+        start_secs: 120.,
+        end_secs: None,
+        category: "bookmark".into(),
+        created_at: chrono::Utc::now(),
+    });
+    let mut commands = Vec::new();
+    let id = Id::unique("vlc_skin_state");
+
+    let run = |ctx: &egui::Context,
+               st: &mut crate::player_ui::PlayerUiState,
+               commands: &mut Vec<valor_player::PlayerCommand>,
+               events: Vec<egui::Event>| {
+        let mut targets = std::collections::HashMap::new();
+        for evs in [events, vec![]] {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 760.))),
+                    events: evs,
+                    ..Default::default()
+                },
+                |ui| {
+                    render_vlc(
+                        ui,
+                        &mut PlayerController::new(&snap, &tokens, None, st, None, &mut |cmd| {
+                            commands.push(cmd)
+                        }),
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            targets.clear();
+            for shape in out.shapes {
+                if let egui::Shape::Text(t) = shape.shape {
+                    targets
+                        .entry(t.galley.text().to_owned())
+                        .or_insert(t.pos + t.galley.size() * 0.5);
+                }
+            }
+        }
+        targets
+    };
+
+    // 1. Quick panel tabs & EQ preset
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            id,
+            VlcState {
+                quick_panel_open: true,
+                quick_panel_tab: 0,
+                ..Default::default()
+            },
+        )
+    });
+    let targets = run(&ctx, &mut st, &mut commands, vec![]);
+    assert!(targets.contains_key("Show Statistics"));
+    let click = |pos: Pos2| {
+        let mut events = vec![egui::Event::PointerMoved(pos)];
+        for pressed in [true, false] {
+            events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            });
+        }
+        events
+    };
+    run(&ctx, &mut st, &mut commands, click(targets["Off"]));
+    let timer_items = run(&ctx, &mut st, &mut commands, vec![]);
+    for minutes in [15, 30, 45, 60] {
+        assert!(timer_items.contains_key(&format!("{minutes} minutes")));
+    }
+    run(
+        &ctx,
+        &mut st,
+        &mut commands,
+        click(timer_items["30 minutes"]),
+    );
+    let timer = ctx
+        .data(|d| d.get_temp::<VlcState>(id))
+        .unwrap()
+        .sleep_timer
+        .unwrap();
+    assert_eq!(timer.0, 2);
+    assert!((1798..=1800).contains(&timer.1.duration_since(Instant::now()).as_secs()));
+    let audio_pos = *targets.get("Audio").expect("Audio tab");
+    let targets = run(
+        &ctx,
+        &mut st,
+        &mut commands,
+        vec![
+            egui::Event::PointerMoved(audio_pos),
+            egui::Event::PointerButton {
+                pos: audio_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            },
+            egui::Event::PointerButton {
+                pos: audio_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            },
+        ],
+    );
+    assert!(targets.contains_key("Audio Track Delay"));
+
+    // 2. Right panel Bookmarks & Chapters tabs
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            id,
+            VlcState {
+                playlist_open: true,
+                right_panel_tab: 1,
+                ..Default::default()
+            },
+        )
+    });
+    let targets = run(&ctx, &mut st, &mut commands, vec![]);
+    assert!(targets.contains_key("Key Moment"));
+    let chap_pos = *targets.get("Chapters").expect("Chapters tab");
+    let targets = run(
+        &ctx,
+        &mut st,
+        &mut commands,
+        vec![
+            egui::Event::PointerMoved(chap_pos),
+            egui::Event::PointerButton {
+                pos: chap_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            },
+            egui::Event::PointerButton {
+                pos: chap_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            },
+        ],
+    );
+    assert!(targets.contains_key("Opening Scene"));
+
+    // 3. Customize Player modal saves custom controls
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            id,
+            VlcState {
+                dialog: Some(menus::Dialog::Customize),
+                custom_controls_draft: vec!["back10".into(), "snapshot".into()],
+                ..Default::default()
+            },
+        )
+    });
+    let targets = run(&ctx, &mut st, &mut commands, vec![]);
+    assert!(targets.contains_key("Customize Player"));
+    let save_pos = *targets.get("Save").expect("Save button");
+    run(
+        &ctx,
+        &mut st,
+        &mut commands,
+        vec![
+            egui::Event::PointerMoved(save_pos),
+            egui::Event::PointerButton {
+                pos: save_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            },
+            egui::Event::PointerButton {
+                pos: save_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            },
+        ],
+    );
+    assert_eq!(
+        st.vlc_preferences.custom_controls,
+        Some(vec!["back10".into(), "snapshot".into()])
+    );
+
+    // 4. Welcome onboarding modal steps through all 3 screens
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            id,
+            VlcState {
+                dialog: Some(menus::Dialog::Welcome),
+                welcome_step: 0,
+                ..Default::default()
+            },
+        )
+    });
+    let targets = run(&ctx, &mut st, &mut commands, vec![]);
+    assert!(targets.contains_key("Welcome to VLC!"));
+    let next1 = *targets.get("Next").expect("Next step 1");
+    let targets = run(
+        &ctx,
+        &mut st,
+        &mut commands,
+        vec![
+            egui::Event::PointerMoved(next1),
+            egui::Event::PointerButton {
+                pos: next1,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            },
+            egui::Event::PointerButton {
+                pos: next1,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            },
+        ],
+    );
+    assert!(targets.contains_key("Select your preferred theme and color."));
+    let next2 = *targets.get("Next").expect("Next step 2");
+    let targets = run(
+        &ctx,
+        &mut st,
+        &mut commands,
+        vec![
+            egui::Event::PointerMoved(next2),
+            egui::Event::PointerButton {
+                pos: next2,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            },
+            egui::Event::PointerButton {
+                pos: next2,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            },
+        ],
+    );
+    assert!(targets.contains_key("Learn the basic keyboard shortcuts."));
+}
+
+#[test]
+fn vlc_custom_controls_capped_and_accent_swatches_ordered() {
+    assert_eq!(panels::ACCENT_SWATCHES[0].1, [211, 121, 24]);
+    assert_eq!(panels::ACCENT_SWATCHES[8].1, [128, 128, 128]);
+
+    let oversized = VlcState {
+        custom_controls: Some((0..15).map(|i| format!("ctrl_{i}")).collect()),
+        ..Default::default()
+    };
+    assert_eq!(oversized.active_controls().len(), bar::MAX_CUSTOM_CONTROLS);
+
+    let bar_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 90.));
+    let adv_state = VlcState {
+        advanced: true,
+        ..Default::default()
+    };
+    let single_state = VlcState::default();
+    let single_seek = bar::seek_rect_for(
+        Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 56.)),
+        &single_state,
+    );
+    let adv_seek = bar::seek_rect_for(bar_rect, &adv_state);
+    assert!(adv_seek.width() > single_seek.width());
+    assert!(adv_seek.top() < bar_rect.center().y);
+}
+
+#[test]
+fn sleep_timer_pauses_once_with_panel_closed() {
+    let ctx = egui::Context::default();
+    let snap = valor_player::PlayerSnapshot {
+        token: 79,
+        state: valor_player::PlaybackState::Playing,
+        ..Default::default()
+    };
+    let tokens = crate::shell_tokens::ShellTokens::from_skin_id("vlc");
+    let mut st = crate::player_ui::PlayerUiState::default();
+    let mut commands = Vec::new();
+    let id = Id::unique("vlc_skin_state");
+    for (timer, count) in [
+        (
+            Some((
+                1,
+                std::time::Instant::now() + std::time::Duration::from_secs(900),
+            )),
+            0,
+        ),
+        (None, 0),
+        (Some((1, std::time::Instant::now())), 1),
+    ] {
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                id,
+                VlcState {
+                    sleep_timer: timer,
+                    ..Default::default()
+                },
+            )
+        });
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                render_vlc(
+                    ui,
+                    &mut PlayerController::new(&snap, &tokens, None, &mut st, None, &mut |cmd| {
+                        commands.push(cmd)
+                    }),
+                );
+            });
+            out.textures_delta.clear();
+        }
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|cmd| matches!(cmd, valor_player::PlayerCommand::Pause { token: 79 }))
+                .count(),
+            count
+        );
     }
 }

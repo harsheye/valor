@@ -950,6 +950,22 @@ impl Database {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Remove exactly the checkpoints represented by one History session.
+    pub fn delete_watch_checkpoints(&self, checkpoints: &[WatchSession]) -> Result<(), DbError> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare("DELETE FROM watch_sessions WHERE id = ?1")?;
+            for save in checkpoints {
+                stmt.execute(params![save.id])?;
+            }
+        }
+        tx.commit()?;
+        drop(conn);
+        self.sync_history_json();
+        Ok(())
+    }
+
     pub fn delete_watch_session(&self, id: &str) -> Result<(), DbError> {
         let conn = self.conn.lock();
         conn.execute("DELETE FROM watch_sessions WHERE id = ?1;", params![id])?;
@@ -3020,6 +3036,14 @@ mod tests {
         db.delete_watch_session("s").unwrap();
         db.record_watch_session(&session).unwrap();
         assert_eq!(db.get_watch_sessions_count().unwrap(), 1);
+        let mut checkpoint = session.clone();
+        checkpoint.id = "checkpoint".into();
+        db.record_watch_session(&checkpoint).unwrap();
+        let group = [session, checkpoint];
+        db.delete_watch_checkpoints(&group).unwrap();
+        assert_eq!(db.get_watch_sessions_count().unwrap(), 0);
+        db.record_watch_sessions_batch(&group).unwrap();
+        assert_eq!(db.get_watch_sessions_count().unwrap(), 2);
         db.clear_watch_sessions(false).unwrap();
         assert!(db.get_playback_position("fp").unwrap().is_some());
         db.clear_watch_sessions(true).unwrap();

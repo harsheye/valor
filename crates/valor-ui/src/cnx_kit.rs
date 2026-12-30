@@ -832,53 +832,50 @@ pub fn cnx_select(
     options: &[&str],
     disabled: bool,
 ) -> Option<usize> {
+    let enabled = !disabled && !options.is_empty() && ui.is_enabled();
+    let (_, resp) = ui.allocate_exact_size(
+        vec2(width.min(ui.available_width()).max(1.), height),
+        if enabled { Sense::click() } else { Sense::hover() },
+    );
+    select_at(ui, id, &resp, current_label, options, enabled)
+}
+
+pub(crate) fn select_at(ui: &mut Ui, id: Id, resp: &Response, current_label: &str,
+    options: &[&str], enabled: bool) -> Option<usize> {
     use crate::ui_kit::layout_single_line_ellipsis;
     use egui::{FontId, Key, Popup};
-    let pal = crate::ui_kit::palette(ui.ctx());
-    let width = width.min(ui.available_width()).max(1.);
-    let enabled = !disabled && !options.is_empty() && ui.is_enabled();
+    let r = resp.rect;
+    let width = r.width();
     let popup_id = id.with("choices");
-    let confirm = enabled
-        && Popup::is_id_open(ui.ctx(), popup_id)
+    let confirm = enabled && Popup::is_id_open(ui.ctx(), popup_id)
         && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
-    let (r, resp) = ui.allocate_exact_size(
-        vec2(width, height),
-        if enabled {
-            Sense::click()
-        } else {
-            Sense::hover()
-        },
-    );
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, current_label));
     if resp.hovered() && enabled {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-    let popup = Popup::from_toggle_button_response(&resp).id(popup_id);
+    let popup = Popup::from_toggle_button_response(resp).id(popup_id);
     let open = popup.is_open();
     let hot = enabled && (open || resp.hovered() || resp.has_focus());
-    let fg = if enabled { pal.text } else { pal.text_3 };
+    let is_vlc = crate::icons::Icon::is_vlc(ui.ctx());
+    let vlc_tk = is_vlc.then(|| crate::skins::vlc::palette(ui).tokens);
+    let fg = if let Some(tk) = vlc_tk {
+        if enabled { tk.fg_1 } else { tk.fg_a3 }
+    } else {
+        Color32::from_gray(if enabled { 240 } else { 148 })
+    };
     let p = ui.painter();
-    p.rect_filled(r, 5, pal.subtle_btn_bg);
-    if hot {
-        p.rect_filled(r, 5, pal.card_hover);
+    if let Some(tk) = vlc_tk {
+        let fill = if hot { tk.bg_a1 } else { tk.bg_b2 };
+        let stroke_col = if open || resp.has_focus() { tk.accent_main } else { tk.divider_bright };
+        p.rect(r, 4, fill, Stroke::new(1., stroke_col), StrokeKind::Inside);
+    } else {
+        p.rect(r, (r.height() / 2.).ceil() as u8, Color32::from_white_alpha(if hot {32} else {14}),
+            Stroke::new(1., Color32::from_white_alpha(if resp.has_focus() {120} else {28})), StrokeKind::Inside);
     }
-    p.rect_stroke(
-        r,
-        5,
-        Stroke::new(
-            1.,
-            if open || resp.has_focus() {
-                pal.accent
-            } else {
-                pal.line
-            },
-        ),
-        StrokeKind::Inside,
-    );
     let label = layout_single_line_ellipsis(
         ui.ctx(),
         current_label,
-        FontId::proportional(14.),
+        FontId::proportional(13.),
         fg,
         (width - 38.).max(1.),
     );
@@ -901,19 +898,31 @@ pub fn cnx_select(
     if !open || resp.clicked() {
         ui.data_mut(|d| d.insert_temp(cursor, selected.unwrap_or(0)));
     }
+    let popup_w = if is_vlc {
+        // Match the trigger button's exact width in the VLC theme.
+        r.width()
+    } else {
+        let w = options.iter().map(|s| p.layout_no_wrap((*s).into(), FontId::proportional(13.), fg).size().x)
+            .fold(90., f32::max).ceil().min(310.) + 50.;
+        w.min((ui.ctx().content_rect().width() - 24.).max(48.))
+    };
+    let width = popup_w;
+    let popup_frame = if let Some(tk) = vlc_tk {
+        egui::Frame::new()
+            .fill(tk.bg_a3)
+            .stroke(Stroke::new(1., tk.divider_bright))
+            .corner_radius(4)
+            .inner_margin(4)
+    } else {
+        crate::more::frame().fill(Color32::from_rgb(26,25,29)).inner_margin(4).shadow(panel_shadow())
+    };
     popup
-        .frame(
-            egui::Frame::new()
-                .fill(pal.card)
-                .stroke(Stroke::new(1., pal.line))
-                .corner_radius(5)
-                .shadow(panel_shadow()),
-        )
+        .frame(popup_frame)
         .width(width)
-        .gap(4.)
+        .gap(5.)
         .show(|ui| {
             ui.data_mut(|d| d.insert_temp(Id::unique("visible_cnx_select"), popup_id));
-            ui.set_width((width - 2.).max(1.));
+            ui.set_width(width);
             ui.spacing_mut().item_spacing.y = 0.;
             let mut active = ui
                 .data(|d| d.get_temp::<usize>(cursor))
@@ -972,30 +981,28 @@ pub fn cnx_select(
                         hit.hovered() || hit.has_focus()
                     };
                     let p = ui.painter();
-                    if hot {
-                        p.rect_filled(row, 3, pal.card_hover);
+                    if idx > 0 {
+                        p.hline(row.left()+8. ..=row.right()-8., row.top(), Stroke::new(1.,Color32::from_white_alpha(19)));
+                    }
+                    if hot || checked {
+                        p.rect_filled(row.shrink(1.), 4, if hot {crate::more::HOVER} else {crate::more::BG});
                     }
                     if checked {
-                        p.rect_filled(
-                            Rect::from_min_size(row.min, vec2(3., row.height())),
-                            0,
-                            pal.accent,
-                        );
                         crate::icons::paint_asset(
                             p,
                             Rect::from_center_size(
-                                row.left_center() + vec2(17., 0.),
+                                row.right_center() - vec2(17., 0.),
                                 Vec2::splat(16.),
                             ),
                             "check",
-                            pal.text,
+                            fg,
                         );
                     }
-                    let color = if checked || hot { pal.text } else { pal.text_2 };
+                    let color = if checked || hot { fg } else { Color32::from_gray(211) };
                     let line = layout_single_line_ellipsis(
                         ui.ctx(),
                         text,
-                        FontId::proportional(14.),
+                        FontId::proportional(13.),
                         color,
                         (row.width() - 39.).max(1.),
                     );
@@ -1003,7 +1010,7 @@ pub fn cnx_select(
                         hit.clone().on_hover_text(text);
                     }
                     p.galley(
-                        row.left_center() + vec2(30., -line.size().y / 2.),
+                        row.left_center() + vec2(10., -line.size().y / 2.),
                         line,
                         color,
                     );

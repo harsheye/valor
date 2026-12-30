@@ -14,6 +14,9 @@ pub fn explain(raw: &str) -> (&'static str, &'static str, &'static str) {
         ("VAL-118", "Invalid link or path", "Check the address or file path. Paste one complete link per line for a multipart ZIP.")
     } else if has(&["val-119"]) {
         ("VAL-119", "Unsupported link type", "Use an HTTP, HTTPS, RTSP or RTMP media link, a magnet or a ZIP link.")
+    } else if has(&["val-121"]) {
+        ("VAL-121", "The server couldn’t resume this download",
+         "Valor stopped to avoid downloading the file again. Try another source. Retrying this link may transfer the file from the beginning.")
     } else if has(&["val-120"]) {
         ("VAL-120", "Clipboard is empty", "Copy a media link or ZIP link, then paste it again.")
     } else if has(&["val-116", "hotlink"]) {
@@ -138,11 +141,67 @@ pub fn browser_issue(
     dialog(ctx, raw, false, false, netflix, Some(open))
 }
 
+pub fn vlc_confirm_quit(ctx: &Context, tk: crate::skins::vlc::tokens::VlcThemeTokens, width: f32) -> Option<bool> {
+    let modal = Modal::new(Id::unique("vlc_confirm_quit"))
+        .frame(Frame::new().fill(tk.bg_a3).corner_radius(6).inner_margin(16))
+        .show(ctx, |ui| {
+            ui.set_width(width);
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(vec2(20.,20.),Sense::hover());
+                crate::skins::vlc::icons::draw_svg_icon(ui.painter(), r.center(), 20., tk.accent_main,"quit-two-tone");
+                ui.label(RichText::new("Quit Valor?").size(16.).color(tk.fg_a1));
+            });
+            ui.add_space(8.);
+            ui.label(RichText::new("Playback is still in progress. Quitting will stop playback and close Valor.").color(tk.fg_a2));
+            ui.add_space(16.);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                for (quit,label) in [(true,"Quit Valor"),(false,"Keep playing")] {
+                    if ui.add(vlc_button(tk,label,quit)).clicked() { return Some(quit); }
+                }
+                None
+            }).inner
+        });
+    modal.inner.or_else(|| modal.should_close().then_some(false))
+}
+
+pub fn vlc_theme(ctx: &Context) -> Option<crate::skins::vlc::tokens::VlcThemeTokens> {
+    ctx.data(|d| d.get_temp(Id::unique("vlc_dialog_theme"))).flatten()
+}
+
+pub fn vlc_button(tk: crate::skins::vlc::tokens::VlcThemeTokens, label: &str, primary: bool) -> Button<'static> {
+    Button::new(RichText::new(label.to_owned()).size(14.).color(if primary {tk.bg_b2} else {tk.fg_2}))
+        .fill(if primary {tk.accent_main} else {tk.bg_a1}).stroke(Stroke::NONE)
+        .corner_radius(5).min_size(vec2(96.,34.))
+}
+
 fn dialog(ctx: &Context, raw: &str, clipboard: bool, retry: bool, netflix: bool, mut browser: Option<&mut dyn FnMut()>) -> Option<Choice> {
     let (code, title, help) = explain(raw);
     let mut choice = None;
     if netflix {
         return cinema_error(ctx, code, title, help, retry, browser);
+    }
+    if let Some(tk) = vlc_theme(ctx) {
+        let modal = Modal::new(Id::unique("valor_playback_issue"))
+            .frame(Frame::new().fill(tk.bg_a4).stroke(Stroke::new(1.,tk.divider_bright)).corner_radius(6).inner_margin(20))
+            .show(ctx, |ui| {
+                ui.set_width((ctx.content_rect().width()-72.).clamp(180.,420.));
+                ui.spacing_mut().item_spacing.y = 12.;
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(title).size(16.).color(tk.fg_2));
+                    ui.with_layout(Layout::right_to_left(Align::Center),|ui| {
+                        ui.label(RichText::new(code).size(12.).color(tk.fg_a2));
+                    });
+                });
+                ui.label(RichText::new(help).size(14.).color(tk.fg_a1));
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(open) = browser.as_mut() {
+                        if ui.add(vlc_button(tk,"Open in browser",true)).clicked() {open();}
+                    }
+                    if retry && ui.add(vlc_button(tk,if clipboard {"Paste again"}else{"Retry"},true)).clicked() {choice=Some(Choice::Retry);}
+                    if ui.add(vlc_button(tk,if clipboard {"Dismiss"}else{"Back"},false)).clicked() {choice=Some(Choice::Back);}
+                });
+            });
+        return choice.or_else(||modal.should_close().then_some(Choice::Back));
     }
     let accent = Color32::from_rgb(250, 154, 82);
     let modal = Modal::new(Id::unique("valor_playback_issue"))

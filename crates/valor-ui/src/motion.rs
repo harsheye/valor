@@ -153,18 +153,38 @@ pub fn skeleton_rad(ui: &Ui, r: Rect, radius: f32, reduced: bool) {
     let half = r.width() * 0.36;
     let center = r.left() - half + phase * (r.width() + skew + 2. * half);
     let mut mesh = epaint::Mesh::default();
-    for i in 0..=16 {
-        let t = (i as f32 - 8.) / 8.;
-        let x = center + t * half;
-        // White at 26/255 over #1E1E1E reaches #353535.
-        let alpha = (13. * (1. + (std::f32::consts::PI * t).cos())).round() as u8;
-        let col = Color32::from_white_alpha(alpha);
-        mesh.colored_vertex(pos2(x, r.top()), col);
-        mesh.colored_vertex(pos2(x - skew, r.bottom()), col);
-        if i > 0 {
-            let base = (i - 1) * 2;
-            mesh.add_triangle(base, base + 1, base + 2);
-            mesh.add_triangle(base + 1, base + 3, base + 2);
+    // Sample the rounded outline in horizontal slices. A rectangular scissor
+    // alone would let the highlight paint outside the corners and circles.
+    let bounds = r.shrink(0.5);
+    let radius = (rad.nw as f32 - 0.5).clamp(0., bounds.width().min(bounds.height()) * 0.5);
+    let steps = (radius.sqrt() * 2.).ceil() as usize;
+    let mut row = |y: f32, inset: f32| {
+        let offset = (y - r.top()) * skew / r.height();
+        let left = bounds.left() + inset;
+        let right = (bounds.right() - inset).max(left);
+        for i in 0..=16 {
+            let x = (center + (i as f32 - 8.) * half / 8. - offset).clamp(left, right);
+            let t = ((x + offset - center) / half).clamp(-1., 1.);
+            let alpha = (13. * (1. + (std::f32::consts::PI * t).cos())).round() as u8;
+            let n = mesh.vertices.len() as u32;
+            mesh.colored_vertex(pos2(x, y), Color32::from_white_alpha(alpha));
+            if n >= 17 && i > 0 {
+                mesh.add_triangle(n - 18, n - 1, n - 17);
+                mesh.add_triangle(n - 1, n, n - 17);
+            }
+        }
+    };
+    for bottom in [false, true] {
+        for i in 0..=steps {
+            let j = if bottom { steps - i } else { i };
+            let angle = std::f32::consts::FRAC_PI_2 * j as f32 / steps.max(1) as f32;
+            let dy = radius * (1. - angle.cos());
+            let y = if bottom {
+                bounds.bottom() - dy
+            } else {
+                bounds.top() + dy
+            };
+            row(y, radius * (1. - angle.sin()));
         }
     }
     p.with_clip_rect(clip).add(Shape::mesh(mesh));
@@ -188,10 +208,8 @@ pub fn skeleton_grid(ui: &mut Ui, reduced: bool) {
         );
         let (_, row) = ui.allocate_space(vec2(w, tile_h + 18.0));
         for c in 0..cols {
-            let r = Rect::from_min_size(
-                row.min + vec2(c as f32 * cell_w, 0.),
-                vec2(tile_w, tile_h),
-            );
+            let r =
+                Rect::from_min_size(row.min + vec2(c as f32 * cell_w, 0.), vec2(tile_w, tile_h));
             skeleton_rad(ui, r, 4.0, reduced);
         }
     }
@@ -263,10 +281,19 @@ mod tests {
         let ctx = Context::default();
         let rect = Rect::from_min_size(pos2(10., 10.), vec2(200., 100.));
         for reduced in [false, true] {
-            let mut output = ctx.run_ui(RawInput::default(), |ui| skeleton(ui, rect, reduced));
+            let mut output = ctx.run_ui(
+                RawInput {
+                    time: Some(0.71),
+                    ..Default::default()
+                },
+                |ui| skeleton(ui, rect, reduced),
+            );
             output.textures_delta.clear();
             let base = Color32::from_gray(if reduced { 0x22 } else { 0x1e });
-            assert!(output.shapes.iter().any(|s| matches!(&s.shape, Shape::Rect(r)
+            assert!(output
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, Shape::Rect(r)
                 if r.fill == base && r.corner_radius == CornerRadius::same(4))));
             let mesh = output.shapes.iter().find_map(|s| match &s.shape {
                 Shape::Mesh(mesh) => Some(mesh),
@@ -274,10 +301,40 @@ mod tests {
             });
             assert_eq!(mesh.is_none(), reduced);
             if let Some(mesh) = mesh {
-                let delta = mesh.vertices[0].pos - mesh.vertices[1].pos;
+                let delta = mesh.vertices[8].pos - mesh.vertices[mesh.vertices.len() - 9].pos;
                 assert!((delta.x.atan2(-delta.y).to_degrees() - 20.).abs() < 0.01);
                 assert_eq!(mesh.vertices.iter().map(|v| v.color.a()).max(), Some(26));
             }
+        }
+    }
+
+    #[test]
+    fn circular_shimmer_stays_inside_button() {
+        let ctx = Context::default();
+        let rect = Rect::from_center_size(pos2(50., 50.), Vec2::splat(40.));
+        for time in [0.3, 0.7, 1.1] {
+            let mut out = ctx.run_ui(
+                RawInput {
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ui| {
+                    skeleton_rad(ui, rect, 20., false);
+                },
+            );
+            out.textures_delta.clear();
+            let mesh = out
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Mesh(mesh) => Some(mesh),
+                    _ => None,
+                })
+                .unwrap();
+            assert!(mesh
+                .vertices
+                .iter()
+                .all(|v| v.pos.distance(rect.center()) <= 19.501));
         }
     }
 

@@ -1,3 +1,4 @@
+mod netflix;
 use crate::components::{
     paint_2x2_mosaic, show_dashed_create_playlist_card, ActionButton, ButtonIcon, PlaylistCard,
     PlaylistCardData, PlaylistCardOutcome,
@@ -75,6 +76,7 @@ pub fn render_playlists_view(
     let mut rename_id: Option<String> = ui.data(|d| d.get_temp(rename_id_key)).flatten();
     let mut rename_buf: String = ui.data(|d| d.get_temp(rename_buf_key)).unwrap_or_default();
 
+    let netflix = tokens.skin.id == "netflix";
     // No flat page fill: playlists sit on the shell's window_bg base +
     // accent gradient (a solid rect here made this page read as plain
     // black next to every gradient page).
@@ -87,7 +89,37 @@ pub fn render_playlists_view(
         }
     }
 
-    if state.selected_playlist_id.is_none() {
+    if state.settings.skin_id=="vlc" && state.selected_playlist_id.is_none(){
+        use crate::skins::vlc::{fonts,icons::draw_svg_icon};
+        let tk=crate::shell::vlc::shell_palette(ui,state).tokens;
+        let (header,_)=ui.allocate_exact_size(vec2(ui.available_width(),48.),Sense::hover());
+        ui.painter().text(header.left_center(),Align2::LEFT_CENTER,"Playlists",fonts::inter_semibold(20.),tk.fg_2);
+        let add=Rect::from_center_size(header.right_center()-vec2(18.,0.),egui::Vec2::splat(32.));
+        draw_svg_icon(ui.painter(),add.center(),24.,tk.accent_main,"add");
+        if ui.interact(add,ui.scope_id().with("new_playlist"),Sense::click()).clicked(){
+            new_modal_open=true;selected_source_idx=None;state.new_playlist_name.clear();
+        }
+        crate::ui_helpers::slim_vscroll(ui,"vlc_playlist_rows",|ui|{
+            ui.spacing_mut().item_spacing.y=12.;
+            for pl in &playlists{
+                let (r,_)=ui.allocate_exact_size(vec2(ui.available_width().min(337.),32.),Sense::hover());
+                let hot=ui.rect_contains_pointer(r);
+                let col=if hot{tk.fg_2}else{tk.fg_a1};
+                let id=ui.scope_id().with(&pl.id);
+                draw_svg_icon(ui.painter(),r.left_center()+vec2(16.,0.),32.,col,"playlist");
+                let more=Rect::from_center_size(r.right_center()-vec2(12.,0.),egui::Vec2::splat(24.));
+                let body=Rect::from_min_max(r.min,r.max-vec2(34.,0.));
+                ui.painter().with_clip_rect(body.intersect(ui.clip_rect())).text(r.left_center()+vec2(42.,0.),Align2::LEFT_CENTER,&pl.name,fonts::inter_regular(14.),col);
+                if ui.interact(body,id,Sense::click()).clicked(){state.selected_playlist_id=Some(pl.id.clone());}
+                let h=ui.interact(more,id.with("more"),Sense::click());
+                if hot{draw_svg_icon(ui.painter(),more.center(),24.,col,"more");}
+                egui::Popup::menu(&h).show(|ui|{
+                    if ui.button("Play").clicked(){*action=ShellAction::PlayPlaylist(pl.id.clone());ui.close();}
+                    if ui.button("Shuffle").clicked(){*action=ShellAction::ShufflePlaylist(pl.id.clone());ui.close();}
+                });
+            }
+        });
+    } else if state.selected_playlist_id.is_none() {
         crate::ui_helpers::slim_vscroll(ui, "playlists_overview_scroll", |ui| {
             egui::Frame::new()
                 .inner_margin(egui::Margin {
@@ -97,45 +129,16 @@ pub fn render_playlists_view(
                     bottom: 16,
                 })
                 .show(ui, |ui| {
-        ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.vertical(|ui| {
-                ui.label(
-                    RichText::new("Playlists")
-                        .size(32.0)
-                        .strong()
-                        .color(tokens.text_primary),
-                );
-                let sub = if playlists.is_empty() {
-                    "No playlists yet".to_string()
-                } else if playlists.len() == 1 {
-                    "1 playlist".to_string()
-                } else {
-                    format!("{} playlists", playlists.len())
-                };
-                ui.label(RichText::new(sub).size(14.0).color(tokens.text_secondary));
-            });
-
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ActionButton::primary(
-                    ui.scope_id().with("pl_header_new_btn"),
-                    Some(ButtonIcon::Plus),
-                    "New playlist",
-                )
-                .show(ui)
-                .clicked()
-                {
-                    new_modal_open = true;
-                    selected_source_idx = None;
-                    state.new_playlist_name.clear();
-                }
-            });
-        });
-
-        ui.add_space(20.0);
-        let avail_w = ui.available_width().max(300.0);
+        if !netflix {
+            ui.add_space(4.0);
+        }
+        let avail_w = if netflix { ui.available_width() } else { ui.available_width().max(300.0) };
         let card_w = metrics::PLAYLIST_CARD_WIDTH.min(avail_w);
-        let card_h = metrics::PLAYLIST_MOSAIC_HEIGHT + 132.0;
+        let (card_w, card_h) = if netflix {
+            netflix::card_size(avail_w)
+        } else {
+            (card_w, metrics::PLAYLIST_MOSAIC_HEIGHT + 132.0)
+        };
 
         if playlists.is_empty() {
             let center_w = card_w.max(320.0).min(avail_w);
@@ -145,11 +148,16 @@ pub fn render_playlists_view(
             ui.add_space(top_pad);
             let (_, area_r) = ui.allocate_space(Vec2::new(avail_w, center_h));
             let card_r = Rect::from_center_size(area_r.center(), Vec2::new(center_w, center_h));
-            if show_dashed_create_playlist_card(
-                ui,
-                card_r,
-                Some("Pick a folder or active playback queue to bundle videos together."),
-            ) {
+            let clicked = if netflix {
+                netflix::new_card(ui, card_r)
+            } else {
+                show_dashed_create_playlist_card(
+                    ui,
+                    card_r,
+                    Some("Pick a folder or active playback queue to bundle videos together."),
+                )
+            };
+            if clicked {
                 new_modal_open = true;
                 selected_source_idx = None;
                 state.new_playlist_name.clear();
@@ -197,7 +205,12 @@ pub fn render_playlists_view(
                             total_duration_secs: total_secs,
                             thumbs,
                         };
-                        match PlaylistCard::show(ui, card_r, &data, textures) {
+                        let outcome = if netflix {
+                            netflix::card(ui, card_r, &data, textures)
+                        } else {
+                            PlaylistCard::show(ui, card_r, &data, textures)
+                        };
+                        match outcome {
                             PlaylistCardOutcome::None => {}
                             PlaylistCardOutcome::Open(id) | PlaylistCardOutcome::Edit(id) => {
                                 state.selected_playlist_id = Some(id);
@@ -209,10 +222,17 @@ pub fn render_playlists_view(
                                 *action = ShellAction::ShufflePlaylist(id);
                             }
                         }
-                    } else if show_dashed_create_playlist_card(ui, card_r, None) {
-                        new_modal_open = true;
-                        selected_source_idx = None;
-                        state.new_playlist_name.clear();
+                    } else {
+                        let clicked = if netflix {
+                            netflix::new_card(ui, card_r)
+                        } else {
+                            show_dashed_create_playlist_card(ui, card_r, None)
+                        };
+                        if clicked {
+                            new_modal_open = true;
+                            selected_source_idx = None;
+                            state.new_playlist_name.clear();
+                        }
                     }
                 }
             }
@@ -269,46 +289,51 @@ pub fn render_playlists_view(
             }
         }
 
-        egui::Window::new("Create playlist")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .frame(
-                egui::Frame::NONE
-                    .fill(colors::CARD)
-                    .stroke(Stroke::new(1.0, colors::BORDER))
-                    .corner_radius(radii::CARD)
-                    .inner_margin(egui::Margin::same(18)),
-            )
+        let dialog = egui::Modal::new(egui::Id::unique("playlist_create"))
+            .backdrop_color(Color32::from_black_alpha(if netflix {185} else {115}))
+            .frame(if netflix { netflix::frame() } else { egui::Frame::new().fill(tokens.card_fill)
+                .stroke(Stroke::new(1., tokens.divider_strong))
+                .corner_radius(12).inner_margin(20) })
             .show(ui.ctx(), |ui| {
-                ui.set_width(420.0);
-                ui.label(RichText::new("Playlist name").size(13.0).color(colors::MUTED));
-                ui.add_space(6.0);
-                let name_edit = ui.add(
-                    egui::TextEdit::singleline(&mut state.new_playlist_name)
-                        .hint_text("Playlist name...")
-                        .desired_width(410.0),
-                );
-                ui.add_space(12.0);
-                ui.label(
-                    RichText::new("Populate from")
-                        .size(13.0)
-                        .color(colors::MUTED),
-                );
-                ui.add_space(6.0);
+                if netflix {
+                    let result = netflix::create(ui, &mut state.new_playlist_name, &sources, &mut selected_source_idx);
+                    open = !result.cancel;
+                    return result.submit;
+                }
+                ui.set_width((ui.ctx().content_rect().width()-64.).clamp(180.,432.));
+                ui.visuals_mut().override_text_color = Some(tokens.text_primary);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Create playlist").strong().size(21.));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.add(egui::Button::new("×").frame(false).min_size(vec2(28.,28.))).clicked() { open = false; }
+                    });
+                });
+                ui.add_space(12.);
+                ui.label(RichText::new("Playlist name").size(13.).color(tokens.text_secondary));
+                let name_edit = egui::Frame::new().fill(tokens.field_fill)
+                    .stroke(Stroke::new(1.,tokens.field_border)).corner_radius(7)
+                    .inner_margin(10).show(ui, |ui| {
+                        ui.add(egui::TextEdit::singleline(&mut state.new_playlist_name)
+                            .hint_text("Enter a name").frame(egui::Frame::NONE).desired_width(f32::INFINITY))
+                    }).inner;
+                ui.add_space(12.);
+                ui.label(RichText::new("Start with").size(13.).color(tokens.text_secondary));
+                ui.add_space(4.);
                 let active_idx = selected_source_idx.unwrap_or(0).min(sources.len().saturating_sub(1));
-                egui::ScrollArea::vertical().max_height(190.0).show(ui, |ui| {
+                egui::ScrollArea::vertical().max_height((ui.ctx().content_rect().height()-252.).clamp(52.,220.)).show(ui, |ui| {
                     for (s_idx, (s_lbl, s_sub, s_name, _)) in sources.iter().enumerate() {
                         let picked = s_idx == active_idx;
-                        let row = ui.selectable_label(
-                            picked,
-                            RichText::new(s_lbl.clone()).size(13.5).strong().color(colors::TEXT),
-                        );
-                        if !s_sub.is_empty() {
-                            ui.label(RichText::new(s_sub.clone()).size(11.5).color(colors::MUTED));
+                        let (rect, row) = ui.allocate_exact_size(vec2(ui.available_width(),52.),Sense::click());
+                        let ink = if picked {tokens.accent} else {tokens.text_primary};
+                        let fill = if picked {tokens.selected_fill} else if row.hovered() {tokens.hover_fill} else {tokens.field_fill};
+                        ui.painter().rect(rect, 8, fill, Stroke::new(1., if picked {ink} else {tokens.divider}), StrokeKind::Inside);
+                        let dot = rect.left_center() + vec2(18.,0.);
+                        ui.painter().circle_stroke(dot,7.,Stroke::new(1.4,if picked {ink} else {tokens.text_secondary}));
+                        if picked { ui.painter().circle_filled(dot,4.,ink); }
+                        for (text,y,size,color) in [(s_lbl,8.,14.,ink),(s_sub,28.,12.,tokens.text_secondary)] {
+                            let g = crate::ui_kit::layout_single_line_ellipsis(ui.ctx(),text,FontId::proportional(size),color,rect.width()-46.);
+                            ui.painter().galley(rect.min+vec2(36.,y),g,color);
                         }
-                        row.clone().on_hover_text(s_lbl.clone());
                         if row.clicked() {
                             selected_source_idx = Some(s_idx);
                             if state.new_playlist_name.trim().is_empty() && !s_name.is_empty() {
@@ -324,46 +349,31 @@ pub fn render_playlists_view(
                 let enter_pressed = name_edit.lost_focus()
                     && ui.input(|i| i.key_pressed(Key::Enter));
                 let name_ok = !state.new_playlist_name.trim().is_empty();
-                ui.horizontal(|ui| {
-                    if ActionButton::secondary(
-                        ui.scope_id().with("pl_create_cancel"),
-                        None,
-                        "Cancel",
-                    )
-                    .show(ui)
-                    .clicked()
-                    {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let create_clicked = ui.add_enabled(name_ok, egui::Button::new(
+                        RichText::new("Create").strong().color(tokens.text_on_accent))
+                        .fill(tokens.accent).corner_radius(8).min_size(vec2(96.,38.))).clicked();
+                    if ui.add(egui::Button::new("Cancel").frame(false).min_size(vec2(76.,38.))).clicked() {
                         new_modal_open = false;
                     }
-                    let create_clicked = ActionButton::primary(
-                        ui.scope_id().with("pl_create_submit"),
-                        Some(ButtonIcon::Plus),
-                        "Create",
-                    )
-                    .show(ui)
-                    .clicked();
-                    if name_ok && (create_clicked || enter_pressed)
-                    {
-                        let name = state.new_playlist_name.trim().to_string();
-                        let picked_paths = sources
-                            .get(active_idx)
-                            .map(|(_, _, _, p)| p.clone())
-                            .unwrap_or_default();
-                        *action = if picked_paths.is_empty() {
-                            ShellAction::CreatePlaylist(name)
-                        } else {
-                            ShellAction::CreatePlaylistWithItems {
-                                name,
-                                item_paths: picked_paths,
-                            }
-                        };
-                        state.new_playlist_name.clear();
-                        selected_source_idx = None;
-                        new_modal_open = false;
-                    }
-                });
+                    name_ok && (create_clicked || enter_pressed)
+                }).inner
             });
-        if !open {
+        if dialog.inner {
+            let name = state.new_playlist_name.trim().to_owned();
+            let item_paths = sources.get_mut(selected_source_idx.unwrap_or(0))
+                .map(|source| std::mem::take(&mut source.3))
+                .unwrap_or_default();
+            *action = if item_paths.is_empty() {
+                ShellAction::CreatePlaylist(name)
+            } else {
+                ShellAction::CreatePlaylistWithItems { name, item_paths }
+            };
+            state.new_playlist_name.clear();
+            selected_source_idx = None;
+            new_modal_open = false;
+        }
+        if !open || dialog.should_close() {
             new_modal_open = false;
         }
     }
@@ -478,6 +488,11 @@ pub fn render_add_to_playlist_modal(
         .filter(|c| c.collection_type == "playlist")
         .cloned()
         .collect();
+
+    if tokens.skin.id == "netflix" {
+        netflix::add(ctx, state, matched_item, folder_paths, &playlists, action);
+        return;
+    }
 
     let screen_rect = ctx.content_rect();
     let modal_w = (screen_rect.width() - 40.0).clamp(340.0, 440.0);
@@ -1053,6 +1068,10 @@ fn is_video_path(path: &std::path::Path) -> bool {
 fn paint_detail_empty_cover(ui: &mut Ui, rect: Rect, tokens: &ShellTokens) {
     let radius = CornerRadius::same(14);
     ui.painter().rect_filled(rect, radius, tokens.chrome_bg);
+    if tokens.skin.id=="vlc"{
+        crate::skins::vlc::icons::draw_svg_icon(ui.painter(),rect.center(),48.,tokens.accent,"playlist-two-tone");
+        return;
+    }
     let top_tint = Rect::from_min_max(rect.min, pos2(rect.max.x, rect.center().y + 12.0));
     ui.painter().rect_filled(
         top_tint,
@@ -1073,6 +1092,16 @@ fn paint_detail_empty_cover(ui: &mut Ui, rect: Rect, tokens: &ShellTokens) {
     }
     ui.painter()
         .rect_stroke(rect, radius, Stroke::new(1.0, tokens.divider), StrokeKind::Inside);
+}
+
+fn playlist_icon(tokens:&ShellTokens,p:&egui::Painter,i:ButtonIcon,c:egui::Pos2,color:Color32){
+    if tokens.skin.id=="vlc" {
+        let name=match i{
+            ButtonIcon::Plus=>"add",ButtonIcon::Play=>"play",ButtonIcon::Shuffle=>"shuffle-right",ButtonIcon::More=>"more",ButtonIcon::Check=>"check",
+            _=>return crate::components::paint_button_icon(p,i,c,color),
+        };
+        crate::skins::vlc::icons::draw_svg_icon(p,c,20.,color,name);
+    }else{crate::components::paint_button_icon(p,i,c,color);}
 }
 
 fn paint_playlist_button(
@@ -1121,24 +1150,11 @@ fn paint_playlist_button(
             tokens.accent
         }
     } else if hovered {
-        tokens.hover_fill
+        Color32::from_white_alpha(24)
     } else {
-        Color32::TRANSPARENT
+        Color32::from_white_alpha(12)
     };
-    let stroke = if primary {
-        Stroke::NONE
-    } else {
-        Stroke::new(
-            1.0,
-            if hovered {
-                tokens.accent.gamma_multiply(0.65)
-            } else if enabled {
-                tokens.divider
-            } else {
-                tokens.divider.gamma_multiply(0.45)
-            },
-        )
-    };
+    let stroke = Stroke::NONE;
     ui.painter()
         .rect(rect, CornerRadius::same(8), fill, stroke, StrokeKind::Inside);
     if focused {
@@ -1152,7 +1168,7 @@ fn paint_playlist_button(
     let content_w = icon_w + gap + galley.size().x;
     let mut cx = rect.center().x - content_w * 0.5;
     if let Some(ico) = icon {
-        crate::components::paint_button_icon(
+        playlist_icon(tokens,
             ui.painter(),
             ico,
             pos2(cx + icon_w * 0.5, rect.center().y),
@@ -1180,6 +1196,7 @@ fn render_playlist_detail_page(
     textures: &mut LruTextureCache,
     action: &mut ShellAction,
 ) {
+    let netflix = tokens.skin.id == "netflix";
     let pl_id = &pl.id;
     let resolved = resolve_playlist_items(&pl.item_ids, items);
     let total_secs: f64 = resolved
@@ -1240,10 +1257,12 @@ fn render_playlist_detail_page(
                 || k.eq_ignore_ascii_case(&item.file_path)
         })
     };
-    let available_items: Vec<&MediaItem> = items
-        .iter()
-        .filter(|m| !m.is_missing && !already_in(m))
-        .collect();
+    // The Netflix picker builds its searchable list once when opened.
+    let available_items: Vec<&MediaItem> = if netflix {
+        Vec::new()
+    } else {
+        items.iter().filter(|m| !m.is_missing && !already_in(m)).collect()
+    };
 
     let mut header_add_rect = Rect::NOTHING;
     let mut empty_add_rect = Rect::NOTHING;
@@ -1253,57 +1272,9 @@ fn render_playlist_detail_page(
             egui::Frame::new()
                 .inner_margin(egui::Margin::symmetric(24, 18))
                 .show(ui, |ui| {
-                    let back_font = FontId::proportional(13.0);
-                    let back_galley = ui
-                        .painter()
-                        .layout_no_wrap("Playlists".to_string(), back_font.clone(), tokens.text_secondary);
-                    let back_w = 18.0 + back_galley.size().x + 8.0;
-                    let (back_r, back_resp) =
-                        ui.allocate_exact_size(vec2(back_w, 28.0), Sense::click());
-                    let back_col = if back_resp.hovered() {
-                        tokens.text_primary
-                    } else {
-                        tokens.text_secondary
-                    };
-                    if back_resp.hovered() {
-                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    if !netflix {
+                        ui.add_space(4.0);
                     }
-                    if back_resp.has_focus() {
-                        ui.painter().rect_stroke(
-                            back_r,
-                            CornerRadius::same(6),
-                            Stroke::new(2.0, tokens.accent),
-                            StrokeKind::Outside,
-                        );
-                    }
-                    let chev_c = pos2(back_r.min.x + 7.0, back_r.center().y);
-                    let chev_st = Stroke::new(1.6, back_col);
-                    ui.painter().line_segment(
-                        [pos2(chev_c.x + 2.5, chev_c.y - 4.0), pos2(chev_c.x - 2.0, chev_c.y)],
-                        chev_st,
-                    );
-                    ui.painter().line_segment(
-                        [pos2(chev_c.x - 2.0, chev_c.y), pos2(chev_c.x + 2.5, chev_c.y + 4.0)],
-                        chev_st,
-                    );
-                    let back_galley =
-                        ui.painter().layout_no_wrap("Playlists".to_string(), back_font, back_col);
-                    ui.painter().galley(
-                        pos2(back_r.min.x + 18.0, back_r.center().y - back_galley.size().y * 0.5),
-                        back_galley,
-                        back_col,
-                    );
-                    if back_resp.clicked()
-                        || (back_resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
-                    {
-                        state.selected_playlist_id = None;
-                        editing_title_id = None;
-                        add_popover_open = false;
-                        more_open = false;
-                        delete_confirm_id = None;
-                    }
-
-                    ui.add_space(14.0);
 
                     let cover_sz = 132.0;
                     let avail_hdr_w = ui.available_width();
@@ -1312,7 +1283,7 @@ fn render_playlist_detail_page(
                     let mut render_cover = |ui: &mut Ui| {
                         let (cover_rect, _) =
                             ui.allocate_exact_size(vec2(cover_sz, cover_sz), Sense::hover());
-                        if resolved.is_empty() {
+                        if !netflix && resolved.is_empty() {
                             paint_detail_empty_cover(ui, cover_rect, tokens);
                         } else {
                             let thumbs: Vec<(&str, Option<PathBuf>)> = resolved
@@ -1327,7 +1298,11 @@ fn render_playlist_detail_page(
                                 })
                                 .take(4)
                                 .collect();
-                            paint_2x2_mosaic(ui, cover_rect, &pl.name, &thumbs, textures);
+                            if netflix {
+                                netflix::paint_art(ui, cover_rect, &thumbs, textures);
+                            } else {
+                                paint_2x2_mosaic(ui, cover_rect, &pl.name, &thumbs, textures);
+                            }
                             ui.painter().rect_stroke(
                                 cover_rect,
                                 CornerRadius::same(14),
@@ -1338,21 +1313,55 @@ fn render_playlist_detail_page(
                     };
 
                     let mut render_info_col = |ui: &mut Ui| {
-                        let mut job = egui::text::LayoutJob::single_section(
-                            "PLAYLIST".to_string(),
-                            egui::text::TextFormat {
-                                font_id: FontId::proportional(11.0),
-                                color: tokens.text_secondary,
-                                extra_letter_spacing: 0.88,
-                                ..Default::default()
-                            },
-                        );
-                        job.wrap.max_rows = 1;
-                        let tag_galley = ui.painter().layout_job(job);
-                        let (tag_r, _) = ui.allocate_exact_size(tag_galley.size(), Sense::hover());
-                        ui.painter().galley(tag_r.min, tag_galley, tokens.text_secondary);
+                        if netflix {
+                            ui.spacing_mut().item_spacing.y = 5.;
+                            if netflix::back(ui) {
+                                state.selected_playlist_id = None;
+                                editing_title_id = None;
+                                add_popover_open = false;
+                                more_open = false;
+                                delete_confirm_id = None;
+                            }
+                        } else {
+                            let back_font = FontId::proportional(12.5);
+                            let (back_r, back_resp) = ui.allocate_exact_size(vec2(78.0, 22.0), Sense::click());
+                            let back_col = if back_resp.hovered() {
+                                tokens.text_primary
+                            } else {
+                                tokens.text_secondary
+                            };
+                            if back_resp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            let chev_c = pos2(back_r.min.x + 4.0, back_r.center().y);
+                            if tokens.skin.id=="vlc"{crate::skins::vlc::icons::draw_svg_icon(ui.painter(),chev_c,16.,back_col,"chevron-left");}else{
+let chev_st = Stroke::new(1.5, back_col);
+                            ui.painter().line_segment(
+                                [pos2(chev_c.x + 2.5, chev_c.y - 3.5), pos2(chev_c.x - 1.5, chev_c.y)],
+                                chev_st,
+                            );
+                            ui.painter().line_segment(
+                                [pos2(chev_c.x - 1.5, chev_c.y), pos2(chev_c.x + 2.5, chev_c.y + 3.5)],
+                                chev_st,
+                            );
+                            }
+                            let back_galley =
+                                ui.painter().layout_no_wrap("Playlists".to_string(), back_font, back_col);
+                            ui.painter().galley(
+                                pos2(back_r.min.x + 13.0, back_r.center().y - back_galley.size().y * 0.5),
+                                back_galley,
+                                back_col,
+                            );
+                            if back_resp.clicked() {
+                                state.selected_playlist_id = None;
+                                editing_title_id = None;
+                                add_popover_open = false;
+                                more_open = false;
+                                delete_confirm_id = None;
+                            }
 
-                        ui.add_space(4.0);
+                            ui.add_space(4.0);
+                        }
 
                         let is_editing = editing_title_id.as_deref() == Some(pl_id.as_str());
                         let title_w = ui.available_width().max(200.0);
@@ -1589,7 +1598,7 @@ fn render_playlist_detail_page(
                                 ui.allocate_exact_size(vec2(48.0, 48.0), Sense::hover());
                             ui.painter()
                                 .circle_filled(circ_r.center(), 24.0, tokens.soft_accent);
-                            crate::components::paint_button_icon(
+                            playlist_icon(tokens,
                                 ui.painter(),
                                 ButtonIcon::Plus,
                                 circ_r.center(),
@@ -1755,7 +1764,11 @@ fn render_playlist_detail_page(
                             .input(|i| i.any_touches());
 
                         for (row_idx, (item_id, media)) in resolved.iter().enumerate() {
-                            let title = media.map(|m| m.title.clone()).unwrap_or_else(|| {
+                            if netflix && !ui.is_rect_visible(Rect::from_min_size(ui.cursor().min, vec2(list_w, row_h))) {
+                                ui.allocate_space(vec2(list_w, row_h));
+                                continue;
+                            }
+                            let title = media.map(|m| if netflix { netflix::episode_title(m) } else { m.title.clone() }).unwrap_or_else(|| {
                                 std::path::Path::new(item_id)
                                     .file_name()
                                     .and_then(|n| n.to_str())
@@ -1842,7 +1855,7 @@ fn render_playlist_detail_page(
                                     thumb_rad,
                                     Color32::from_black_alpha(110),
                                 );
-                                crate::components::paint_button_icon(
+                                playlist_icon(tokens,
                                     ui.painter(),
                                     ButtonIcon::Play,
                                     thumb_r.center(),
@@ -1940,7 +1953,8 @@ fn render_playlist_detail_page(
                                     tokens.text_secondary
                                 };
                                 let xc = rem_slot.center();
-                                let xs = Stroke::new(1.6, x_col);
+                                if tokens.skin.id=="vlc"{crate::skins::vlc::icons::draw_svg_icon(ui.painter(),xc,16.,x_col,"close");}else{
+let xs = Stroke::new(1.6, x_col);
                                 ui.painter().line_segment(
                                     [pos2(xc.x - 4.0, xc.y - 4.0), pos2(xc.x + 4.0, xc.y + 4.0)],
                                     xs,
@@ -1949,6 +1963,7 @@ fn render_playlist_detail_page(
                                     [pos2(xc.x + 4.0, xc.y - 4.0), pos2(xc.x - 4.0, xc.y + 4.0)],
                                     xs,
                                 );
+                            }
                             }
                             if rem_resp.clicked()
                                 || (rem_resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
@@ -2052,7 +2067,9 @@ fn render_playlist_detail_page(
     }
 
     let (picker_t,_) = crate::ui_helpers::arke_cue_transition(ui, picker_open_key.with("morph"), add_popover_open, state.settings_reduce_motion);
-    if add_popover_open {
+    if add_popover_open && netflix {
+        add_popover_open = netflix::picker(ui.ctx(), pl, items, action);
+    } else if add_popover_open {
         let anchor = if add_anchor != Rect::NOTHING {
             add_anchor
         } else if header_add_rect != Rect::NOTHING {
@@ -2290,6 +2307,9 @@ fn render_playlist_detail_page(
             });
     }
 
+    if netflix && !add_popover_open {
+        netflix::clear_picker(ui.ctx(), pl_id);
+    }
     ui.ctx().data_mut(|d| {
         d.insert_temp(edit_active_key, editing_title_id);
         d.insert_temp(edit_buf_key, edit_buf);
@@ -2307,6 +2327,31 @@ mod tests {
     use super::*;
     use chrono::Utc;
     use valor_core::models::Collection;
+
+    #[test]
+    fn create_playlist_shows_name_source_and_actions_on_compact_windows() {
+        for skin in ["cnx", "netflix"] {
+            let ctx = egui::Context::default();
+            let mut state = ShellState::new();
+            let mut textures = LruTextureCache::new();
+            let tokens = ShellTokens::from_skin_id(skin);
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(420.,460.));
+            for frame in 0..4 {
+                let mut out = ctx.run_ui(egui::RawInput {screen_rect:Some(screen), ..Default::default()}, |ui| {
+                    let id = ui.scope_id().with("pl_new_modal_open");
+                    ui.data_mut(|d| d.insert_temp(id, true));
+                    render_playlists_view(ui, &mut state, &[], &tokens, &mut textures, &mut ShellAction::None);
+                });
+                out.textures_delta.clear();
+                if frame == 3 {
+                    for label in ["Create playlist", "Playlist name", "Empty playlist", "Cancel", "Create"] {
+                        assert!(out.shapes.iter().any(|s| matches!(&s.shape,egui::Shape::Text(t)
+                            if t.galley.text()==label && screen.contains(t.pos+t.galley.size()))), "{skin} {label}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn detects_video_file_extensions_for_drag_and_drop() {

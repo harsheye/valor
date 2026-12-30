@@ -12,6 +12,7 @@ pub enum RowOutcome {
     None,
     Resume { path: PathBuf, start_secs: f64 },
     RemoveSession { session_id: String, title: String },
+    OpenSource(String),
     OpenFolder { file_path: PathBuf, folder_str: String },
     MarkTrakt(TraktMarkPayload),
 }
@@ -25,8 +26,7 @@ pub fn render_history_row(
     ui: &mut Ui,
     row_rect: Rect,
     item: &HistoryItem,
-    live_temp_links: &std::collections::HashMap<String, (String, Option<i64>)>,
-    saved_torrent_links: &std::collections::HashMap<String, String>,
+    state: &crate::shell_state::ShellState,
     trakt_connected: bool,
     pending: bool,
     show_progress_col: bool,
@@ -35,10 +35,6 @@ pub fn render_history_row(
 ) -> RowOutcome {
     let pal = crate::ui_kit::palette(ui.ctx());
     let mut outcome = RowOutcome::None;
-    let pointer_in_row = ui.rect_contains_pointer(row_rect);
-    if pointer_in_row {
-        ui.painter().rect_filled(row_rect, CornerRadius::ZERO, pal.card);
-    }
     ui.painter().hline(
         row_rect.min.x..=row_rect.max.x,
         row_rect.max.y - 0.5,
@@ -55,9 +51,10 @@ pub fn render_history_row(
 
     let btn_h = 32.0 * scale;
     let act_gap = 6.0 * scale;
+    let dots_w = 32.0 * scale;
     let cross_w = 32.0 * scale;
     let now_unix = chrono::Utc::now().timestamp();
-    let resume_target = item.resolve_resume_target(live_temp_links, saved_torrent_links, now_unix);
+    let resume_target = item.resolve_resume_target(&state.live_temp_links, &state.saved_torrent_links, now_unix);
     let unavailable = resume_target.as_ref().err().copied();
     let replay = item.marked_done || item.progress >= 0.90;
     let resume_lbl = unavailable.unwrap_or(if replay { "Replay" } else { "Resume" });
@@ -68,6 +65,8 @@ pub fn render_history_row(
     let _ = show_trakt_label;
 
     let actions_w = cross_w
+        + act_gap
+        + dots_w
         + act_gap
         + resume_w
         + if trakt_connected {
@@ -105,6 +104,13 @@ pub fn render_history_row(
 
     let resume_rect = Rect::from_min_size(pos2(ax, act_y), vec2(resume_w, btn_h));
     if unavailable.is_some() {
+        crate::design_tokens::paint_dashed_border(
+            ui.painter(),
+            resume_rect.shrink(2.0),
+            4.0,
+            3.0,
+            Stroke::new(1.0, egui::Color32::from_white_alpha(64)),
+        );
         ui.painter().text(resume_rect.center(), egui::Align2::CENTER_CENTER, resume_lbl,
             egui::FontId::proportional(13. * scale), ui.visuals().weak_text_color());
     } else if resume_btn.show(ui, resume_rect, scale).clicked() {
@@ -113,7 +119,7 @@ pub fn render_history_row(
         } else {
             0.0
         };
-        let target_path = resume_target.unwrap_or_else(|_| item.file_path.clone());
+        let target_path = resume_target.clone().unwrap_or_else(|_| item.file_path.clone());
         outcome = RowOutcome::Resume {
             path: target_path,
             start_secs,
@@ -121,8 +127,49 @@ pub fn render_history_row(
     }
     ax += resume_w + act_gap;
 
+    let dots_rect = Rect::from_min_size(pos2(ax, act_y), vec2(dots_w, btn_h));
+    let dots_resp = ui
+        .interact(dots_rect, ui.scope_id().with(("dots", &item.session_id)), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("More options");
+    if dots_resp.hovered() {
+        ui.painter().rect_filled(dots_rect, CornerRadius::same((8.0 * scale).round() as u8), pal.subtle_btn_bg);
+    }
+    crate::icons::paint_asset(
+        ui.painter(),
+        Rect::from_center_size(dots_rect.center(), vec2(15.0 * scale, 15.0 * scale)),
+        "dots-three",
+        if dots_resp.hovered() { pal.text } else { pal.text_2 },
+    );
+    egui::Popup::menu(&dots_resp).width(210.0).frame(crate::more::frame()).show(|menu| {
+        if let Ok(ref target_path) = resume_target {
+            if super::netflix::menu_item(menu, "play", resume_lbl, false) {
+                let start_secs = if !replay { item.paused_at_secs as f64 } else { 0.0 };
+                outcome = RowOutcome::Resume { path: target_path.clone(), start_secs };
+                menu.close();
+            }
+        }
+        if !item.parent_folder_str.is_empty()
+            && super::netflix::menu_item(menu, "folder-open", "Open file location", false)
+        {
+            outcome = RowOutcome::OpenFolder {
+                file_path: item.file_path.clone(),
+                folder_str: item.parent_folder_str.clone(),
+            };
+            menu.close();
+        }
+        if super::netflix::menu_item(menu, "trash", "Remove from history", false) {
+            outcome = RowOutcome::RemoveSession {
+                session_id: item.session_id.clone(),
+                title: item.title.clone(),
+            };
+            menu.close();
+        }
+    });
+    ax += dots_w + act_gap;
+
     let cross_rect = Rect::from_min_size(pos2(ax, act_y), vec2(cross_w, btn_h));
-    if IconButton::show_cross(ui, cross_rect, pointer_in_row, scale, "Remove from history").clicked()
+    if IconButton::show_cross(ui, cross_rect, true, scale, "Remove from history").clicked()
     {
         outcome = RowOutcome::RemoveSession {
             session_id: item.session_id.clone(),
@@ -130,8 +177,8 @@ pub fn render_history_row(
         };
     }
 
-    let prog_w = if show_progress_col { 150.0 * scale } else { 0.0 };
-    let text_right = if show_progress_col {
+    let prog_w = if show_progress_col && item.duration_secs > 0 { 150.0 * scale } else { 0.0 };
+    let text_right = if show_progress_col && item.duration_secs > 0 {
         let prog_x = (actions_x - col_gap - prog_w).max(inner.min.x + 120.0 * scale);
         let prog_bar_h = 6.0 * scale;
         let prog_bar_rect = Rect::from_min_size(
@@ -177,7 +224,7 @@ pub fn render_history_row(
         g
     });
     let plays_str = if item.plays > 1 {
-        Some(format!("×{}", item.plays))
+        Some(format!("{} sessions", item.plays))
     } else {
         None
     };
@@ -277,11 +324,11 @@ pub fn render_history_row(
     let mut cx = inner.min.x;
     let chip_max_x = inner.min.x + text_w;
 
-    let watched_text = format!(
+    let watched_text = if item.duration_secs == 0 { format!("Watched {}", format_duration_short(item.watched_secs)) } else { format!(
         "Watched {} of {}",
         format_duration_short(item.watched_secs),
         format_duration_short(item.duration_secs),
-    );
+    ) };
     let paused_text = format!("Paused at {}", format_duration_short(item.paused_at_secs));
     let info_text = if item.progress >= 0.90 {
         Some("Completed".to_string())
@@ -298,6 +345,10 @@ pub fn render_history_row(
         (watched_text, pal.text_2),
         (paused_text, pal.text),
     ];
+    if let Some(t) = state.media_telemetry.get(&item.fingerprint) {
+        let unit = if t.skips_used == 1 { "skip" } else { "skips" };
+        chips.insert(1, (format!("{} {unit}", t.skips_used), pal.text_2));
+    }
     if let Some(extra) = info_text {
         chips.push((extra, pal.text_3));
     }
@@ -333,7 +384,12 @@ pub fn render_history_row(
 
     y += line2_h + 10.0 * scale;
 
-    if !item.parent_folder_str.is_empty() {
+    if item.parent_folder_str.is_empty() {
+        if let Some(url) = super::source_links(ui, state, item, Rect::from_min_size(pos2(inner.left(), y),
+            vec2(inner.width(), 20. * scale)), pal.accent) {
+            outcome = RowOutcome::OpenSource(url);
+        }
+    } else {
         let line3_h = 20.0 * scale;
         let g_path = elide_right(
             ui.ctx(),

@@ -206,6 +206,8 @@ struct PlayerCore {
     last_tracks: Instant,
     last_meter_miss: Option<Instant>,
     last_picture: (i32, i32, i32, i32, i32, i32, bool, i32),
+    last_eq_bands: [f32; 10],
+    last_audio_effects: valor_core::settings::AudioEffectsSettings,
     dovi_filter_applied: bool,
     preferred_audio_lang: String,
     preferred_sub_lang: String,
@@ -364,8 +366,22 @@ impl PlayerService {
             let _ = init.set_option("subs-fallback", "yes");
             let _ = init.set_option("subs-with-matching-audio", "yes");
             let _ = init.set_option("sub-visibility", "yes");
-            let _ = init.set_option("embeddedfonts", "yes");
+            let _ = init.set_option("embeddedfonts", "no");
             let _ = init.set_option("sub-font-provider", "auto");
+            // Strip all format-embedded ASS/SSA styling, sizes, colors, and
+            // coordinates so player subtitle settings always win.
+            let _ = init.set_option("sub-ass-override", "strip");
+            // Anchor subtitle size and aspect to the window rather than the video
+            // so Fit, Fill (panscan), Zoom, and Stretch (keepaspect=no) never
+            // resize, shift, or distort subtitles.
+            let _ = init.set_option("sub-ass-scale-with-window", "yes");
+            let _ = init.set_option("sub-scale-with-window", "yes");
+            let _ = init.set_option("sub-scale-by-window", "yes");
+            let _ = init.set_option("sub-ass-use-video-data", "none");
+            let _ = init.set_option("blend-subtitles", "no");
+            let _ = init.set_option("stretch-dvd-subs", "no");
+            let _ = init.set_option("stretch-image-subs-to-screen", "no");
+            let _ = init.set_option("image-subs-video-resolution", "no");
             let _ = init.set_option("sub-ass-force-margins", "yes");
             let _ = init.set_option("sub-use-margins", "yes");
             // Drive vertical lift with sub-pos (works for SRT, ASS, and bitmap/PGS
@@ -376,8 +392,8 @@ impl PlayerService {
             let _ = init.set_option("video-sync", "audio");
             let _ = init.set_option("cache", "yes");
             let _ = init.set_option("cache-secs", 120.0_f64);
-            let _ = init.set_option("cache-pause", "yes");
-            let _ = init.set_option("cache-pause-initial", "yes");
+            let _ = init.set_option("cache-pause", "no");
+            let _ = init.set_option("cache-pause-initial", "no");
             let _ = init.set_option("cache-pause-wait", 0.5_f64);
             // The rolling cache lives upstream. Avoid mpv's unbounded second copy.
             let _ = init.set_option("cache-on-disk", "no");
@@ -459,6 +475,8 @@ impl PlayerService {
             last_tracks: Instant::now(),
             last_meter_miss: None,
             last_picture: (0, 0, 0, 0, 0, 0, true, 0),
+            last_eq_bands: [0.; 10],
+            last_audio_effects: valor_core::settings::AudioEffectsSettings::default(),
             dovi_filter_applied: false,
             preferred_audio_lang: "eng".to_string(),
             preferred_sub_lang: "eng".to_string(),
@@ -982,6 +1000,23 @@ impl PlayerService {
         }
         let snap = core.snapshot.read();
         (snap.audio_devices.clone(), snap.audio_device.clone())
+    }
+
+    pub fn video_tracks(&self) -> Vec<crate::PlayerTrack> {
+        self.core.lock().mpv().map(|mpv| read_tracks(mpv, true)).unwrap_or_default()
+    }
+
+    pub fn select_video_track(&self, id: i64) -> Result<(), String> {
+        self.core.lock().mpv()?.set_property("vid", id).map_err(|e| e.to_string())
+    }
+
+    pub fn set_deinterlace(&self, enabled: bool) -> Result<(), String> {
+        self.core.lock().mpv()?.set_property("deinterlace", enabled).map_err(|e| e.to_string())
+    }
+
+    pub fn record_stream(&self, path: Option<&std::path::Path>) -> Result<(), String> {
+        let path = path.unwrap_or_else(|| std::path::Path::new("")).to_string_lossy();
+        self.core.lock().mpv()?.set_property("stream-record", path.as_ref()).map_err(|e| e.to_string())
     }
 
     pub fn save_video_thumbnail(&self, path: &std::path::Path) -> Result<(), String> {
@@ -1625,13 +1660,50 @@ impl PlayerCore {
                 self.snapshot.write().zoom_to_fill = panscan > 0.5;
             }
             PlayerCommand::SetEqualizer { token, bands_db } if token == active_token => {
+                self.last_eq_bands = bands_db;
+                let preamp_db = self.last_audio_effects.preamp_db;
                 if let Ok(mpv) = self.mpv() {
                     let _ = mpv.command("af", &["remove", "@eq"]);
-                    let parts = crate::audio_graph::equalizer_filters(bands_db);
+                    let parts = crate::audio_graph::equalizer_filters_with_preamp(preamp_db, bands_db);
                     if !parts.is_empty() {
                         let chain = format!("@eq:lavfi=[{}]", parts.join(","));
                         let _ = mpv.command("af", &["add", &chain]);
                     }
+                }
+            }
+            PlayerCommand::SetAudioEffects { token, effects } if token == active_token => {
+                self.last_audio_effects = effects.clone();
+                let bands_db = self.last_eq_bands;
+                if let Ok(mpv) = self.mpv() {
+                    let _ = mpv.command("af", &["remove", "@eq"]);
+                    let eq_parts =
+                        crate::audio_graph::equalizer_filters_with_preamp(effects.preamp_db, bands_db);
+                    if !eq_parts.is_empty() {
+                        let chain = format!("@eq:lavfi=[{}]", eq_parts.join(","));
+                        let _ = mpv.command("af", &["add", &chain]);
+                    }
+                    let _ = mpv.command("af", &["remove", "@fx"]);
+                    let fx_parts = crate::audio_graph::audio_effects_filters(&effects);
+                    if !fx_parts.is_empty() {
+                        let chain = format!("@fx:lavfi=[{}]", fx_parts.join(","));
+                        let _ = mpv.command("af", &["add", &chain]);
+                    }
+                }
+            }
+            PlayerCommand::SetVideoEffects { token, effects } if token == active_token => {
+                if let Ok(mpv) = self.mpv() {
+                    let _ = mpv.set_property("deband-range", effects.deband_range.clamp(1., 64.) as f64);
+                    let _ = mpv.command("vf", &["remove", "@vfx"]);
+                    let parts = crate::audio_graph::video_effects_filters(&effects);
+                    if !parts.is_empty() {
+                        let chain = format!("@vfx:lavfi=[{}]", parts.join(","));
+                        let _ = mpv.command("vf", &["add", &chain]);
+                    }
+                }
+            }
+            PlayerCommand::SetPlayDirection { token, backward } if token == active_token => {
+                if let Ok(mpv) = self.mpv() {
+                    let _ = mpv.set_property("play-direction", if backward { "backward" } else { "forward" });
                 }
             }
             PlayerCommand::SetHdrToneMapping {
@@ -1873,6 +1945,9 @@ impl PlayerCore {
             | PlayerCommand::SetSubtitleAppearance { .. }
             | PlayerCommand::SetViewingOptions { .. }
             | PlayerCommand::SetEqualizer { .. }
+            | PlayerCommand::SetAudioEffects { .. }
+            | PlayerCommand::SetVideoEffects { .. }
+            | PlayerCommand::SetPlayDirection { .. }
             | PlayerCommand::SetHdrToneMapping { .. }
             | PlayerCommand::SetCrop { .. }
             | PlayerCommand::SetAudioDownmix { .. }
@@ -1900,11 +1975,6 @@ impl PlayerCore {
         self.pending_seek_secs = 0.;
         if let Some(cache) = &self.remote.disk {
             cache.finish_resume();
-        }
-        if std::mem::take(&mut self.remote.paused_for_resume) {
-            if let Some(mpv) = self.mpv.as_mut() {
-                let _ = mpv.set_property("pause", false);
-            }
         }
     }
 
@@ -2083,10 +2153,10 @@ impl PlayerCore {
             self.remote.detach_disk();
             let config = *self.network_cache.read();
             if !self.server_started_stream {
-                self.remote.disk = crate::disk_cache::Session::start_with_resume(
+                self.remote.disk = crate::disk_cache::Session::start_at(
                     &path.to_string_lossy(),
                     config,
-                    target_secs > 0.0,
+                    target_secs,
                 );
             }
             configure_stream_buffer(mpv, config, &mut self.remote, &path);
@@ -2436,11 +2506,12 @@ impl PlayerCore {
             self.retire_standby();
             self.active_path = None;
             self.remote.disk = None;
-            *self.snapshot.write() = PlayerSnapshot {
-                state: PlaybackState::Finished,
-                token,
-                ..PlayerSnapshot::default()
-            };
+            {
+                let mut ended = self.snapshot.write();
+                ended.state = PlaybackState::Finished;
+                ended.token = token;
+                ended.position_secs = ended.duration_secs;
+            }
             let _ = self.event_tx.send(PlayerEvent::EndOfQueue { token });
         }
         Ok(())
@@ -2579,11 +2650,9 @@ impl PlayerCore {
                     self.remote.ready();
                     let restore=self.remote.restore.take();
                     let paused = restore.is_some_and(|v| v.0);
-                    let waiting_for_resume = self.pending_seek_secs > 0. && !paused;
-                    self.remote.paused_for_resume = waiting_for_resume;
                     if let Some(mpv) = self.mpv.as_mut() {
                         if let Some((_,speed))=restore {let _=mpv.set_property("speed",speed);}
-                        if let Err(error) = mpv.set_property("pause", paused || waiting_for_resume) {
+                        if let Err(error) = mpv.set_property("pause", paused) {
                             let _ = self.event_tx.send(PlayerEvent::Fatal(format!(
                                 "Could not start playback: {error}"
                             )));
@@ -2614,8 +2683,6 @@ impl PlayerCore {
                         let mut snapshot = self.snapshot.write();
                         snapshot.state = if paused {
                             PlaybackState::Paused
-                        } else if waiting_for_resume {
-                            PlaybackState::Buffering
                         } else {
                             PlaybackState::Playing
                         };
@@ -2800,7 +2867,7 @@ impl PlayerCore {
                             let snap = self.snapshot.read();
                             (snap.state, snap.seek_in_progress, snap.position_secs)
                         };
-                        cache.observe_playback(state, seeking, pos);
+                        cache.observe_playback(state, seeking, pos, playback_byte);
                         cache.protect_playhead(playback_byte);
                     }
                     let disk = self.remote.disk.as_ref().map(|cache| cache.timeline(duration)).unwrap_or_default();
@@ -2911,9 +2978,6 @@ impl PlayerCore {
                             *self.seek_guard.lock() = Some((self.token, target, Instant::now()));
                         }
                         self.pending_seek_secs = 0.;
-                        if std::mem::take(&mut self.remote.paused_for_resume) {
-                            let _ = mpv.set_property("pause", false);
-                        }
                     }
                 }
                 if !skip_running {
@@ -3011,18 +3075,10 @@ impl PlayerCore {
                     self.snapshot.write().audio_peak = peak.unwrap_or_default();
                 }
                 if let Ok(paused) = mpv.get_property::<bool>("pause") {
-                    // Resume gate: while mpv pre-buffers into cache-pause
-                    // (initial fill or after a seek/quality restart) the
-                    // UI must stay Buffering and the previous frame stays
-                    // frozen on screen; flipping to Playing here made the
-                    // player flash the old frame then stutter in. User
-                    // presses Play (pause=false) only after the buffer
-                    // window is satisfied (cache-pause-wait), at which
-                    // point paused-for-cache clears and we go Playing.
                     let cache_paused = mpv.get_property::<bool>("paused-for-cache").unwrap_or(false);
                     // mpv reports progress toward its active cache-pause threshold,
                     // including changes to the wait target during recovery.
-                    let filling = cache_paused && !paused && !self.remote.paused_for_resume
+                    let filling = cache_paused && !paused
                         && !mpv.get_property::<bool>("seeking").unwrap_or(true);
                     let percent = if filling && mpv.get_property::<f64>("demuxer-cache-duration")
                         .is_ok_and(|secs| secs.is_finite() && secs >= 0.) {
@@ -3032,9 +3088,7 @@ impl PlayerCore {
                     let mut snap = self.snapshot.write();
                     snap.cache_pause = (filling && !snap.seek_in_progress && !snap.retry_in_progress)
                         .then(|| (snap.cache_pause.map_or_else(Instant::now, |p| p.0), percent));
-                    if self.remote.paused_for_resume {
-                        snap.state = PlaybackState::Buffering;
-                    } else if snap.state == PlaybackState::Playing && (paused || cache_paused) {
+                    if snap.state == PlaybackState::Playing && (paused || cache_paused) {
                         snap.state = if cache_paused { PlaybackState::Buffering } else { PlaybackState::Paused };
                     } else if !paused && !cache_paused
                         && (snap.state == PlaybackState::Paused
@@ -3044,7 +3098,7 @@ impl PlayerCore {
                     }
                 }
                 if self.last_tracks.elapsed().as_millis() >= 250 {
-                    let mut tracks = read_tracks(mpv);
+                    let mut tracks = read_tracks(mpv, false);
                     // Explicit user picks (this item) beat the one-shot
                     // auto-resolve below: applying them here keeps the
                     // snapshot truthful and stops the auto path from
@@ -3354,7 +3408,7 @@ fn meter_peak(mpv: &Mpv) -> Option<f32> {
     db.is_finite().then(|| 10_f32.powf(db.min(0.) / 20.))
 }
 
-fn read_tracks(mpv: &Mpv) -> Vec<crate::PlayerTrack> {
+fn read_tracks(mpv: &Mpv, video_only: bool) -> Vec<crate::PlayerTrack> {
     let Ok(name) = CString::new("track-list") else {
         return Vec::new();
     };
@@ -3421,7 +3475,7 @@ fn read_tracks(mpv: &Mpv) -> Vec<crate::PlayerTrack> {
                                 _ => {}
                             }
                         }
-                        matches!(track.kind.as_str(), "audio" | "sub").then_some(track)
+                        (if video_only {track.kind=="video"} else {matches!(track.kind.as_str(),"audio"|"sub")}).then_some(track)
                     })
                     .collect()
             }
@@ -4635,13 +4689,13 @@ fn configure_stream_buffer(mpv: &Mpv, config: NetworkCache, remote: &mut crate::
     remote.zip_buffer = zip.then(|| {
         // Avoid filling the whole buffer before the first bookmark lookup, and
         // start playback as soon as buffered frames arrive.
-        let _ = mpv.set_property("cache-pause-initial", "yes");
+        let _ = mpv.set_property("cache-pause-initial", "no");
         let window = 6;
         configure_zip_buffer(mpv, config, window);
         (config, window)
     });
     if !zip {
-        let _ = mpv.set_property("cache-pause-initial", "yes");
+        let _ = mpv.set_property("cache-pause-initial", "no");
     }
 }
 
@@ -4692,10 +4746,10 @@ fn load_path(
     let is_remote = is_remote_stream_path(&path);
     remote.detach_disk();
     if is_remote {
-        remote.disk = crate::disk_cache::Session::start_with_resume(
+        remote.disk = crate::disk_cache::Session::start_at(
             &path.to_string_lossy(),
             config,
-            resume_secs > 0.0,
+            resume_secs,
         );
         configure_stream_buffer(mpv, config, remote, &path);
     } else {
@@ -5161,6 +5215,62 @@ mod tests {
         }).unwrap();
         assert_eq!(position(&core), 80.);
         assert_eq!(super::sub_pos_from_margin_y(0), 100.);
+    }
+
+    #[test]
+    fn subtitle_settings_override_formats_and_stay_independent_of_video_scaling() {
+        let player = super::PlayerService::spawn(None);
+        let mut core = player.core.lock();
+        let token = core.snapshot.read().token;
+        {
+            let mpv = core.mpv.as_ref().unwrap();
+            assert_eq!(mpv.get_property::<String>("sub-ass-override").unwrap(), "strip");
+            assert!(!mpv.get_property::<bool>("embeddedfonts").unwrap());
+            assert!(mpv.get_property::<bool>("sub-ass-scale-with-window").unwrap());
+            assert!(mpv.get_property::<bool>("sub-scale-with-window").unwrap());
+            assert!(mpv.get_property::<bool>("sub-scale-by-window").unwrap());
+            assert_eq!(mpv.get_property::<String>("sub-ass-use-video-data").unwrap(), "none");
+            assert_eq!(mpv.get_property::<String>("blend-subtitles").unwrap(), "no");
+            assert!(!mpv.get_property::<bool>("stretch-dvd-subs").unwrap());
+            assert!(!mpv.get_property::<bool>("stretch-image-subs-to-screen").unwrap());
+            assert!(mpv.get_property::<bool>("sub-use-margins").unwrap());
+            assert!(mpv.get_property::<bool>("sub-ass-force-margins").unwrap());
+        }
+
+        core.handle_command(super::PlayerCommand::SetSubtitleAppearance {
+            token,
+            scale: 1.35,
+            pos: 78,
+            color: "#FFF5D547".into(),
+            bold: true,
+            box_bg: true,
+        })
+        .unwrap();
+
+        // Switch through Stretch, Fit, and Fill; subtitle appearance & window anchoring must not change.
+        for (keep, panscan, zoom) in [(false, 0.0, 0.0), (true, 0.0, 0.0), (true, 1.0, 0.0)] {
+            core.handle_command(super::PlayerCommand::SetKeepAspect { token, keep })
+                .unwrap();
+            core.handle_command(super::PlayerCommand::SetViewingOptions {
+                token,
+                aspect: "auto".into(),
+                zoom,
+                panscan,
+                rotate: 0,
+                hflip: false,
+                vflip: false,
+                ab_a: None,
+                ab_b: None,
+            })
+            .unwrap();
+            let mpv = core.mpv.as_ref().unwrap();
+            assert!((mpv.get_property::<f64>("sub-scale").unwrap() - 1.35).abs() < 1e-5);
+            assert_eq!(mpv.get_property::<f64>("sub-pos").unwrap(), 78.0);
+            assert_eq!(mpv.get_property::<String>("sub-color").unwrap(), "#FFF5D547");
+            assert_eq!(mpv.get_property::<String>("sub-ass-override").unwrap(), "strip");
+            assert!(mpv.get_property::<bool>("sub-ass-scale-with-window").unwrap());
+            assert_eq!(mpv.get_property::<String>("sub-ass-use-video-data").unwrap(), "none");
+        }
     }
 
     #[test]

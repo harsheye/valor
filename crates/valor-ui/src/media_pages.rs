@@ -623,12 +623,6 @@ fn media_menu(
                 selected = Some(ShellAction::OpenInExplorer(file_path.into()));
             }
             if manage {
-                if entry(ui, "pencil-simple", "Rename…") {
-                    selected = Some(ShellAction::RenameFile(file_path.into()));
-                }
-                if entry(ui, "folder-open", "Move to…") {
-                    selected = Some(ShellAction::MoveFile(file_path.into()));
-                }
                 separator(ui);
                 let danger = Color32::from_rgb(255, 112, 116);
                 if crate::ui_kit::menu_action(
@@ -732,7 +726,7 @@ fn dots_menu_fits_and_requests_trash_confirmation() {
         screen.contains(trash) && screen.contains(labels["Example"]),
         "{labels:?}"
     );
-    assert!(labels["Play in Valor"].y < labels["Rename…"].y && labels["Rename…"].y < trash.y);
+    assert!(labels["Play in Valor"].y < trash.y);
     frame(Some((trash, true)));
     assert!(matches!(frame(Some((trash, false))).0, ShellAction::DeleteFile(p) if p == path));
 }
@@ -1674,6 +1668,7 @@ fn render_movie_grid(
                                 card_rect,
                                 poster_h,
                                 tiles,
+                                true,
                                 movie,
                                 state,
                                 tokens,
@@ -1927,6 +1922,7 @@ fn render_series_grid(
                                 card_rect,
                                 card_h,
                                 tiles,
+                                true,
                                 item,
                                 positions,
                                 state,
@@ -1937,37 +1933,13 @@ fn render_series_grid(
                             continue;
                         }
                         ui.allocate_ui_with_layout(Vec2::new(card_w, row_pitch - 10.0), Layout::top_down(Align::Min), |ui| {
-                let (surface, response) = ui.allocate_exact_size(
-                    Vec2::new(card_w, card_h + 64.), Sense::click());
-                let rect = Rect::from_min_size(surface.min, Vec2::new(card_w, card_h));
-                let hovered = ui.rect_contains_pointer(surface);
-                ui.painter().rect_filled(surface, 10, if hovered { tokens.hover_fill } else { tokens.card_fill });
+                            let (surface, response) = ui.allocate_exact_size(
+                                Vec2::new(card_w, card_h + 64.), Sense::click());
+                            let rect = Rect::from_min_size(surface.min, Vec2::new(card_w, card_h));
                             if response.hovered() {
                                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                             }
                             if let Some(ep) = item.next_episode_item.as_ref().or_else(|| item.episodes.first()) {
-                                if state.settings.skin_id.eq_ignore_ascii_case("netflix"){
-                                    if !ep.is_missing { attach_media_context_menu(&response,&ep.file_path,&ep.fingerprint,&mut state.selected_media_info,_action); }
-                                    if crate::showcase::resume(
-                                        ui,
-                                        state,
-                                        textures,
-                                        crate::showcase::Entry(
-                                            ep,
-                                            Some(&item.series_key),
-                                            &item.title,
-                                            positions.get(&ep.fingerprint).filter(|p| !p.completed).map_or(0., |p| p.position_secs),
-                                            ep.duration,
-                                        ),
-                                        rect,
-                                        &response,
-                                        _action,
-                                    ){
-                                        state.selected_series=Some(item.series_key.clone());
-                                        state.selected_series_season=None;
-                                    }
-                                    return;
-                                }
                                 attach_media_context_menu(
                                     &response,
                                     &ep.file_path,
@@ -1987,8 +1959,8 @@ fn render_series_grid(
                             let frames = std::iter::once(item.primary_fingerprint.as_str())
                                 .chain(item.episodes.iter().map(|e| e.fingerprint.as_str()));
                             let (texture, pending) = tile_art(ui, textures, tmdb_poster.as_ref(), frames);
+                            let tile_radius = CornerRadius::same(4);
                             if let Some(texture) = texture.as_ref() {
-                                let tile_radius = CornerRadius::same(4);
                                 ui.painter().rect_filled(rect, tile_radius, tokens.content_surface);
                                 crate::design_tokens::paint_cover_image(ui, texture, rect, tile_radius);
                                 if item.progress > 0.0 {
@@ -1996,6 +1968,18 @@ fn render_series_grid(
                                 }
                             } else {
                                 tile_placeholder(ui, rect, pending, state.settings_reduce_motion);
+                            }
+                            if !pending {
+                                ui.painter().rect_stroke(
+                                    rect,
+                                    tile_radius,
+                                    Stroke::new(1.0, if response.hovered() { tokens.accent } else { tokens.divider }),
+                                    StrokeKind::Inside,
+                                );
+                                if response.hovered() {
+                                    ui.painter().circle_filled(rect.center(), 22., tokens.accent);
+                                    paint_play_triangle(ui.painter(), rect.center(), 7.5, crate::ui_kit::contrast_on_accent(tokens.accent));
+                                }
                             }
                             paint_tile_media_icons(
                                 ui.painter(),
@@ -2005,41 +1989,90 @@ fn render_series_grid(
                                 card_is_remote(&item.primary_file_path),
                             );
 
-                if response.clicked() {
-                    state.selected_series = Some(item.series_key.clone());
-                    state.selected_series_season = None;
-                }
-                ui.painter().rect_stroke(surface, 10, Stroke::new(1.,
-                    if hovered { tokens.accent } else { tokens.divider }), StrokeKind::Inside);
-                let origin = rect.left_bottom() + Vec2::new(12., 18.);
-                let font = FontId::proportional(14.);
-                let title = truncate_text(ui, &item.title, font.clone(), (card_w - 60.).max(1.));
-                ui.painter().text(origin, Align2::LEFT_CENTER, title, font, tokens.text_primary);
-                let menu = Rect::from_min_size(rect.right_bottom() + Vec2::new(-42., 6.), Vec2::new(38., 26.));
-                ui.scope_builder(egui::UiBuilder::new().max_rect(menu), |ui| {
-                                    ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
-                                    ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::NONE;
-                                    let (_, resp)=ui.allocate_exact_size(menu.size(),Sense::click());
-                                    crate::icons::paint_asset(ui.painter(),menu.shrink2(Vec2::new(9.,3.)),"dots-three",tokens.text_primary);
-                                    egui::Popup::menu(&resp).gap(7.).frame(crate::more::frame()).show(|ui|{
-                                        crate::more::begin(ui,224.,36.);
-                                        if crate::more::row(ui,"fix-match","Fix match…"){
-                                            *_action=ShellAction::ChangeTmdb(item.primary_fingerprint.clone());
-                                            ui.close();
-                                        }
-                                    });
-                                });
-                            let tmdb_info = state.tmdb_info_for(&item.series_key);
-                            let sub_text = if let Some(info) = tmdb_info {
-                                let missing = (info.total_episodes as usize).saturating_sub(item.episode_count);
-                                if missing > 0 {
-                                    format!(
-                                        "{} episodes · {} missing",
-                                        item.episode_count, missing
-                                    )
+                            if response.clicked() {
+                                state.selected_series = Some(item.series_key.clone());
+                                state.selected_series_season = None;
+                            }
+
+                            let title_y = rect.bottom() + 6.0;
+                            let dots_rect = Rect::from_min_size(
+                                egui::pos2(surface.max.x - 26.0, title_y - 1.0),
+                                Vec2::new(26.0, 20.0),
+                            );
+                            let fav_key = &item.primary_fingerprint;
+                            let is_fav = !fav_key.is_empty() && state.favourites.contains(fav_key);
+                            let fav_rect = Rect::from_min_size(
+                                egui::pos2(dots_rect.min.x - 24.0, title_y - 1.0),
+                                Vec2::new(22.0, 20.0),
+                            );
+                            let f_resp = ui
+                                .interact(
+                                    fav_rect,
+                                    ui.scope_id().with(("series_fav", &item.series_key)),
+                                    Sense::click(),
+                                )
+                                .on_hover_text(if is_fav { "Remove from Favourites" } else { "Add to Favourites" });
+                            if f_resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            crate::icons::paint_asset(
+                                ui.painter(),
+                                Rect::from_center_size(fav_rect.center(), Vec2::splat(18.)),
+                                crate::icons::love_icon(is_fav, f_resp.hovered(), f_resp.is_pointer_button_down_on()),
+                                if is_fav {
+                                    tokens.accent
+                                } else if f_resp.hovered() || response.hovered() {
+                                    tokens.text_primary
                                 } else {
-                                    format!("{} episodes · Complete", item.episode_count)
+                                    tokens.text_muted
+                                },
+                            );
+                            if f_resp.clicked() && !fav_key.is_empty() {
+                                *_action = ShellAction::ToggleFavourite(fav_key.clone());
+                            }
+
+                            let d_resp = ui
+                                .interact(
+                                    dots_rect,
+                                    ui.scope_id().with(("series_dots", &item.series_key)),
+                                    Sense::click(),
+                                )
+                                .on_hover_text("More options");
+                            if d_resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            let active = d_resp.hovered() || d_resp.has_focus() || egui::Popup::menu(&d_resp).is_open();
+                            crate::icons::paint_asset(
+                                ui.painter(),
+                                Rect::from_center_size(dots_rect.center(), Vec2::splat(18.)),
+                                "more-horizontal",
+                                if active { tokens.text_primary } else { tokens.text_secondary },
+                            );
+                            egui::Popup::menu(&d_resp).gap(7.).frame(crate::more::frame()).show(|ui| {
+                                crate::more::begin(ui, 224., 36.);
+                                if crate::more::row(ui, "fix-match", "Fix match…") {
+                                    *_action = ShellAction::ChangeTmdb(item.primary_fingerprint.clone());
+                                    ui.close();
                                 }
+                            });
+
+                            let font = FontId::proportional(13.);
+                            let title = truncate_text(ui, &item.title, font.clone(), (card_w - 56.).max(1.));
+                            ui.painter().text(
+                                egui::pos2(surface.min.x, title_y + 9.0),
+                                Align2::LEFT_CENTER,
+                                title,
+                                font,
+                                if response.hovered() { tokens.accent } else { tokens.text_primary },
+                            );
+
+                            let tmdb_info = state.tmdb_info_for(&item.series_key);
+                            let ep_text = if tmdb_info.is_some() {
+                                format!(
+                                    "{} episode{}",
+                                    item.episode_count,
+                                    if item.episode_count == 1 { "" } else { "s" }
+                                )
                             } else {
                                 format!(
                                     "{} season{}, {} episode{}",
@@ -2049,9 +2082,30 @@ fn render_series_grid(
                                     if item.episode_count == 1 { "" } else { "s" }
                                 )
                             };
-                let font = FontId::proportional(12.);
-                let meta = truncate_text(ui, &sub_text, font.clone(), (card_w - 24.).max(1.));
-                ui.painter().text(origin + Vec2::new(0., 23.), Align2::LEFT_CENTER, meta, font, tokens.text_secondary);
+                            let meta_font = FontId::proportional(11.5);
+                            let meta = truncate_text(ui, &ep_text, meta_font.clone(), card_w.max(1.));
+                            ui.painter().text(
+                                egui::pos2(surface.min.x, title_y + 22.0),
+                                Align2::LEFT_TOP,
+                                meta,
+                                meta_font,
+                                tokens.text_muted,
+                            );
+                            if let Some(info) = tmdb_info {
+                                let missing = (info.total_episodes as usize).saturating_sub(item.episode_count);
+                                let (status_txt, status_col) = if missing > 0 {
+                                    (format!("{missing} missing"), tokens.accent)
+                                } else {
+                                    ("Complete".to_string(), tokens.success)
+                                };
+                                ui.painter().text(
+                                    egui::pos2(surface.min.x, title_y + 37.0),
+                                    Align2::LEFT_TOP,
+                                    status_txt,
+                                    FontId::proportional(11.0),
+                                    status_col,
+                                );
+                            }
                         });
                     }
                 });
@@ -2194,26 +2248,44 @@ pub fn render_library(
             }
             let start = positions.get(&movie.fingerprint).filter(|p|!p.completed).map_or(0.,|p|p.position_secs);
             let mut file_info = None;
+            if state.settings.skin_id == "vlc" {
+                let label = match state.library_tab {
+                    LibraryTab::Videos => "All videos",
+                    LibraryTab::Series => "All series",
+                    _ => "All movies",
+                };
+                if crate::shell::vlc::page_back(ui, label) {
+                    ui.ctx().data_mut(|d| d.remove::<String>(id));
+                }
+            }
             crate::ui_helpers::slim_vscroll(ui,"movie_feature",|ui|{
                 let info = state.tmdb_library_details.get(&movie.fingerprint);
-                let tex = crate::showcase::art(ui,state,textures,&movie.fingerprint,None,true);
-                crate::showcase::ambient(ui,tex.as_ref(),false);
+                let cinematic = state.settings.skin_id == "vlc";
+                let tex = crate::showcase::art(ui,state,textures,&movie.fingerprint,None,!cinematic);
+                if cinematic {
+                    if let Some(tex) = &tex {
+                        crate::netflix_library::paint_full_bleed_hero_bg(ui,tex,ui.cursor().top());
+                    }
+                } else { crate::showcase::ambient(ui,tex.as_ref(),false); }
                 let width = ui.available_width() - 24.;
                 let poster = (width * 0.28).clamp(100., 290.);
                 ui.add_space(8.);
                 ui.horizontal_top(|ui| {
+                    if !cinematic {
                     let (r,_) = ui.allocate_exact_size(Vec2::new(poster,poster*1.5),Sense::hover());
                     ui.painter().rect_filled(r,14,tokens.field_fill);
                     if let Some(t) = tex { crate::design_tokens::paint_cover_image(ui,&t,r,CornerRadius::same(14)); }
-                    ui.add_space(18.);
+                    }
+                    ui.add_space(if cinematic { width * 0.04 } else { 18. });
                     ui.vertical(|ui| {
-                        ui.set_width((width-poster-36.).max(120.));
+                        ui.set_width(if cinematic { (width * 0.86).min(620.) } else { (width-poster-36.).max(120.) });
+                        if cinematic { ui.add_space((ui.ctx().content_rect().height()*0.23).clamp(42.,240.)); }
                         let back_label = match state.library_tab {
                             LibraryTab::Videos => "← All videos",
                             LibraryTab::Series => "← All series",
                             _ => "← All movies",
                         };
-                        if detail_back(ui, back_label) || (!state.in_settings() && !ui.ctx().egui_wants_keyboard_input()
+                        if (!cinematic && detail_back(ui, back_label)) || (!state.in_settings() && !ui.ctx().egui_wants_keyboard_input()
                             && ui.input(|i| i.key_pressed(egui::Key::Escape))) {
                             ui.ctx().data_mut(|d| d.remove::<String>(id));
                         }
@@ -2243,18 +2315,49 @@ pub fn render_library(
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = Vec2::splat(10.);
                             ui.spacing_mut().button_padding = Vec2::new(18., 10.);
+                            if cinematic {
+                                let tk = crate::skins::vlc::palette(ui).tokens;
+                                let (r, play) = ui.allocate_exact_size(Vec2::new(114., 36.), Sense::click());
+                                ui.painter().rect_filled(r, 5, if play.hovered() {tk.accent_bright} else {tk.accent_main});
+                                crate::skins::vlc::icons::draw_svg_icon(ui.painter(),r.left_center()+Vec2::new(24.,0.),18.,tk.bg_b2,"play");
+                                ui.painter().text(r.center()+Vec2::new(8.,0.),Align2::CENTER_CENTER, if start>0. {"Resume"} else {"Play"},FontId::proportional(14.),tk.bg_b2);
+                                if play.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                    action=ShellAction::PlayMediaFromMiniBar{path:movie.file_path.clone().into(),start_secs:start,audio_only:false};
+                                }
+                                let fav = state.favourites.contains(&movie.fingerprint);
+                                for (icon,tip) in [("playlist","Add to playlist"),("queue","Add to queue"),(if fav {"favorite-active"}else{"favorite"},"Toggle favourite")] {
+                                    let (r,resp)=ui.allocate_exact_size(Vec2::splat(36.),Sense::click());
+                                    ui.painter().rect_filled(r,5,if resp.hovered(){tk.bg_a1}else{tk.bg_a4});
+                                    crate::skins::vlc::icons::draw_svg_icon(ui.painter(),r.center(),20.,if icon=="favorite-active"{tk.accent_main}else{tk.fg_2},icon);
+                                    if resp.on_hover_text(tip).clicked() {
+                                        action=match icon {
+                                            "playlist"=>ShellAction::OpenAddToPlaylistModal(movie.file_path.clone()),
+                                            "queue"=>ShellAction::EnqueueMedia(vec![movie.file_path.clone().into()]),
+                                            _=>ShellAction::ToggleFavourite(movie.fingerprint.clone()),
+                                        };
+                                    }
+                                }
+                            } else {
                             let label = if start > 0. { "▶   Resume".to_owned() } else { "▶  Play".into() };
                             if ui.add(egui::Button::new(RichText::new(label).color(Color32::BLACK)).fill(Color32::WHITE).corner_radius(22).min_size(Vec2::new(108.,42.))).clicked() {
                                 action=ShellAction::PlayMediaFromMiniBar { path:movie.file_path.clone().into(),start_secs:start,audio_only:false };
+                            }
+                            if crate::icons::round_action(ui, "folder-plus", "Add to playlist", false, tokens.text_primary).clicked() {
+                                action = ShellAction::OpenAddToPlaylistModal(movie.file_path.clone());
+                            }
+                            if crate::icons::round_action(ui, "queue", "Add to queue", false, tokens.text_primary).clicked() {
+                                action = ShellAction::EnqueueMedia(vec![movie.file_path.clone().into()]);
                             }
                             let fav = state.favourites.contains(&movie.fingerprint);
                             if crate::icons::love_button(ui, fav, tokens.text_primary).clicked() {
                                 action=ShellAction::ToggleFavourite(movie.fingerprint.clone());
                             }
+                            }
                             detail_menu(ui, &movie.fingerprint, Some((movie, positions.get(&movie.fingerprint).is_some_and(|p| p.completed))), &mut file_info, &mut action);
                         });
                     });
                 });
+                if cinematic { ui.add_space(32.); }
                 if let Some(info) = info { cast_strip(ui,textures,info); }
             });
             if file_info.is_some() { state.selected_media_info = file_info; }
@@ -2354,7 +2457,7 @@ pub fn render_library(
                 });
             crate::netflix_library::render_header(ui, state, tokens, pad_x, header_count, &mut action);
         }
-    } else if !favourites && !titlebar_has_tabs {
+    } else if !favourites && !titlebar_has_tabs && state.settings.skin_id != "vlc" {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
             render_left_controls(ui, state);
@@ -2848,12 +2951,30 @@ fn detail_back(ui: &mut Ui, text: &str) -> bool {
     response.clicked() || (response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
 }
 
+pub(crate) fn vlc_detail_action(ui: &mut Ui, icon: &str, label: &str, active: bool) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(Vec2::splat(40.), Sense::click());
+    paint_detail_action(ui, r, icon, active, resp.hovered());
+    resp.on_hover_text(label).on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn paint_detail_action(ui: &Ui, r: Rect, icon: &str, active: bool, hovered: bool) {
+    let tk = crate::skins::vlc::palette(ui).tokens;
+    let fill = if active { tk.bg_accent_bright } else if hovered { tk.bg_a1 } else { tk.bg_a4 };
+    ui.painter().rect_filled(r, 5, fill);
+    let color = if active { tk.accent_main } else { tk.fg_2 };
+    crate::skins::vlc::icons::draw_svg_icon(ui.painter(), r.center(), 20., color, icon);
+}
+
 pub(crate) fn detail_popup(ui: &mut Ui) -> egui::Popup<'_> {
     let (r, resp) = ui.allocate_exact_size(Vec2::splat(40.), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "More options"));
     let popup = egui::Popup::menu(&resp).gap(7.);
     let active = popup.is_open() || resp.hovered() || resp.has_focus();
+    if let Some(tk) = crate::playback_dialog::vlc_theme(ui.ctx()) {
+        paint_detail_action(ui, r, "more", false, active);
+        return popup.width(224.).frame(egui::Frame::new().fill(tk.bg_a4).corner_radius(6).inner_margin(6));
+    }
     let fill = if active { Color32::from_rgb(63,63,68) } else { Color32::from_black_alpha(125) };
     ui.painter().circle_filled(r.center(), 19.5, fill);
     ui.painter().circle_stroke(r.center(), 19.5,
@@ -2926,10 +3047,15 @@ fn render_series_detail_page(
     let tmdb_info = state.tmdb_info_for(&item.series_key).or_else(|| state.tmdb_library_details.get(&item.primary_fingerprint)).cloned();
 
     let full_rect = ui.max_rect();
-    if !state.settings.skin_id.eq_ignore_ascii_case("netflix") {
+    if !matches!(state.settings.skin_id.as_str(), "vlc" | "netflix") {
         ui.painter().rect_filled(full_rect, CornerRadius::ZERO, colors::BG);
     }
 
+    let vlc_header = state.settings.skin_id == "vlc";
+    if vlc_header && crate::shell::vlc::page_back(ui, "All series") {
+        state.selected_series = None;
+        state.selected_series_season = None;
+    }
     crate::ui_helpers::slim_vscroll(
         ui,
         ("series_hero_detail_scroll", &item.series_key),
@@ -2957,10 +3083,11 @@ fn render_series_detail_page(
             });
 
             let stack_hero = avail_w < 660.;
-            let netflix = state.settings.skin_id.eq_ignore_ascii_case("netflix");
+            let netflix = matches!(state.settings.skin_id.as_str(), "vlc" | "netflix");
             let key = egui::Id::unique(("episode_layout", netflix));
             let mut tiles = ui.ctx().data(|d| d.get_temp::<bool>(key)).unwrap_or(netflix);
             let series_back = |ui: &mut Ui, state: &mut ShellState| {
+                if vlc_header { return; }
                 if detail_back(ui, "← All series") {
                     state.selected_series = None;
                     state.selected_series_season = None;
@@ -3052,7 +3179,7 @@ fn render_series_detail_page(
                     Layout::top_down(Align::Min),
                     |ui| {
                         ui.set_width(middle_w);
-                        if !stack_hero {
+                        if !stack_hero && state.settings.skin_id != "vlc" {
                             series_back(ui, state);
                         }
                         if netflix {
@@ -3063,6 +3190,9 @@ fn render_series_detail_page(
                                 .unwrap_or_else(|| ui.ctx().content_rect().height());
                             let top_space = (win_h - 520.0).clamp(36.0, 220.0);
                             ui.add_space(top_space);
+                        }
+                        if !stack_hero && state.settings.skin_id == "vlc" {
+                            series_back(ui, state);
                         }
                         let title = tmdb_info.as_ref().map(|i| i.name.as_str())
                             .filter(|name| !name.is_empty()).unwrap_or(&item.title);
@@ -3076,6 +3206,25 @@ fn render_series_detail_page(
                         ui.add_space(10.0);
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                            if state.settings.skin_id == "vlc" {
+                                let info = tmdb_info.as_ref();
+                                let mut metadata = Vec::new();
+                                if let Some(year) = info.map(|i| i.release_year.clone()).filter(|y| !y.is_empty()).or_else(|| item.year.map(|y| y.to_string())) {
+                                    metadata.push(year);
+                                }
+                                let seasons = info.map_or(0, |i| i.total_seasons as usize).max(item.season_count as usize);
+                                metadata.push(format!("{seasons} season{}", if seasons == 1 { "" } else { "s" }));
+                                if let Some(rating) = info.and_then(|i| i.imdb_rating).filter(|r| *r > 0.) {
+                                    metadata.push(format!("IMDb {rating:.1}"));
+                                } else if let Some(rating) = info.map(|i| i.vote_average).filter(|r| *r > 0.) {
+                                    metadata.push(format!("★ {rating:.1}"));
+                                }
+                                let total = info.map_or(0, |i| i.total_episodes as usize).max(item.episode_count);
+                                metadata.push(format!("{} of {total} local", item.episode_count));
+                                metadata.push(format!("{} watched", item.watched_count));
+                                ui.label(RichText::new(metadata.join("  ·  ")).size(13.).color(Color32::from_gray(212)));
+                                return;
+                            }
                             // TMDB's own vote is the primary rating; IMDb is
                             // only shown when TMDB has none, Trakt last.
                             let rating = tmdb_info
@@ -3168,14 +3317,13 @@ fn render_series_detail_page(
                                 let play_lbl = if start > 0. {
                                     format!("Resume S{season} E{ep_num}")
                                 } else { format!("Play S{season} E{ep_num}") };
-                                if ActionButton::primary(
-                                    ui.scope_id().with("series_hero_play"),
-                                    Some(ButtonIcon::Play),
-                                    &play_lbl,
-                                )
-                                .show(ui)
-                                .clicked()
-                                {
+                                let clicked = if state.settings.skin_id == "vlc" {
+                                    let (r, _) = ui.allocate_exact_size(Vec2::new(156., 42.), egui::Sense::hover());
+                                    crate::shell::vlc::action_button(ui, r, &format!("▶  {play_lbl}"), true)
+                                } else {
+                                    ActionButton::primary(ui.scope_id().with("series_hero_play"), Some(ButtonIcon::Play), &play_lbl).show(ui).clicked()
+                                };
+                                if clicked {
                                     action = ShellAction::PlayMediaFromMiniBar { path:ep.file_path.clone().into(), start_secs:start, audio_only:false };
                                 }
                             }
@@ -3184,10 +3332,37 @@ fn render_series_detail_page(
                                     action = ShellAction::MapEpisode(link.fingerprint.clone());
                                 }
                             } else if play_target.is_none() && netflix {
-                                ui.weak("Unavailable");
+                                let (badge_r, _) = ui.allocate_exact_size(Vec2::new(104., 38.), egui::Sense::hover());
+                                let border_col = if vlc_header {
+                                    crate::skins::vlc::palette(ui).tokens.divider_bright
+                                } else {
+                                    Color32::from_white_alpha(64)
+                                };
+                                crate::design_tokens::paint_dashed_border(
+                                    ui.painter(),
+                                    badge_r.shrink(1.),
+                                    4.,
+                                    3.,
+                                    Stroke::new(1., border_col),
+                                );
+                                ui.painter().text(
+                                    badge_r.center(),
+                                    Align2::CENTER_CENTER,
+                                    "Unavailable",
+                                    FontId::proportional(13.),
+                                    if vlc_header {
+                                        crate::skins::vlc::palette(ui).tokens.fg_a2
+                                    } else {
+                                        colors::MUTED
+                                    },
+                                );
                             }
                             if play_target.is_some()
-                                && crate::icons::round_action(ui, "queue", "Queue all", false, colors::TEXT).clicked()
+                                && (if vlc_header {
+                                    vlc_detail_action(ui, "queue", "Queue all", false)
+                                } else {
+                                    crate::icons::round_action(ui, "queue", "Queue all", false, colors::TEXT)
+                                }).clicked()
                             {
                                 let mut eps: Vec<_> = item.episodes.iter().filter(|e| !e.is_missing && !e.file_path.trim().is_empty() && !crate::view_models::needs_episode_mapping(e)).cloned().collect();
                                 eps.sort_by_key(|e| (e.season_number.unwrap_or(0), e.episode_number.unwrap_or(0)));
@@ -3197,16 +3372,28 @@ fn render_series_detail_page(
                                         .collect(),
                                 );
                             }
+                            if let Some(target_path) = play_target
+                                .map(|e| e.file_path.as_str())
+                                .or_else(|| (!item.primary_file_path.trim().is_empty()).then_some(item.primary_file_path.as_str()))
+                            {
+                                if (if vlc_header {
+                                    vlc_detail_action(ui, "playlist", "Add to playlist", false)
+                                } else {
+                                    crate::icons::round_action(ui, "folder-plus", "Add to playlist", false, colors::TEXT)
+                                }).clicked() {
+                                    action = ShellAction::OpenAddToPlaylistModal(target_path.to_owned());
+                                }
+                            }
                             if !item.episodes.is_empty() {
                                 let label = if item.is_completed { "Mark unwatched" } else { "Mark watched" };
                                 let pal = crate::ui_kit::palette(ui.ctx());
-                                if crate::icons::round_trakt_action(
+                                if (if vlc_header { vlc_detail_action(ui, if item.is_completed { "check-active" } else { "check-selected" }, label, item.is_completed) } else { crate::icons::round_trakt_action(
                                     ui,
                                     label,
                                     item.is_completed,
                                     pal.accent,
                                     pal.accent_on_fill,
-                                )
+                                ) })
                                 .clicked()
                                 {
                                     action = ShellAction::MarkSeriesWatched {
@@ -3248,7 +3435,7 @@ fn render_series_detail_page(
                                 })
                             {
                                 let is_fav = state.favourites.contains(fav_fp);
-                                if crate::icons::love_button(ui, is_fav, colors::TEXT).clicked() {
+                                if (if vlc_header { vlc_detail_action(ui, if is_fav { "favorite-active" } else { "favorite" }, "Favorite", is_fav) } else { crate::icons::love_button(ui, is_fav, colors::TEXT) }).clicked() {
                                     action = ShellAction::ToggleFavourite(fav_fp.to_string());
                                 }
                             }
@@ -3398,8 +3585,12 @@ fn render_series_detail_page(
                         let fill=if selected {accent} else {colors::BTN};
                         let icon_col=if selected && netflix {Color32::WHITE} else if selected {colors::ACCENT_TEXT} else {colors::TEXT};
                         let (r,resp)=ui.allocate_exact_size(Vec2::new(34.,30.),Sense::click());
+                        if vlc_header {
+                            paint_detail_action(ui, r, if mode { "grid" } else { "list" }, selected, resp.hovered());
+                        } else {
                         ui.painter().rect_filled(r,8,fill);
                         crate::icons::paint_asset(ui.painter(),Rect::from_center_size(r.center(),Vec2::splat(18.)),icon,icon_col);
+                        }
                         let resp=resp.on_hover_text(label).on_hover_cursor(egui::CursorIcon::PointingHand);
                         resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button,true,selected,label));
                         if resp.clicked() {tiles=mode;}
@@ -3427,7 +3618,7 @@ fn render_series_detail_page(
                 let width = ((avail_w - gap * (cols.saturating_sub(1) as f32)) / cols as f32).max(160.0);
                 let thumb_h = (width * 0.5625).round();
                 let range = if netflix {
-                    crate::showcase::lane_range(ui,ui.scope_id().with(("episodes",&item.series_key,active_season)),max_ep as usize,cols,thumb_h)
+                    crate::showcase::lane_range_with_edges(ui,ui.scope_id().with(("episodes",&item.series_key,active_season)),max_ep as usize,cols,thumb_h,state.settings.skin_id=="vlc")
                 } else { 0..max_ep as usize };
                 for start in (range.start..range.end).step_by(cols) {
                 ui.horizontal_top(|ui| {
@@ -3464,9 +3655,23 @@ fn render_series_detail_page(
                                 }
                                 if disabled {
                                     ui.painter().rect_filled(r, rad, Color32::from_black_alpha(148));
-                                    ui.painter().text(r.center(), Align2::CENTER_CENTER,
-                                        if future { "Unaired" } else { "Unavailable" },
-                                        FontId::proportional(14.), Color32::WHITE);
+                                    let lbl = if future { "Unaired" } else { "Unavailable" };
+                                    let badge = Rect::from_center_size(r.center(), Vec2::new(98., 28.));
+                                    ui.painter().rect_filled(badge, 4, Color32::from_black_alpha(160));
+                                    crate::design_tokens::paint_dashed_border(
+                                        ui.painter(),
+                                        badge,
+                                        4.,
+                                        3.,
+                                        Stroke::new(1., Color32::from_white_alpha(90)),
+                                    );
+                                    ui.painter().text(
+                                        badge.center(),
+                                        Align2::CENTER_CENTER,
+                                        lbl,
+                                        FontId::proportional(13.),
+                                        Color32::WHITE,
+                                    );
                                 }
                                 let minutes=detail.and_then(|d|d.runtime_mins).unwrap_or_else(||ep.map_or(0,|e|(e.duration/60.).round() as u32));
                                 // Spartacus-style duration pill bottom-left inside thumbnail.
@@ -3503,7 +3708,8 @@ fn render_series_detail_page(
                                         &resp,
                                     );
                                 }
-                            if !disabled && (resp.hovered() || (netflix && in_progress)) {
+                            let vlc_skin = state.settings.skin_id == "vlc";
+                            if !vlc_skin && !disabled && (resp.hovered() || (netflix && in_progress)) {
                                 let ring_col = if resp.hovered() {
                                     ui.visuals().selection.bg_fill
                                 } else {
@@ -3513,7 +3719,7 @@ fn render_series_detail_page(
                             } else if netflix {
                                 ui.painter().rect_stroke(r,rad,Stroke::new(1.0,Color32::from_white_alpha(20)),StrokeKind::Inside);
                             }
-                                if resp.clicked() {
+                                if resp.clicked() && !(vlc_skin && ui.data(|d|d.get_temp::<bool>(egui::Id::unique("vlc_episode_arrow")).unwrap_or(false))) {
                                     if let Some(e)=ep {action=ShellAction::PlayMedia(e.file_path.clone().into());}
                                     else {action=ShellAction::LocateEpisodeFile{series_key:item.series_key.clone(),season:active_season,episode:n};}
                                 }
@@ -3526,7 +3732,7 @@ fn render_series_detail_page(
                                 let status=if future {"Unaired"} else if disabled {"Unavailable"} else if ep.is_none() {"Locate file"} else if watched {"Watched"}else{"Play"};
                                 format!("S{active_season:02}E{n:02}{runtime} · {status}")
                             };
-                            let title_col = if netflix && (resp.hovered() || in_progress) {
+                            let title_col = if !vlc_skin && netflix && (resp.hovered() || in_progress) {
                                 ui.visuals().selection.bg_fill
                             } else {
                                 ui.visuals().strong_text_color()

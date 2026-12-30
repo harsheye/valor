@@ -136,9 +136,9 @@ pub(crate) fn menu_action(
     let (rect, resp) = ui.allocate_exact_size(vec2(width, 36.), Sense::click());
     if let Some(fill) = selected {
         ui.painter().rect_filled(rect, 3, fill);
-        ui.painter().rect_filled(Rect::from_min_size(rect.min, vec2(3., rect.height())), 0, palette(ui.ctx()).accent);
+        let _ = rect;
     }
-    if resp.hovered() || resp.has_focus() { ui.painter().rect_filled(rect, 8, hover); }
+    let _ = hover;
     crate::icons::paint_asset(ui.painter(), Rect::from_center_size(rect.left_center() + vec2(21., 0.), vec2(20., 20.)), icon, color);
     let line = layout_single_line_ellipsis(ui.ctx(), label, FontId::proportional(14.), color, (width-48.).max(1.));
     if line.elided { resp.clone().on_hover_text(label); }

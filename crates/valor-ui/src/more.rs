@@ -89,50 +89,8 @@ pub(crate) fn at(ui: &mut Ui, rect: Rect, label: &str) -> bool {
 pub(crate) fn select<T: Copy + PartialEq>(
     ui: &mut Ui, trigger: &egui::Response, current: T, choices: &[(&str, T)],
 ) -> Option<T> {
-    use egui::{Align2, FontId, StrokeKind};
-    let font = FontId::proportional(13.);
-    let text = Color32::from_gray(240);
-    let rect = trigger.rect;
-    let active = trigger.hovered() || trigger.has_focus();
-    let p = ui.painter();
-    p.rect(rect, CONTROL_RADIUS, Color32::from_white_alpha(if active { 32 } else { 14 }),
-        Stroke::new(1.,Color32::from_white_alpha(28)),StrokeKind::Inside);
+    let labels: Vec<_> = choices.iter().map(|&(label,_)| label).collect();
     let title = choices.iter().find(|(_,v)| *v == current).map_or("Custom", |(s,_)| *s);
-    trigger.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button,true,title));
-    let c = rect.right_center()-vec2(15.,0.);
-    let mut clip = rect;
-    clip.max.x = c.x - 9.;
-    p.with_clip_rect(clip).text(rect.left_center()+vec2(12.,0.),Align2::LEFT_CENTER,title,font.clone(),text);
-    p.add(egui::Shape::line(vec![c-vec2(4.,2.),c+vec2(0.,2.),c+vec2(4.,-2.)],Stroke::new(1.4,text)));
-    if active { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
-    let width = choices.iter().map(|(s,_)| p.layout_no_wrap((*s).into(),font.clone(),text).size().x)
-        .fold(90.,f32::max).ceil()+50.;
-    let mut picked = None;
-    egui::Popup::menu(trigger).gap(5.).width(width)
-        .frame(frame().fill(Color32::from_rgb(26,25,29)).corner_radius(CONTROL_RADIUS).inner_margin(4))
-        .show(|menu| {
-            menu.set_width(width);
-            menu.spacing_mut().item_spacing = vec2(0.,0.);
-            for (index,&(label,value)) in choices.iter().enumerate() {
-                let (r, response) = menu.allocate_exact_size(vec2(width,33.),Sense::click());
-                let selected = current == value;
-                response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton,true,selected,label));
-                let painter = menu.painter();
-                if index > 0 {
-                    painter.hline(r.left()+8. ..=r.right()-8.,r.top(),Stroke::new(1.,Color32::from_white_alpha(19)));
-                }
-                if response.hovered() || response.has_focus() || selected {
-                    painter.rect_filled(r.shrink(1.),2,if response.hovered() || response.has_focus() { HOVER } else { BG });
-                }
-                painter.text(r.left_center()+vec2(10.,0.),Align2::LEFT_CENTER,label,font.clone(),text);
-                if selected {
-                    crate::icons::paint_asset(painter,Rect::from_center_size(r.right_center()-vec2(17.,0.),vec2(16.,16.)),"check",text);
-                }
-                if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                    picked = Some(value);
-                    menu.close();
-                }
-            }
-        });
-    picked
+    crate::cnx_kit::select_at(ui, trigger.id, trigger, title, &labels, trigger.enabled() && !labels.is_empty())
+        .map(|i| choices[i].1)
 }

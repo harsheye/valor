@@ -1,0 +1,1200 @@
+use super::*;
+use crate::shell::ShellAction;
+use egui::{vec2, RichText};
+use valor_player::{queue::RepeatMode, PlayerCommand as Cmd};
+
+pub(super) const HEADERS: [&str; 8] = [
+    "Media", "Playback", "Audio", "Video", "Subtitle", "Tools", "View", "Help",
+];
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Dialog {
+    Sync,
+    Time,
+    Help,
+    About,
+    Info,
+    Preferences,
+    Customize,
+    Bookmarks,
+    Network,
+    NewPlaylist,
+    Messages,
+    Welcome,
+}
+
+pub(super) fn label(track: &valor_player::PlayerTrack) -> String {
+    let mut parts = Vec::new();
+    for field in [&track.title, &track.language, &track.channels, &track.codec]
+        .into_iter()
+        .flatten()
+    {
+        if !field.is_empty() && !parts.contains(field) {
+            parts.push(field.clone());
+        }
+    }
+    if parts.is_empty() {
+        format!("Track {}", track.id)
+    } else {
+        parts.join(" · ")
+    }
+}
+
+fn clean_recent_label(raw_title: &str, path: &std::path::Path) -> String {
+    let base = if !raw_title.trim().is_empty() {
+        raw_title.to_string()
+    } else {
+        path.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    };
+    let no_query = base.split('?').next().unwrap_or(&base);
+    no_query
+        .replace("%20", " ")
+        .replace("%5B", "[")
+        .replace("%5D", "]")
+        .replace("%28", "(")
+        .replace("%29", ")")
+        .replace("%2B", "+")
+        .replace("%26", "&")
+        .trim()
+        .to_string()
+}
+
+fn recent_submenu(ui: &mut Ui, c: &mut PlayerController<'_>, pal: &VlcPalette) {
+    bar::menu_style(ui);
+    ui.set_width(300.);
+    let entries = c.ui_state().vlc_library.recent.clone();
+    if !entries.is_empty() {
+        egui::ScrollArea::vertical()
+            .max_height(320.)
+            .show(ui, |ui| {
+                for entry in entries.iter().take(20) {
+                    let lbl = clean_recent_label(&entry.title, &entry.path);
+                    let galley = crate::cnx_player::elide_middle(
+                        ui.ctx(),
+                        &lbl,
+                        FontId::proportional(12.5),
+                        252.,
+                    );
+                    if bar::icon_menu_item(
+                        ui,
+                        galley.text(),
+                        if valor_player::is_network_source(&entry.path) { VlcIcon::Network }
+                        else if entry.audio { VlcIcon::Music } else { VlcIcon::Video },
+                        pal.icon_default,
+                        "",
+                    ) {
+                        c.action_mut().vlc_action = Some(ShellAction::PlayMedia(entry.path.clone()));
+                    }
+                }
+            });
+        return;
+    }
+    if c.ui_state().vlc_recent.is_empty() {
+        ui.weak("No recent files");
+        return;
+    }
+    for path in c.ui_state().vlc_recent.clone().into_iter().take(20) {
+        let lbl = clean_recent_label("", &path);
+        let galley = crate::cnx_player::elide_middle(
+            ui.ctx(),
+            &lbl,
+            FontId::proportional(12.5),
+            252.,
+        );
+        let icon=if valor_player::is_network_source(&path){VlcIcon::Network}else{VlcIcon::Video};
+        if bar::icon_menu_item(ui, galley.text(), icon, pal.icon_default, "") {
+            c.action_mut().vlc_action = Some(ShellAction::PlayMedia(path));
+        }
+    }
+}
+
+pub(super) fn tracks(ui: &mut Ui, c: &mut PlayerController<'_>, sub: bool) {
+    if sub
+        && ui
+            .selectable_label(c.active_subtitle.is_none(), "Disable")
+            .clicked()
+    {
+        c.set_subtitle(None);
+        ui.close();
+    }
+    let list = if sub {
+        &c.subtitle_tracks
+    } else {
+        &c.audio_tracks
+    };
+    let active = if sub {
+        c.active_subtitle
+    } else {
+        c.active_audio
+    };
+    let mut pick = None;
+    egui::ScrollArea::vertical()
+        .max_height(315.)
+        .show(ui, |ui| {
+            for track in list {
+                if ui
+                    .selectable_label(active == Some(track.id), label(track))
+                    .clicked()
+                {
+                    pick = Some(track.id);
+                    ui.close();
+                }
+            }
+        });
+    if let Some(id) = pick {
+        if sub {
+            c.set_subtitle(Some(id))
+        } else {
+            c.set_audio(id)
+        }
+    }
+    if sub && item(ui, "Add subtitle file…") {
+        c.action_mut().choose_subtitle = true;
+    }
+}
+
+fn item(ui: &mut Ui, name: &str) -> bool {
+    let hit = ui.button(name).clicked();
+    if hit {
+        ui.close();
+    }
+    hit
+}
+
+pub(super) fn repeat(c: &mut PlayerController<'_>) {
+    let mode = match c.snapshot().repeat {
+        RepeatMode::Off => RepeatMode::All,
+        RepeatMode::All => RepeatMode::One,
+        RepeatMode::One => RepeatMode::Off,
+    };
+    c.raw_command(Cmd::SetRepeat {
+        token: c.snapshot().token,
+        mode,
+    });
+}
+
+pub(super) fn shuffle(c: &mut PlayerController<'_>) {
+    c.raw_command(Cmd::SetShuffle {
+        token: c.snapshot().token,
+        enabled: !c.snapshot().shuffle,
+    });
+}
+
+pub(super) fn view(c: &mut PlayerController<'_>) {
+    c.raw_command(c.ui_state().viewing_options_command(c.snapshot()));
+    c.action_mut().viewing_settings_dirty = true;
+}
+
+/// Top-left "..." menu matching Figma page_033 + classic 8 submenus.
+pub(super) fn app_menu(
+    ui: &mut Ui,
+    c: &mut PlayerController<'_>,
+    s: &mut VlcState,
+    opened: &mut bool,
+) {
+    let pal = palette(ui);
+    ui.set_width(290.);
+    for (name, icon, hint, action) in [
+        ("Open File(s)", VlcIcon::File, "Ctrl + O", ShellAction::OpenFilePicker),
+        ("Open Folder", VlcIcon::Folder, "Ctrl + F", ShellAction::OpenFolderPicker),
+    ] {
+        if bar::icon_menu_item(ui, name, icon, pal.icon_default, hint) {
+            c.action_mut().vlc_action = Some(action);
+        }
+    }
+    if bar::icon_menu_item(ui, "Open Location from Clipboard", VlcIcon::Network, pal.icon_default, "Ctrl + V") {
+        c.action_mut().vlc_action = Some(ShellAction::OpenLocationFromClipboard);
+    }
+    if bar::icon_menu_item(ui, "Open Network Stream", VlcIcon::Network, pal.icon_default, "Ctrl + N") {
+        s.url.clear();
+        s.network_playlist_name.clear();
+        s.dialog = Some(Dialog::Network);
+    }
+    for (name, icon, hint, action) in [
+        ("Open Disc", VlcIcon::Disc, "Ctrl + D", ShellAction::OpenDiscDialog),
+        ("Open Capture Device", VlcIcon::CaptureDevice, "Ctrl + C", ShellAction::OpenCaptureDeviceDialog),
+        ("Convert", VlcIcon::Swap, "Ctrl + R", ShellAction::ConvertSaveDialog),
+    ] {
+        if bar::icon_menu_item(ui, name, icon, pal.icon_default, hint) {
+            c.action_mut().vlc_action = Some(action);
+        }
+    }
+    ui.menu_button("Open Recent", |ui| {
+        recent_submenu(ui, c, &pal);
+    });
+    ui.separator();
+    let active_prof = if s.profile_name.is_empty() {
+        "Movies"
+    } else {
+        s.profile_name.as_str()
+    };
+    ui.menu_button(format!("Profile ({active_prof})"), |ui| {
+        bar::menu_style(ui);
+        profiles(ui,c,s);
+    });
+    for name in HEADERS {
+        ui.menu_button(name, |ui| {
+            bar::menu_style(ui);
+            menu(ui, name, c, s, opened);
+        });
+    }
+    ui.separator();
+    if bar::icon_menu_item(ui, "Keyboard Shortcuts", VlcIcon::Hotkeys, pal.icon_default, "") {
+        s.shortcut_editor=None;
+        s.dialog = Some(Dialog::Help);
+    }
+    if bar::icon_menu_item(ui, "Customize Player", VlcIcon::Paint, pal.icon_default, "") {
+        s.custom_controls_draft = s.active_controls().to_vec();
+        s.dialog = Some(Dialog::Customize);
+    }
+    if bar::icon_menu_item(ui, "Settings", VlcIcon::Settings, pal.icon_default, "Ctrl + P") {
+        s.dialog = Some(Dialog::Preferences);
+    }
+    if bar::icon_menu_item(ui, "About VLC", VlcIcon::Info, pal.icon_default, "Shift + F1") {
+        s.dialog = Some(Dialog::About);
+    }
+}
+
+pub(super) fn profiles(ui: &mut Ui, c: &mut PlayerController<'_>, s: &mut VlcState) {
+    let pal=palette(ui);
+    for name in ["Movies","Shows","Music","Work"] {
+        let selected=s.profile_name==name || (s.profile_name.is_empty() && name=="Movies");
+        if bar::icon_menu_item(ui,name,VlcIcon::Profile,if selected {pal.accent} else {pal.icon_default},if selected {"Active"} else {""}) {
+            s.profile_name=name.into();
+            // Each mode chooses the workspace visible around playback.
+            s.quick_panel_open=false;
+            s.playlist_open=matches!(name,"Shows"|"Music");
+            s.right_panel_tab=0;
+            s.advanced=matches!(name,"Music"|"Work");
+            s.status=name=="Work";
+            c.ui_state_mut().panel=None;
+            s.osd_push(format!("Profile · {name}"));
+        }
+    }
+}
+
+pub(super) fn menu(
+    ui: &mut Ui,
+    name: &str,
+    c: &mut PlayerController<'_>,
+    s: &mut VlcState,
+    opened: &mut bool,
+) {
+    ui.set_min_width(196.);
+    ui.spacing_mut().interact_size.y = 32.;
+    let token = c.snapshot().token;
+    match name {
+        "Media" => {
+            // Keep only non-duplicated actions here (Open File/Folder/Stream/Disc/Capture/Recent
+            // are already directly in the top-level menu).
+            if item(ui, "Add to queue…") {
+                c.action_mut().add_to_queue = true;
+            }
+            for (name, action) in [
+                ("Save playlist…", ShellAction::SavePlaylistToFile),
+                ("Stream…", ShellAction::StreamDialog),
+                (
+                    "Quit after playlist",
+                    ShellAction::ToggleQuitAtEndOfPlaylist,
+                ),
+            ] {
+                if item(ui, name) {
+                    c.action_mut().vlc_action = Some(action);
+                }
+            }
+            if item(ui, "Return to library") {
+                c.exit();
+            }
+            if item(ui, "Quit Valor") {
+                c.action_mut().vlc_action = Some(ShellAction::QuitApplication);
+            }
+        }
+        "Playback" => {
+            if item(ui, if c.playing { "Pause" } else { "Play" }) {
+                c.toggle();
+            }
+            if item(ui, "Stop") {
+                c.exit();
+            }
+            if item(ui, "Previous") {
+                c.prev();
+            }
+            if item(ui, "Next") {
+                c.next();
+            }
+            ui.menu_button("Title", |ui| {
+                for (index, entry) in c.snapshot().queue.clone().iter().enumerate() {
+                    if ui
+                        .selectable_label(index == c.snapshot().queue_index, &entry.title)
+                        .clicked()
+                    {
+                        c.raw_command(Cmd::JumpToQueue { token, index });
+                        ui.close();
+                    }
+                }
+            });
+            ui.menu_button("Chapter", |ui| {
+                if c.snapshot().chapters.is_empty() {
+                    ui.weak("No chapters");
+                }
+                for ch in c.snapshot().chapters.clone() {
+                    if item(ui, &format!("{}   {}", fmt_time(ch.start_secs), ch.title)) {
+                        c.seek(ch.start_secs);
+                    }
+                }
+            });
+            if !c.snapshot().chapters.is_empty() {
+                if item(ui, "Previous chapter") {
+                    if let Some(ch) = c
+                        .snapshot()
+                        .chapters
+                        .iter()
+                        .rev()
+                        .find(|ch| ch.start_secs < c.current_time - 1.)
+                    {
+                        c.seek(ch.start_secs);
+                    }
+                }
+                if item(ui, "Next chapter") {
+                    if let Some(ch) = c
+                        .snapshot()
+                        .chapters
+                        .iter()
+                        .find(|ch| ch.start_secs > c.current_time + 0.1)
+                    {
+                        c.seek(ch.start_secs);
+                    }
+                }
+            }
+            if item(ui, "Bookmarks…") {
+                s.dialog = Some(Dialog::Bookmarks);
+            }
+            if item(
+                ui,
+                if c.ui_state().vlc_recording {
+                    "Stop recording"
+                } else {
+                    "Record…"
+                },
+            ) {
+                c.action_mut().vlc_record = true;
+            }
+            if item(ui, "Renderer…") {
+                c.action_mut().open_cast_picker = true;
+            }
+            ui.menu_button("Speed", |ui| {
+                for rate in [0.25, 0.5, 0.75, 1., 1.25, 1.5, 1.75, 2., 3., 4.] {
+                    if ui
+                        .selectable_label(c.speed == rate, format!("{rate}×"))
+                        .clicked()
+                    {
+                        c.set_speed(rate);
+                        ui.close();
+                    }
+                }
+            });
+            ui.add_enabled_ui(c.can_seek(), |ui| {
+                for (text, sign) in [("Jump backward", -1.), ("Jump forward", 1.)] {
+                    if item(ui, text) {
+                        trigger_skip(c, s, sign * c.ui_state().skip_secs.max(1.));
+                    }
+                }
+                if item(ui, "Go to time…") {
+                    s.destination = c.current_time;
+                    s.dialog = Some(Dialog::Time);
+                }
+                if item(ui, "Previous frame") {
+                    c.raw_command(Cmd::FrameBack { token });
+                }
+                if item(ui, "Next frame") {
+                    c.raw_command(Cmd::FrameStep { token });
+                }
+                let st = c.ui_state();
+                if item(
+                    ui,
+                    if st.view_ab_a.is_none() {
+                        "Set loop start"
+                    } else if st.view_ab_b.is_none() {
+                        "Set loop end"
+                    } else {
+                        "Clear loop"
+                    },
+                ) {
+                    let now = c.current_time;
+                    let st = c.ui_state_mut();
+                    match (st.view_ab_a, st.view_ab_b) {
+                        (None, _) => st.view_ab_a = Some(now),
+                        (Some(a), None) if now > a => st.view_ab_b = Some(now),
+                        _ => {
+                            st.view_ab_a = None;
+                            st.view_ab_b = None;
+                        }
+                    }
+                    view(c);
+                }
+            });
+            if item(ui, &format!("Repeat · {:?}", c.snapshot().repeat)) {
+                repeat(c);
+            }
+            if item(
+                ui,
+                if c.snapshot().shuffle {
+                    "Disable shuffle"
+                } else {
+                    "Shuffle"
+                },
+            ) {
+                shuffle(c);
+            }
+        }
+        "Audio" => {
+            ui.menu_button("Audio track", |ui| tracks(ui, c, false));
+            ui.menu_button("Audio device", |ui| {
+                for device in c.snapshot().audio_devices.clone() {
+                    if ui
+                        .selectable_label(
+                            device.name == c.snapshot().audio_device,
+                            device.description,
+                        )
+                        .clicked()
+                    {
+                        c.raw_command(Cmd::SetAudioDevice {
+                            token,
+                            device: device.name.clone(),
+                        });
+                        c.action_mut().audio_device_changed = Some(device.name);
+                        ui.close();
+                    }
+                }
+            });
+            ui.menu_button("Visualizations", |ui| {
+                if ui.selectable_label(!s.meter, "Off").clicked() {
+                    s.meter = false;
+                    ui.close();
+                }
+                if ui.selectable_label(s.meter, "Audio level").clicked() {
+                    s.meter = true;
+                    ui.close();
+                }
+            });
+            ui.menu_button("Stereo mode", |ui| {
+                for mode in ["auto", "stereo", "mono"] {
+                    if ui
+                        .selectable_label(c.ui_state().audio_downmix == mode, mode)
+                        .clicked()
+                    {
+                        c.ui_state_mut().audio_downmix = mode.into();
+                        c.raw_command(Cmd::SetAudioDownmix {
+                            token,
+                            mode: mode.into(),
+                        });
+                        ui.close();
+                    }
+                }
+            });
+            for delta in [-5., 5.] {
+                if item(
+                    ui,
+                    if delta < 0. {
+                        "Volume down"
+                    } else {
+                        "Volume up"
+                    },
+                ) {
+                    c.set_volume(c.volume + delta);
+                }
+            }
+            if item(ui, if c.muted { "Unmute" } else { "Mute" }) {
+                c.set_muted(!c.muted);
+            }
+            if item(ui, "Audio and subtitle settings…") {
+                s.quick_panel_tab = 2;
+                s.quick_panel_open = true;
+                *opened = true;
+            }
+        }
+        "Video" => {
+            ui.menu_button("Video track", |ui| {
+                ui.set_min_width(180.);
+                if c.ui_state().vlc_video_tracks.is_empty() {
+                    ui.weak("No video tracks");
+                }
+                for t in c.ui_state().vlc_video_tracks.clone() {
+                    if ui.selectable_label(t.selected, label(&t)).clicked() {
+                        c.action_mut().vlc_video = Some(t.id);
+                        ui.close();
+                    }
+                }
+            });
+            ui.menu_button("Deinterlace", |ui| {
+                ui.set_min_width(120.);
+                for (name, on) in [("On", true), ("Off", false)] {
+                    if item(ui, name) {
+                        c.action_mut().vlc_deinterlace = Some(on);
+                    }
+                }
+            });
+            if item(ui, "Fullscreen") {
+                c.toggle_fullscreen();
+            }
+            if item(ui, "Fit window") {
+                let st = c.ui_state_mut();
+                st.view_zoom = 0.;
+                st.view_aspect = "auto".into();
+                st.view_panscan = 0.;
+                view(c);
+            }
+            ui.menu_button("Zoom", |ui| {
+                ui.set_min_width(120.);
+                for z in [0.5_f64, 1., 1.25, 1.5, 2.] {
+                    if item(ui, &format!("{z}×")) {
+                        c.ui_state_mut().view_zoom = z.log2();
+                        view(c);
+                    }
+                }
+            });
+            for kind in ["Aspect ratio", "Crop"] {
+                ui.menu_button(kind, |ui| {
+                    for ratio in ["auto", "16:9", "4:3", "21:9", "1:1"] {
+                        if item(ui, ratio) {
+                            if kind == "Crop" {
+                                c.ui_state_mut().view_crop = ratio.into();
+                                c.raw_command(Cmd::SetCrop {
+                                    token,
+                                    crop: ratio.into(),
+                                });
+                            } else {
+                                c.ui_state_mut().view_aspect = ratio.into();
+                                view(c);
+                            }
+                        }
+                    }
+                });
+            }
+            ui.menu_button("Rotate", |ui| {
+                for angle in [0,90,180,270] {
+                    if item(ui,&format!("{angle}°")) {
+                        c.ui_state_mut().view_rotate=angle;
+                        view(c);
+                    }
+                }
+            });
+            if item(ui, "Take snapshot…") {
+                c.action_mut().vlc_snapshot = true;
+            }
+            if item(ui, "Viewing options…") {
+                s.quick_panel_tab = 1;
+                s.quick_panel_open = true;
+                *opened = true;
+            }
+        }
+        "Subtitle" => {
+            if item(ui, "Add subtitle file…") {
+                c.action_mut().choose_subtitle = true;
+            }
+            ui.menu_button("Subtitle track", |ui| tracks(ui, c, true));
+            if item(ui, "Subtitle appearance…") {
+                s.quick_panel_tab = 3;
+                s.quick_panel_open = true;
+                *opened = true;
+            }
+        }
+        "Tools" => {
+            if item(ui, "Effects and filters…") {
+                s.quick_panel_tab = 1;
+                s.quick_panel_open = true;
+                c.ui_state_mut().panel = None;
+                c.ui_state_mut().subtitles_popup_open = false;
+            }
+            if item(ui, "Media information…") {
+                s.dialog = Some(Dialog::Info);
+            }
+            if item(ui, "Codec information…") {
+                s.dialog = Some(Dialog::Info);
+            }
+            if item(ui, "Messages…") {
+                s.dialog = Some(Dialog::Messages);
+            }
+            if item(ui, "Customize interface…") {
+                s.custom_controls_draft = s.active_controls().to_vec();
+                s.dialog = Some(Dialog::Customize);
+            }
+            if item(ui, "Preferences…") {
+                s.dialog = Some(Dialog::Preferences);
+            }
+        }
+        "View" => {
+            if ui.selectable_label(s.status, "Status bar").clicked() {
+                s.status = !s.status;
+                ui.close();
+            }
+            if item(ui, "Playlist") {
+                s.playlist_open = !s.playlist_open;
+            }
+            if item(ui, "Always on top") {
+                c.action_mut().vlc_toggle_top = true;
+            }
+            if item(ui, "Mini player") {
+                c.ui_state_mut().mini_player = true;
+            }
+            if item(ui, "Picture in picture") {
+                c.action_mut().toggle_pip = true;
+            }
+            if item(ui, "Fullscreen interface") {
+                c.toggle_fullscreen();
+            }
+            if item(
+                ui,
+                if s.compact {
+                    "Expand controls"
+                } else {
+                    "Minimal interface"
+                },
+            ) {
+                s.compact = !s.compact;
+            }
+            if item(ui, "Advanced controls") {
+                s.advanced = !s.advanced;
+                s.compact = false;
+            }
+        }
+        "Help" => {
+            if item(ui, "Keyboard shortcuts…") {
+                s.shortcut_editor=None;
+                s.dialog = Some(Dialog::Help);
+            }
+            if item(ui, "Welcome tour…") {
+                s.welcome_step = 0;
+                s.dialog = Some(Dialog::Welcome);
+            }
+            if item(ui, "About Valor…") {
+                s.dialog = Some(Dialog::About);
+            }
+            if item(ui, "Check for updates…") {
+                c.action_mut().vlc_updates = true;
+            }
+        }
+        _ => {}
+    }
+    if matches!(name, "Tools" | "Audio" | "Subtitle") && item(ui, "Track synchronization…") {
+        s.delays = [c.ui_state().audio_delay_secs, c.ui_state().sub_delay_secs];
+        s.dialog = Some(Dialog::Sync);
+    }
+}
+
+pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut VlcState) {
+    let Some(dialog) = s.dialog else { return };
+    if dialog == Dialog::Preferences {
+        let section = match s.preferences_tab.take() {
+            Some(0) => 0,
+            Some(1) => 2,
+            Some(2) => 1,
+            Some(3) => 3,
+            _ => 7,
+        };
+        if section < 4 {
+            let key = ["settings_playback_advanced","settings_video_advanced","settings_audio_advanced","settings_subtitles_advanced"][section];
+            ctx.data_mut(|d| d.insert_temp(egui::Id::unique(key), true));
+        }
+        c.action_mut().vlc_open_settings = Some(section);
+        s.dialog = None;
+        return;
+    }
+    let pal = palette_from_ctx(ctx);
+    let token = c.snapshot().token;
+    let mut close = false;
+    let width = match dialog {
+        Dialog::Preferences => unreachable!(),
+        Dialog::Customize => 1048_f32,
+        Dialog::Help | Dialog::Welcome => 760_f32,
+        Dialog::Network | Dialog::NewPlaylist => 640_f32,
+        _ => 420_f32,
+    }
+    .min(ctx.content_rect().width() - 48.);
+
+    let modal = egui::Modal::new(Id::unique("vlc_dialog")).frame(if matches!(dialog,Dialog::Customize) {
+        egui::Frame::NONE
+    } else {
+        egui::Frame::new()
+            .fill(pal.panel)
+            .stroke(Stroke::new(1., pal.border))
+            .inner_margin(20)
+            .corner_radius(12)
+    });
+    let modal = if dialog == Dialog::Customize {
+        modal.area(egui::Modal::default_area(Id::unique("vlc_dialog"))
+            .anchor(Align2::CENTER_CENTER, vec2(0., -23.)))
+    } else {
+        modal.area(egui::Modal::default_area(Id::unique("vlc_dialog")).fade_in(false))
+    };
+    let response = modal.show(ctx, |ui| {
+        bar::theme(ui);
+        ui.set_width(width);
+        ui.spacing_mut().item_spacing.y = 10.;
+        match dialog {
+            Dialog::Network => {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Open Network Stream").size(16.).strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if panels::close_icon_button(ui, &pal) {
+                            close = true;
+                        }
+                    });
+                });
+                ui.separator();
+                ui.label(RichText::new("Network URL").strong());
+                ui.label(RichText::new("You can enter one or more links to load.").size(12.).color(pal.text_secondary));
+                ui.add(
+                    egui::TextEdit::multiline(&mut s.url)
+                        .hint_text("e.g., https://www.example.com/stream.avi")
+                        .desired_rows(4)
+                        .desired_width(f32::INFINITY),
+                );
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Playlist Name").strong());
+                    ui.label(RichText::new("(optional)").color(pal.text_muted));
+                });
+                ui.add(
+                    egui::TextEdit::singleline(&mut s.network_playlist_name)
+                        .hint_text("e.g., Favorite TV Channels")
+                        .desired_width(f32::INFINITY),
+                );
+                ui.add_space(6.);
+                let first_url = s.url.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+                let valid = valor_player::is_network_source(std::path::Path::new(first_url));
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if panels::accent_button(ui, &pal, "Play", valid) {
+                            if !s.network_playlist_name.trim().is_empty() {
+                                let urls: Vec<String> = s
+                                    .url
+                                    .lines()
+                                    .map(str::trim)
+                                    .filter(|l| !l.is_empty())
+                                    .map(str::to_owned)
+                                    .collect();
+                                c.action_mut().vlc_playlist =
+                                    Some((s.network_playlist_name.trim().to_owned(), urls));
+                            }
+                            c.action_mut().vlc_url = Some(first_url.into());
+                            close = true;
+                        }
+                    });
+                });
+                return;
+            }
+            Dialog::NewPlaylist => {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("New Playlist").size(16.).strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if panels::close_icon_button(ui, &pal) {
+                            close = true;
+                        }
+                    });
+                });
+                ui.separator();
+                ui.label(RichText::new("Playlist Details").strong());
+                ui.label(
+                    RichText::new("The playlist will be saved and displayed with this title.")
+                        .size(12.)
+                        .color(pal.text_secondary),
+                );
+                let name = s.new_playlist.get_or_insert_with(String::new);
+                ui.add(
+                    egui::TextEdit::singleline(name)
+                        .hint_text("e.g., Favorite Videos")
+                        .desired_width(f32::INFINITY),
+                );
+                ui.separator();
+                ui.label(RichText::new("Select Files").strong());
+                ui.label(
+                    RichText::new("Choose library items or queue items to include.")
+                        .size(12.)
+                        .color(pal.text_secondary),
+                );
+                egui::ScrollArea::vertical().max_height(180.).show(ui, |ui| {
+                    for entry in c.ui_state().vlc_library.files.iter().take(30) {
+                        let p = entry.path.display().to_string();
+                        let mut selected = s.new_playlist_files.contains(&p);
+                        if ui.checkbox(&mut selected, &entry.title).changed() {
+                            if selected {
+                                s.new_playlist_files.push(p);
+                            } else {
+                                s.new_playlist_files.retain(|x| x != &p);
+                            }
+                        }
+                    }
+                    if c.ui_state().vlc_library.files.is_empty() {
+                        ui.weak("Create an empty playlist or add files later from the library.");
+                    }
+                });
+                let trimmed = s.new_playlist.as_deref().unwrap_or("").trim().to_owned();
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        s.new_playlist = None;
+                        s.new_playlist_files.clear();
+                        close = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if panels::accent_button(ui, &pal, "Save", !trimmed.is_empty()) {
+                            c.action_mut().vlc_playlist =
+                                Some((trimmed, std::mem::take(&mut s.new_playlist_files)));
+                            s.new_playlist = None;
+                            close = true;
+                        }
+                    });
+                });
+                return;
+            }
+            Dialog::Customize => {
+                match customize::show(ui,&pal.tokens,&mut s.custom_controls_draft,true) {
+                    Some(true)=>{
+                        let draft=s.custom_controls_draft.clone();
+                        s.advanced=!draft.is_empty();
+                        s.custom_controls=Some(draft.clone());
+                        let mut prefs=c.ui_state().vlc_preferences.clone();
+                        prefs.custom_controls=Some(draft);
+                        c.ui_state_mut().vlc_preferences=prefs.clone();
+                        c.action_mut().vlc_settings=Some(prefs);
+                        close=true;
+                    }
+                    Some(false)=>close=true,
+                    None=>{}
+                }
+                return;
+            }
+            Dialog::Help => {
+                let editor = s.shortcut_editor.get_or_insert_with(||shortcuts::Editor::new(&c.ui_state().vlc_preferences.shortcuts));
+                if let Some(save)=editor.show(ui,&pal) {
+                    if save {
+                        c.ui_state_mut().vlc_preferences.shortcuts=editor.bindings.clone();
+                        c.action_mut().vlc_settings=Some(c.ui_state().vlc_preferences.clone());
+                    }
+                    close=true;
+                }
+                return;
+            }
+            Dialog::Welcome => {
+                welcome_modal(ui, c, s, &pal, &mut close);
+                return;
+            }
+            Dialog::Sync => {
+                ui.heading("Track synchronization");
+                for (label, value) in ["Audio delay", "Subtitle delay"]
+                    .into_iter()
+                    .zip(&mut s.delays)
+                {
+                    ui.horizontal(|ui| {
+                        ui.label(label);
+                        ui.add(
+                            egui::DragValue::new(value)
+                                .speed(0.05)
+                                .range(-60.0..=60.)
+                                .fixed_decimals(2)
+                                .suffix(" s"),
+                        );
+                    });
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Reset").clicked() {
+                        s.delays = [0.; 2];
+                    }
+                    if ui.button("Apply").clicked() {
+                        c.ui_state_mut().audio_delay_secs = s.delays[0];
+                        c.ui_state_mut().sub_delay_secs = s.delays[1];
+                        c.raw_command(Cmd::SetAudioDelay {
+                            token,
+                            secs: s.delays[0],
+                        });
+                        c.raw_command(Cmd::SetSubDelay {
+                            token,
+                            secs: s.delays[1],
+                        });
+                        close = true;
+                    }
+                });
+            }
+            Dialog::Time => {
+                ui.heading("Go to time");
+                ui.label(fmt_time(s.destination));
+                ui.add(
+                    egui::DragValue::new(&mut s.destination)
+                        .range(0.0..=c.duration.max(0.))
+                        .suffix(" seconds"),
+                );
+                if ui.button("Go").clicked() {
+                    c.seek(s.destination);
+                    close = true;
+                }
+            }
+            Dialog::About => {
+                ui.vertical_centered(|ui| {
+                    let (cr, _) = ui.allocate_exact_size(vec2(56., 56.), Sense::hover());
+                    crate::shell::vlc::app_icon_sized(ui, cr.center(), 48.);
+                    ui.add_space(6.);
+                    ui.heading("Valor");
+                    ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
+                    ui.label(RichText::new("Playback powered by mpv").color(pal.text_secondary));
+                });
+            }
+            Dialog::Info => {
+                ui.heading("Media information");
+                let snap = c.snapshot();
+                ui.label(valor_player::resolve_snapshot_title(
+                    snap,
+                    c.ui_state().remote_title.as_deref(),
+                ));
+                ui.label(format!(
+                    "{} × {}   ·   {:.2} fps   ·   {}",
+                    snap.video_width,
+                    snap.video_height,
+                    snap.video_fps,
+                    snap.video_codec.as_deref().unwrap_or("—")
+                ));
+                egui::ScrollArea::vertical()
+                    .max_height(225.)
+                    .show(ui, |ui| {
+                        for track in &snap.tracks {
+                            ui.label(format!("{}   {}", track.kind, label(track)));
+                        }
+                    });
+            }
+            Dialog::Messages => {
+                ui.heading("Playback status");
+                ui.label(format!(
+                    "{:?}   ·   {}",
+                    c.snapshot().state,
+                    fmt_time(c.current_time)
+                ));
+                if let Some(error) = c.error() {
+                    ui.label(error);
+                }
+                if let Some((text, _)) = &s.osd {
+                    ui.label(text);
+                }
+            }
+            Dialog::Preferences => unreachable!(),
+            Dialog::Bookmarks => {
+                ui.heading("Bookmarks");
+                if let Some(fp) = c.ui_state().bookmark_fingerprint.clone() {
+                    if ui.button("Bookmark current time").clicked() {
+                        let now = chrono::Utc::now();
+                        let bm = valor_core::models::Bookmark {
+                            id: format!("vlc-{}", now.timestamp_micros()),
+                            fingerprint: fp,
+                            title: fmt_time(c.current_time),
+                            start_secs: c.current_time,
+                            end_secs: None,
+                            category: "bookmark".into(),
+                            created_at: now,
+                        };
+                        c.ui_state_mut().bookmarks.push(bm.clone());
+                        c.action_mut().bookmarks_added.push(bm);
+                    }
+                }
+                egui::ScrollArea::vertical()
+                    .max_height(225.)
+                    .show(ui, |ui| {
+                        for bm in c.ui_state().bookmarks.clone() {
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .button(format!("{}   {}", fmt_time(bm.start_secs), bm.title))
+                                    .clicked()
+                                {
+                                    c.seek(bm.start_secs);
+                                    close = true;
+                                }
+                                if ui.button("Remove").clicked() {
+                                    c.ui_state_mut().bookmarks.retain(|b| b.id != bm.id);
+                                    c.action_mut().bookmarks_deleted.push(bm.id);
+                                }
+                            });
+                        }
+                    });
+            }
+        }
+        ui.add_space(10.);
+        ui.horizontal(|ui| {
+            let label = if matches!(dialog, Dialog::Sync | Dialog::Time) {
+                "Cancel"
+            } else {
+                "Close"
+            };
+            let btn_w = 88.;
+            let lead = ((ui.available_width() - btn_w) * 0.5).max(0.);
+            ui.add_space(lead);
+            if components::button(ui, &pal.tokens, btn_w, None, label, false).clicked() {
+                close = true;
+            }
+        });
+    });
+    if close || response.should_close() {
+        s.shortcut_editor=None;
+        s.dialog = None;
+    }
+}
+
+/// 3-step Welcome onboarding modal matching Figma pages 15–25.
+fn welcome_modal(
+    ui: &mut Ui,
+    c: &mut PlayerController<'_>,
+    s: &mut VlcState,
+    pal: &VlcPalette,
+    close: &mut bool,
+) {
+    match s.welcome_step {
+        0 => {
+            ui.vertical_centered(|ui| {
+                ui.add_space(12.);
+                let (cr, _) = ui.allocate_exact_size(vec2(64., 64.), Sense::hover());
+                draw_vlc_icon(ui.painter(), cr.center(), 54., 1., pal.accent, VlcIcon::VlcLogo);
+                ui.add_space(8.);
+                ui.label(RichText::new("Welcome to VLC!").size(22.).strong());
+                ui.add_space(6.);
+                ui.label(
+                    RichText::new("A modern, customizable media player experience with library browsing, effects, subtitles, and playback controls.")
+                        .size(13.)
+                        .color(pal.text_secondary),
+                );
+                ui.add_space(16.);
+                ui.label("Choose a Media Folder to get started with");
+                ui.horizontal(|ui| {
+                    if ui.button("Add Media Folder…").clicked() {
+                        c.action_mut().vlc_action = Some(ShellAction::AddFolderPicker);
+                    }
+                });
+            });
+            ui.add_space(18.);
+            ui.horizontal(|ui| {
+                if ui.button("Close").clicked() {
+                    *close = true;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if panels::accent_button(ui, pal, "Next", true) {
+                        s.welcome_step = 1;
+                    }
+                });
+            });
+        }
+        1 => {
+            ui.vertical_centered(|ui| {
+                ui.add_space(8.);
+                ui.label(
+                    RichText::new("Select your preferred theme and color.")
+                        .size(18.)
+                        .strong(),
+                );
+                ui.add_space(16.);
+                let mut prefs = c.ui_state().vlc_preferences.clone();
+                let before = prefs.clone();
+                ui.horizontal(|ui| {
+                    ui.add_space((ui.available_width() - 320.).max(0.) * 0.5);
+                    for (label, val, top_col, bot_col) in [
+                        ("Light", "light", Color32::from_gray(205), Color32::from_gray(205)),
+                        ("Dark", "dark", Color32::from_gray(38), Color32::from_gray(38)),
+                        ("System", "system", Color32::from_gray(195), Color32::from_gray(38)),
+                    ] {
+                        let active = prefs.appearance.eq_ignore_ascii_case(val);
+                        ui.vertical(|ui| {
+                            let (card_r, resp) =
+                                ui.allocate_exact_size(vec2(92., 84.), Sense::click());
+                            ui.painter().rect_filled(card_r.shrink(5.), 10, bot_col);
+                            if val == "system" {
+                                let pts = vec![
+                                    card_r.shrink(5.).left_top(),
+                                    card_r.shrink(5.).right_top(),
+                                    card_r.shrink(5.).right_bottom(),
+                                ];
+                                ui.painter().add(egui::Shape::convex_polygon(
+                                    pts,
+                                    top_col,
+                                    Stroke::NONE,
+                                ));
+                            }
+                            if active {
+                                ui.painter().rect_stroke(
+                                    card_r,
+                                    14,
+                                    Stroke::new(2.5, pal.accent),
+                                    StrokeKind::Inside,
+                                );
+                            }
+                            if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                prefs.appearance = val.into();
+                            }
+                            ui.label(label);
+                        });
+                    }
+                });
+                ui.add_space(14.);
+                panels::accent_swatch_row(ui, pal, &mut prefs.accent);
+                if prefs != before {
+                    c.ui_state_mut().vlc_preferences = prefs.clone();
+                    c.action_mut().vlc_settings = Some(prefs);
+                }
+            });
+            ui.add_space(14.);
+            ui.horizontal(|ui| {
+                if ui.button("Back").clicked() {
+                    s.welcome_step = 0;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if panels::accent_button(ui, pal, "Next", true) {
+                        s.welcome_step = 2;
+                    }
+                });
+            });
+        }
+        _ => {
+            ui.vertical_centered(|ui| {
+                ui.add_space(8.);
+                ui.label(
+                    RichText::new("Learn the basic keyboard shortcuts.")
+                        .size(18.)
+                        .strong(),
+                );
+            });
+            ui.add_space(12.);
+            for (left_k, left_v, right_k, right_v) in [
+                ("Play / Pause", "Space", "Toggle Fullscreen", "F"),
+                ("Seek Backward / Forward", "← / →", "Volume", "↑ / ↓"),
+                ("Previous / Next Item", "P / N", "Show / Hide Queue", "L"),
+                ("Effects & Filters", "E", "Viewing Options", "V"),
+            ] {
+                ui.horizontal(|ui| {
+                    ui.allocate_ui(vec2(ui.available_width() * 0.48, 28.), |ui| {
+                        ui.label(left_k);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.monospace(left_v);
+                        });
+                    });
+                    ui.add_space(16.);
+                    ui.allocate_ui(vec2(ui.available_width(), 28.), |ui| {
+                        ui.label(right_k);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.monospace(right_v);
+                        });
+                    });
+                });
+            }
+            ui.add_space(14.);
+            ui.horizontal(|ui| {
+                if ui.button("Back").clicked() {
+                    s.welcome_step = 1;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if panels::accent_button(ui, pal, "Finish", true) {
+                        *close = true;
+                    }
+                });
+            });
+        }
+    }
+}

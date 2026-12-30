@@ -266,6 +266,11 @@ pub fn lane_range(
     cols: usize,
     h: f32,
 ) -> std::ops::Range<usize> {
+    lane_range_with_edges(ui,id,count,cols,h,false)
+}
+
+pub(crate) fn lane_range_with_edges(ui:&mut Ui,id:Id,count:usize,cols:usize,h:f32,edges:bool)->std::ops::Range<usize>{
+    if edges { ui.data_mut(|d|d.insert_temp(Id::unique("vlc_episode_arrow"),false)); }
     let max = count.saturating_sub(cols);
     let mut start = ui
         .ctx()
@@ -284,19 +289,23 @@ pub fn lane_range(
                 row.left() + 22.
             };
             let center = pos2(x, row.center().y);
-            let rect = Rect::from_center_size(center, vec2(38., 38.));
+            let rect = Rect::from_center_size(center, if edges {vec2(44.,h)}else{vec2(38.,38.)});
             ui.interact(rect, id.with(("lane_arrow",right)), Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand);
             let painter = ui.ctx().layer_painter(LayerId::new(Order::Foreground, id));
+            if edges {
+                painter.rect_filled(rect,0,Color32::from_black_alpha(150));
+            }else{
             painter.circle_filled(center,19.,Color32::from_black_alpha(197));
             painter.circle_stroke(center,18.5,Stroke::new(1.,Color32::from_white_alpha(68)));
+            }
             crate::icons::paint_asset(
                 &painter, Rect::from_center_size(center, vec2(20., 20.)),
                 if right { "caret-right" } else { "caret-left" }, Color32::WHITE,
             );
             if ui.rect_contains_pointer(rect) {
                 ui.ctx()
-                    .data_mut(|d| d.insert_temp(Id::unique("nf_arrow"), true));
+                    .data_mut(|d| d.insert_temp(Id::unique(if edges {"vlc_episode_arrow"}else{"nf_arrow"}), true));
                 if ui.input(|i| i.pointer.primary_clicked()) {
                     start = if right {
                         (start + cols).min(max)

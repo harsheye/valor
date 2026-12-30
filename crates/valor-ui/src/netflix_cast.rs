@@ -104,39 +104,18 @@ pub(super) fn empty(ui: &mut Ui, state: &mut ShellState, t: &ShellTokens, h: f32
     }
 }
 
-pub(super) fn surface(ui: &Ui, r: Rect, t: &ShellTokens, cinema: bool) {
+pub(super) fn surface(ui: &Ui, r: Rect, t: &ShellTokens, _cinema: bool) {
     let p = ui.painter();
-    let wine = if cinema {
-        Color32::from_rgb(35, 20, 24)
-    } else {
-        Color32::from_rgb(73, 22, 50)
-    };
-    p.rect_filled(r, 24, wine);
-
+    let top_col = t.card_fill;
+    p.rect_filled(r, 20, t.window_bg);
     let mut mesh = egui::Mesh::default();
-    for (y, color) in [(r.top() + 24., wine), (r.top() + 145., t.window_bg)] {
+    for (y, color) in [(r.top() + 16., top_col), (r.top() + 120., t.window_bg)] {
         mesh.colored_vertex(pos2(r.left(), y), color);
         mesh.colored_vertex(pos2(r.right(), y), color);
     }
     mesh.add_triangle(0, 1, 2);
     mesh.add_triangle(1, 2, 3);
     p.add(egui::Shape::mesh(mesh));
-    p.rect_filled(
-        Rect::from_min_max(pos2(r.left(), r.top() + 145.), r.max),
-        CornerRadius {
-            nw: 0,
-            ne: 0,
-            sw: 24,
-            se: 24,
-        },
-        t.window_bg,
-    );
-    p.rect_stroke(
-        r,
-        24,
-        Stroke::new(1., t.text_primary.gamma_multiply(0.19)),
-        StrokeKind::Inside,
-    );
 }
 
 fn media_title(state: &ShellState) -> String {
@@ -214,20 +193,22 @@ pub(super) fn header(ui: &mut Ui, state: &mut ShellState, t: &ShellTokens, live:
     } else if cast_icon(&mut buttons, CnxIcon::CloseX, "Close casting", t.text_primary).clicked() {
         state.cast_modal_open = false;
     }
-    if scan
-        && small_pill_button(
-            &mut buttons,
-            if state.cast_snapshot.scanning {
-                "Scanning..."
-            } else {
-                "Rescan"
-            },
-            false,
-            t,
-        )
-        .clicked()
-    {
-        state.cast_actions.push(CastUiAction::Rescan);
+    if scan {
+        let (rr, r_resp) = buttons.allocate_exact_size(vec2(34., 34.), Sense::click());
+        let tip = if state.cast_snapshot.scanning { "Scanning..." } else { "Rescan" };
+        let r_resp = r_resp.on_hover_text(tip).on_hover_cursor(CursorIcon::PointingHand);
+        if r_resp.hovered() {
+            buttons.painter().circle_filled(rr.center(), 17., Color32::from_white_alpha(24));
+        }
+        crate::icons::paint_asset(
+            buttons.painter(),
+            rr.shrink(8.),
+            "arrows-clockwise",
+            if state.cast_snapshot.scanning { t.accent } else { t.text_primary },
+        );
+        if r_resp.clicked() {
+            state.cast_actions.push(CastUiAction::Rescan);
+        }
     }
 }
 
@@ -374,7 +355,7 @@ fn netflix_cast_states() {
                         .iter()
                         .find_map(|s| match &s.shape {
                             egui::Shape::Rect(r)
-                                if r.rect.width() == 680. && r.corner_radius.nw == 24 =>
+                                if r.rect.width() == 680. && r.corner_radius.nw == 20 =>
                             {
                                 Some(r.rect.bottom())
                             }
@@ -417,110 +398,10 @@ fn cinema_select<T: PartialEq + Clone>(
             .font(FontId::proportional(13.))
             .color(t.text_secondary),
     );
-    let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), 34.), Sense::click());
-    let response = response.on_hover_cursor(CursorIcon::PointingHand);
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{name}, {text}"))
-    });
-    let popup = egui::Popup::from_toggle_button_response(&response);
-    let expanded = popup.is_open();
-    let hot = expanded || response.hovered() || response.has_focus();
-    let painter = ui.painter();
-    painter.rect_filled(
-        r,
-        0,
-        if hot {
-            t.hover_fill
-        } else {
-            Color32::from_gray(48)
-        },
-    );
-    let selected = layout_single_line_ellipsis(
-        ui.ctx(),
-        text,
-        FontId::proportional(15.),
-        t.text_primary,
-        (r.width() - 40.).max(1.),
-    );
-    painter.galley(
-        r.left_center() + vec2(10., -selected.size().y / 2.),
-        selected,
-        t.text_primary,
-    );
-    let c = r.right_center() - vec2(16., 0.);
-    let dy = if expanded { -2.5 } else { 2.5 };
-    painter.add(egui::Shape::line(
-        vec![c + vec2(-5., -dy), c + vec2(0., dy), c + vec2(5., -dy)],
-        Stroke::new(1.6, t.text_primary),
-    ));
-    popup
-        .frame(egui::Frame::new().fill(Color32::from_gray(37)))
-        .gap(2.)
-        .width(r.width())
-        .show(|ui| {
-            ui.set_width(r.width());
-            ui.spacing_mut().item_spacing.y = 0.;
-            egui::ScrollArea::vertical()
-                .max_height(288.)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    for (key, label) in items {
-                        let checked = key == value;
-                        let (row, hit) =
-                            ui.allocate_exact_size(vec2(ui.available_width(), 36.), Sense::click());
-                        let hit = hit.on_hover_cursor(CursorIcon::PointingHand);
-                        hit.widget_info(|| {
-                            egui::WidgetInfo::selected(
-                                egui::Role::RadioButton,
-                                true,
-                                checked,
-                                *label,
-                            )
-                        });
-                        let p = ui.painter();
-                        let hot = hit.hovered() || hit.has_focus();
-                        if hot {
-                            p.rect_filled(row, 0, t.hover_fill);
-                        }
-                        if checked {
-                            p.rect_filled(
-                                Rect::from_min_size(row.min, vec2(3., row.height())),
-                                0,
-                                t.accent,
-                            );
-                            draw_icon(
-                                p,
-                                row.left_center() + vec2(17., 0.),
-                                16.,
-                                1.6,
-                                t.text_primary,
-                                CinemaIcon::Check,
-                            );
-                        }
-                        let color = if hot || checked {
-                            t.text_primary
-                        } else {
-                            t.text_secondary
-                        };
-                        let line = layout_single_line_ellipsis(
-                            ui.ctx(),
-                            label,
-                            FontId::proportional(15.),
-                            color,
-                            (row.width() - 40.).max(1.),
-                        );
-                        p.galley(
-                            row.left_center() + vec2(31., -line.size().y / 2.),
-                            line,
-                            color,
-                        );
-                        if hit.clicked() {
-                            value.clone_from(key);
-                            ui.close();
-                        }
-                    }
-                });
-        });
+    let labels: Vec<_> = items.iter().map(|item| item.1).collect();
+    if let Some(idx) = crate::cnx_kit::cnx_select(ui, ui.make_persistent_id(name), ui.available_width(), 34., text, &labels, false) {
+        value.clone_from(&items[idx].0);
+    }
 }
 
 fn select<T: PartialEq + Clone>(
@@ -950,10 +831,10 @@ fn cinema_resolution_list_selects_full_width_rows() {
     for _ in 0..12 { frame(vec![]); }
     let shapes = frame(vec![]);
     assert!(shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
-        if r.fill == tokens.accent && r.rect.size() == vec2(3., 36.))));
+        if r.fill == crate::more::BG && r.rect.height() == 34.)));
     let row = shapes.iter().find_map(|shape| match &shape.shape {
         egui::Shape::Text(text) if text.galley.text() == "1080p" =>
-            Some(pos2(218., text.pos.y + text.galley.size().y / 2.)),
+            Some(pos2(text.pos.x + 94., text.pos.y + text.galley.size().y / 2.)),
         _ => None,
     }).unwrap();
     frame(click(row, true));

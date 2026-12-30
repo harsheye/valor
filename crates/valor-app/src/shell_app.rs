@@ -18,6 +18,14 @@ mod stream_ui;
 mod updates;
 mod episode_mapping;
 mod music;
+
+/// Used by the native screenshot example without opening the user's database.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn render_vlc_music_sample(ui:&mut egui::Ui, state:&mut valor_ui::shell_state::ShellState,items:&[MediaItem]){
+    ui.data_mut(|d|d.insert_temp(egui::Id::unique("vlc_music_skin"),true));
+    music::Music::default().library(ui,items,state,&IconRegistry::new(),&ShellTokens::from_skin_id("vlc"),false);
+}
 mod sound;
 mod lan;
 mod episodes;
@@ -197,6 +205,7 @@ pub struct ValorShellApp {
     opening_media: Option<String>,
     opening_since: std::time::Instant,
     opening_poster: Option<(std::time::Instant, std::path::PathBuf, Option<String>)>,
+    opening_art: Option<String>,
     opening_token: u64,
     torrent: Arc<valor_cast::TorrentStreamer>,
     remote_name_tx: Sender<(String, Option<String>)>,
@@ -217,6 +226,8 @@ pub struct ValorShellApp {
     preloaded_fp: Option<String>,
     hero_autoplay: valor_ui::hero_preview::HeroAutoplay,
     pre_pip_inner_size: Option<egui::Vec2>,
+    pre_pip_position: Option<egui::Pos2>,
+    pip_position: Option<egui::Pos2>,
     file_dialog: Option<(FileDialogKind, String)>,
     pending_leave_confirm: Option<PendingLeave>,
     confirm_quit: bool,
@@ -243,7 +254,7 @@ pub struct ValorShellApp {
     restored_tracks_token: u64,
     pending_track_restore: Option<(u64, Option<i64>, Option<i64>, std::time::Instant)>,
     last_saved_tracks: Option<(String, Option<i64>, Option<i64>)>,
-    last_deleted_session: Option<WatchSession>,
+    last_deleted_session: Option<Vec<WatchSession>>,
     trakt_tx: Sender<valor_ui::history::trakt::TraktSyncEvent>,
     trakt_rx: Receiver<valor_ui::history::trakt::TraktSyncEvent>,
     trakt_ratings_requested: bool,
@@ -260,6 +271,8 @@ pub struct ValorShellApp {
     tray_menu_events: Option<Receiver<tray_icon::menu::MenuEvent>>,
     tray_events: Option<Receiver<tray_icon::TrayIconEvent>>,
     ipc_rx: Option<Receiver<crate::ipc::IpcMessage>>,
+    vlc_extract_path: Option<(PathBuf, bool, bool)>,
+    vlc_extract_slot: Arc<parking_lot::Mutex<Option<(PathBuf, Vec<f32>, Vec<(f64, f64)>)>>>,
     lan: lan::Scheduler,
 }
 
@@ -831,6 +844,7 @@ enum ServerWorkerMsg {
 }
 
 struct BookmarkSyncResult {
+    tmdb_id: Option<u64>,
     fingerprint: String,
     bookmarks: Vec<valor_core::models::Bookmark>,
     tmdb_rating: Option<f32>,
@@ -1047,6 +1061,7 @@ impl ValorShellApp {
             tray_quit_id: None,
             opening_media: None,
             opening_poster: None,
+            opening_art: None,
             opening_since: std::time::Instant::now(),
             opening_token: 0,
             torrent: Arc::new(valor_cast::TorrentStreamer::new()),
@@ -1065,6 +1080,8 @@ impl ValorShellApp {
             preloaded_fp: None,
             hero_autoplay: Default::default(),
             pre_pip_inner_size: None,
+            pre_pip_position: None,
+            pip_position: None,
             file_dialog: None,
             pending_leave_confirm: None,
             confirm_quit: false,
@@ -1107,6 +1124,8 @@ impl ValorShellApp {
             tray_events: None,
             tray_menu_events: None,
             ipc_rx: None,
+            vlc_extract_path: None,
+            vlc_extract_slot: Arc::new(parking_lot::Mutex::new(None)),
         };
         let (trakt_tx, trakt_rx) = std::sync::mpsc::channel();
         app.trakt_tx = trakt_tx;
@@ -1402,6 +1421,10 @@ impl ValorShellApp {
             return;
         }
         self.is_pip = false;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(true));
+        if let Some(pos) = self.pre_pip_position.take() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
+        }
         ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(
             MIN_APP_WIDTH,
             MIN_APP_HEIGHT,
@@ -1436,6 +1459,7 @@ impl ValorShellApp {
         use valor_cast::PlaySourceKind;
         match valor_cast::classify_source(trimmed) {
             PlaySourceKind::Magnet | PlaySourceKind::TorrentFile => {
+                self.network.dismiss_preview();
                 self.open_torrent_source(trimmed);
             }
             PlaySourceKind::DirectStream | PlaySourceKind::HlsPlaylist => {
@@ -1445,6 +1469,7 @@ impl ValorShellApp {
             PlaySourceKind::LocalFile => {
                 let path = PathBuf::from(trimmed);
                 if path.is_file() {
+                    self.network.dismiss_preview();
                     self.start_playback(path);
                 } else {
                     self.player_error = Some(format!(
@@ -1510,6 +1535,10 @@ impl ValorShellApp {
     }
 
     fn leave_video(&mut self, ctx: &egui::Context, snapshot: &valor_player::PlayerSnapshot) {
+        if self.player_ui.vlc_recording {
+            let _ = self.player.record_stream(None);
+            self.player_ui.vlc_recording = false;
+        }
         let waiting = matches!(
             snapshot.state,
             PlaybackState::Loading | PlaybackState::Buffering | PlaybackState::Seeking | PlaybackState::Error
@@ -1548,12 +1577,13 @@ impl ValorShellApp {
     }
 
     fn handle_media_input(&mut self, ctx: &egui::Context) {
-        if self.state.settings.skin_id.eq_ignore_ascii_case("netflix")
+        let vlc = self.state.settings.skin_id == "vlc";
+        if (vlc || self.state.settings.skin_id.eq_ignore_ascii_case("netflix"))
             && !ctx.egui_wants_keyboard_input()
-            && !self.state.search_focused
+            && (vlc || !self.state.search_focused)
             && self.file_dialog.is_none()
             && self.stream_bar.is_none() && !self.network.busy() && self.clipboard_check.is_none()
-            && !self.state.in_settings()
+            && (vlc || !self.state.in_settings())
             && !self.state.cast_modal_open
             && self.state.active_popup.is_none()
             && self.matcher.is_none()
@@ -1576,7 +1606,7 @@ impl ValorShellApp {
                     Ok(link) => self.play_any_source(&link),
                     Err(code) => self.clipboard_error = Some(code),
                 }
-            } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::V)) {
+            } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::V) || (!vlc && i.consume_key(egui::Modifiers::CTRL, egui::Key::V))) {
                 // macOS emits a key press for Ctrl+V and a Paste event for Cmd+V.
                 self.open_from_clipboard();
             }
@@ -1589,6 +1619,23 @@ impl ValorShellApp {
         }
         let snapshot = self.player.snapshot().read().clone();
         let video_active = snapshot.state != PlaybackState::Idle || self.opening_media.is_some();
+        if !video_active && self.state.settings.skin_id.eq_ignore_ascii_case("vlc")
+            && self.state.selected_nav == NavItem::Scans && self.state.selected_folder.is_none()
+            && self.state.exclude_modal_root.is_none() && self.pending_remove.is_none()
+            && self.file_dialog.is_none() && !self.state.cast_modal_open
+        {
+            let folders = ctx.input_mut(|i| {
+                let mut folders = Vec::new();
+                i.raw.dropped_files.retain(|file| {
+                    if !file.path().is_dir() { return true; }
+                    folders.push(file.path().to_path_buf());
+                    false
+                });
+                folders
+            });
+            for folder in folders { self.register_media_folder(folder); }
+            if ctx.input(|i| i.raw.dropped_files.is_empty()) { return; }
+        }
         // Let the explorer resolve the actual folder under the pointer.
         let explorer = self.state.selected_folder.is_some()
             || (self.state.selected_nav == NavItem::Library
@@ -2035,7 +2082,7 @@ impl ValorShellApp {
     }
 
     fn resume_secs_for(&self, path: &std::path::Path) -> f64 {
-        if !self.state.settings.pause_info_card || self.is_local_clip(path) {
+        if !self.state.settings.save_playback_progress || self.is_local_clip(path) {
             return 0.0;
         }
         let Some(fp) = self.fingerprint_for_path(path) else {
@@ -2155,6 +2202,7 @@ impl ValorShellApp {
     }
 
     fn begin_opening(&mut self, name: String) {
+        self.opening_art = None;
         self.player_error = None;
         *self.player_render_error.lock() = None;
         self.stream_bar = None;
@@ -2341,6 +2389,49 @@ impl ValorShellApp {
         self.playback_item_lookup = None;
     }
 
+    pub(super) fn ensure_network_playlist_item_registered(&mut self, url: &str) {
+        if self.items.iter().any(|item| item.file_path.eq_ignore_ascii_case(url)) {
+            return;
+        }
+        let fingerprint = valor_core::network_history::key(url);
+        let title = self
+            .resolved_network_title(&fingerprint, Some(url))
+            .or_else(|| {
+                url.rsplit('/')
+                    .find(|seg| !seg.trim().is_empty())
+                    .map(|seg| seg.split('?').next().unwrap_or(seg).to_string())
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| url.to_owned());
+        let id = uuid_like_id(&fingerprint);
+        let item = MediaItem {
+            peer_metadata: None,
+            id,
+            fingerprint,
+            file_path: url.to_owned(),
+            title,
+            duration: 0.0,
+            size_bytes: 0,
+            width: None,
+            height: None,
+            is_hdr: false,
+            video_codec: None,
+            audio_codec: None,
+            series_id: None,
+            season_number: None,
+            episode_number: None,
+            is_missing: false,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        };
+        if let Err(error) = self.db.upsert_item(&item) {
+            tracing::warn!(%error, "Could not register network playlist item");
+            return;
+        }
+        self.items.push(item);
+        self.playback_item_lookup = None;
+    }
+
     fn remember_history_media(&mut self, fp:&str) {
         let Some(mut saved)=self.items.iter().chain(self.state.library_cache.active_items.iter())
             .find(|m|m.fingerprint==fp).cloned() else{return};
@@ -2446,7 +2537,7 @@ impl ValorShellApp {
         let is_autosave = self.resume_save_state.last_key.as_deref() == Some(save_key.as_str());
         if is_autosave
             && position.completed == self.resume_save_state.last_completed
-            && self.resume_save_state.last_saved_at.elapsed() < std::time::Duration::from_secs(20)
+            && self.resume_save_state.last_saved_at.elapsed() < std::time::Duration::from_secs(10)
         {
             return;
         }
@@ -2480,6 +2571,9 @@ impl ValorShellApp {
         };
         match result {
             Ok(()) => {
+                if is_remote && self.state.settings.network_cache.retention_minutes > 0 {
+                    self.network.checkpoint_zip_for(&self.db, path, &fingerprint);
+                }
                 if let Some(r)=self.state.all_remote_items.iter_mut().find(|r|r.server_kind=="network-zip" && r.fingerprint==fingerprint){
                     r.duration_secs=duration_secs;
                     self.state.bump_data_revision();
@@ -3375,6 +3469,7 @@ impl eframe::App for ValorShellApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        valor_ui::icons::Icon::set_theme(ui.ctx(), &self.state.settings.skin_id);
         if self.quit_requested { return; }
         if self.confirm_quit {
             match stream_ui::confirm_quit(ui.ctx()) {
@@ -3537,8 +3632,16 @@ impl eframe::App for ValorShellApp {
             }
         }
 
+        let dialog_theme = (self.state.settings.skin_id == "vlc").then(|| {
+            use valor_ui::skins::vlc::tokens::{VlcPalette,raw};
+            let accent = self.state.settings.vlc_player_accent.map(|[r,g,b]| egui::Color32::from_rgb(r,g,b)).unwrap_or(raw::DARK_ACCENT_MAIN);
+            VlcPalette::resolve(&ctx,&self.state.settings.vlc_appearance,accent).tokens
+        });
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("vlc_dialog_theme"),dialog_theme));
         self.poll_clipboard(&ctx);
         self.poll_network(ui);
+        let archive_overlay = self.network.archive.is_some()
+            .then(|| valor_ui::hero_preview::take_overlay(&ctx)).flatten();
         self.poll_torrent_ui(&ctx);
         let is_focused = ctx.input(|i| i.viewport().focused.unwrap_or(true)
             && !i.viewport().minimized.unwrap_or(false));
@@ -3682,7 +3785,8 @@ impl eframe::App for ValorShellApp {
             }
         }
         while let Ok(res) = self.bookmark_sync_rx.try_recv() {
-            if self.player_ui.bookmark_fingerprint.as_deref() == Some(res.fingerprint.as_str()) {
+            if self.player_ui.bookmark_fingerprint.as_deref() == Some(res.fingerprint.as_str())
+                && self.player_ui.bookmark_tmdb.is_none_or(|id| res.tmdb_id == Some(id)) {
                 if res.tmdb_rating.is_some() {
                     self.player_ui.active_tmdb_rating = res.tmdb_rating;
                 }
@@ -4045,7 +4149,8 @@ impl eframe::App for ValorShellApp {
                         self.request_quit(&ctx);
                     } else if self.state.settings.end_of_collection_action == "replay" && !ended.queue.is_empty() {
                         let _ = self.player.send(PlayerCommand::JumpToQueue { token, index: 0 });
-                    } else if self.state.settings.end_of_collection_action != "stay_open" {
+                    } else if self.state.settings.end_of_collection_action != "stay_open"
+                        && !(self.is_pip && self.state.settings.skin_id.eq_ignore_ascii_case("vlc")) {
                         self.leave_video(&ctx, &ended);
                     }
                     ctx.request_repaint();
@@ -4061,12 +4166,21 @@ impl eframe::App for ValorShellApp {
                         continue;
                     }
                     self.player_error = None;
-                    // First real frame is on screen: the loading overlay
-                    // may finally retire (it must never drop earlier —
-                    // see the opening gate in update()).
+                    tracing::debug!(token, "player entered playing state");
                     self.opening_media = None;
         self.pending_leave_confirm = None;
                     self.resolving_magnet = None;
+                }
+                PlayerEvent::StateChanged {
+                    state: PlaybackState::Paused,
+                    ..
+                } => {
+                    let snap = self.player.snapshot().read().clone();
+                    if let Some(path) = snap.path.as_deref().filter(|_| {
+                        snap.position_secs > 1.0 && !snap.retry_in_progress
+                    }) {
+                        self.save_playback_session(path, snap.position_secs, snap.duration_secs);
+                    }
                 }
                 PlayerEvent::StateChanged {
                     state: PlaybackState::Buffering,
@@ -4088,6 +4202,15 @@ impl eframe::App for ValorShellApp {
             }
         }
         let mut snapshot = self.player.snapshot().read().clone();
+        if matches!(snapshot.state, PlaybackState::Playing | PlaybackState::Paused)
+            && snapshot.position_secs > 1.0
+            && !snapshot.retry_in_progress
+            && self.resume_save_state.last_saved_at.elapsed() >= std::time::Duration::from_secs(10)
+        {
+            if let Some(path) = snapshot.path.as_deref() {
+                self.save_playback_session(path, snapshot.position_secs, snapshot.duration_secs);
+            }
+        }
         self.state.file_share.update(&snapshot);
         let video_playing = snapshot.state == PlaybackState::Playing;
         let activity = if video_playing { Some("Watching video") }
@@ -4329,8 +4452,10 @@ impl eframe::App for ValorShellApp {
             if let Ok(handle) = _frame.window_handle() {
                 if let RawWindowHandle::AppKit(handle) = handle.as_raw() {
                     let netflix = self.state.settings.skin_id.eq_ignore_ascii_case("netflix");
-                    let (x, y) = if !netflix {
+                    let (x, y) = if self.state.settings.skin_id.eq_ignore_ascii_case("vlc") {
                         (20., 20.)
+                    } else if !netflix {
+                        (20., 15.)
                     } else if self.state.is_nav_collapsed {
                         (20., 19.)
                     } else {
@@ -4341,24 +4466,13 @@ impl eframe::App for ValorShellApp {
                 }
             }
         }
-        if in_player {
+        let player_settings = in_player && self.state.in_settings() && self.state.settings.skin_id == "vlc";
+        if in_player && !player_settings {
             let fullscreen = self.is_fullscreen || ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
             let pinned = pin_video_window(self.is_pip || self.state.settings.always_on_top, fullscreen);
             self.set_window_pinned(&ctx, pinned);
             self.hero_preview.stop();
             self.hero_autoplay = Default::default();
-            // Periodic resume autosave (every ~20s while playing/paused):
-            // resume must survive a crash/kill, not just clean exits.
-            // The save guard inside save_playback_session de-dupes rapid calls.
-            if matches!(snapshot.state, PlaybackState::Playing | PlaybackState::Paused)
-                && (self.resume_save_state.last_saved_at.elapsed() >= std::time::Duration::from_secs(20)
-                    || (!self.resume_save_state.last_completed
-                        && trakt_watch::completed(snapshot.position_secs, snapshot.duration_secs)))
-            {
-                if let Some(path) = snapshot.path.clone() {
-                    self.save_playback_session(&path, snapshot.position_secs, snapshot.duration_secs);
-                }
-            }
             // Preload next episode/item segments when <10 min remain so
             // "play next" is instant (server-side HLS warmed via HEAD-less
             // GET of the playlist through the share session cache). Local
@@ -4513,8 +4627,12 @@ impl eframe::App for ValorShellApp {
             if fingerprint != self.player_ui.bookmark_fingerprint || snapshot.state != PlaybackState::Playing {
                 self.last_telemetry_tick = std::time::Instant::now();
             }
-            if named || fingerprint != self.player_ui.bookmark_fingerprint {
-                if let Some(fp) = fingerprint.as_ref().filter(|_| self.state.settings.keep_watch_history) {
+            let resolved_id = fingerprint.as_ref().and_then(|fp| self.state.tmdb_library_details.get(fp))
+                .map(|info| info.tmdb_id);
+            let match_changed = resolved_id.is_some() && resolved_id != self.player_ui.bookmark_tmdb;
+            if named || match_changed || fingerprint != self.player_ui.bookmark_fingerprint {
+                self.player_ui.bookmark_tmdb = resolved_id;
+                if let Some(fp) = fingerprint.as_ref().filter(|_| self.state.settings.keep_watch_history && fingerprint != self.player_ui.bookmark_fingerprint) {
                     if let Err(error) = self.db.record_media_play(fp) {
                         tracing::warn!(%error, "Could not record playback start");
                     } else {
@@ -4555,10 +4673,11 @@ impl eframe::App for ValorShellApp {
                         self.state.tmdb_series_cache.get(&valor_ui::shell_state::ShellState::tmdb_cache_key(name))
                     });
                     // Jellyfin episode ProviderIds identify an episode, not its parent show.
-                    let identity = peer.filter(|p| p.server_kind == "valor" || p.episode_number.is_none());
+                    let identity = peer.filter(|p| matches!(p.server_kind.as_str(), "valor" | "network-zip" | "network-direct") || p.episode_number.is_none());
                     let mut lookup = segments::Lookup {
-                        tmdb: identity.and_then(|p|p.tmdb_id).or_else(||local.as_ref()?.metadata.tmdb_id)
-                            .or_else(||self.state.media_telemetry.get(&fp)?.tmdb_id),
+                        tmdb: resolved_id.or_else(|| identity.and_then(|p|p.tmdb_id)).or_else(||local.as_ref()?.metadata.tmdb_id)
+                            .or_else(||self.state.media_telemetry.get(&fp)?.tmdb_id)
+                            .or_else(|| details.map(|d| d.tmdb_id)),
                         imdb: identity.and_then(|p|p.imdb_id.clone()).or_else(||details?.imdb_id.clone()),
                         rating: peer.and_then(|p|p.tmdb_rating).or_else(||details.map(|d| d.vote_average)),
                         tvdb: None, mapping: None,
@@ -4600,6 +4719,7 @@ impl eframe::App for ValorShellApp {
                     let duration_secs = if snapshot.duration_secs > 1. { snapshot.duration_secs }
                         else { matched_item.map(|i|i.duration).or_else(||peer.map(|p|p.duration_secs)).unwrap_or_default() };
                     let title = if direct { parsed.title.clone() } else { title };
+                    let network_peer = peer.is_some_and(|p| matches!(p.server_kind.as_str(), "network-zip" | "network-direct"));
                     let search = peer.is_none() && !direct;
                     let art = self.telemetry_tx.clone();
                     let cached = details.is_some_and(|d| d.poster_path.as_ref().is_some_and(|p| p.is_file()) && !d.overview.is_empty());
@@ -4608,7 +4728,7 @@ impl eframe::App for ValorShellApp {
                     }
                     std::thread::spawn(move || {
                         let kind = if episode.is_some() || season.is_some() { "tv" } else { "movie" };
-                        if direct && stream_title.is_some() && lookup.tmdb.is_none() && !tmdb_token.is_empty() {
+                        if (network_peer || (direct && stream_title.is_some())) && lookup.tmdb.is_none() && !tmdb_token.is_empty() {
                             lookup.tmdb = network_titles::search_id(&tmdb_token, kind, &parsed.title, parsed.year);
                         }
                         let artwork_id = lookup
@@ -4756,6 +4876,10 @@ impl eframe::App for ValorShellApp {
                 }
             }
             let zip_opening = self.zip_opening(&snapshot);
+            if self.is_pip && self.state.settings.skin_id.eq_ignore_ascii_case("vlc") {
+                self.render_in_app_mini_video(&ctx, 1., 0., 0.);
+                return;
+            }
             let tokens = &self.tokens;
             let icons = &self.icons;
             let full_layout = !self.is_pip && valor_ui::player_ui::fullscreen_layout(&ctx, self.is_fullscreen);
@@ -4893,12 +5017,27 @@ impl eframe::App for ValorShellApp {
             } else {
                 SurfaceFit::Original
             };
-            let mut video_shape = video_surface(video_rect, callback_error, Some(snapshot.token), 0., fit, Some(ctx.clone()),
-                move |fbo, w, h, cached| bridge.render_frame(fbo, w, h, cached));
+            let frame_id = egui::Id::unique("remote_first_render");
+            let token = snapshot.token;
+            let started = self.opening_since;
+            let waiting = self.opening_art.is_some()
+                && ctx.data(|data| data.get_temp::<u64>(frame_id)) != Some(token);
+            let wake = (waiting && snapshot.video_width > 0 && matches!(snapshot.state, PlaybackState::Playing | PlaybackState::Paused))
+                .then(|| ctx.clone());
+            let mut video_shape = video_surface(video_rect, callback_error, Some(token), 0., fit, Some(ctx.clone()),
+                move |fbo, w, h, cached| {
+                    let fresh = bridge.render_frame(fbo, w, h, cached && wake.is_none())?;
+                    if let Some(ctx) = wake.as_ref().filter(|_| fresh) {
+                        ctx.data_mut(|data| data.insert_temp(frame_id, token));
+                        tracing::info!(token, elapsed_ms = started.elapsed().as_millis() as u64, "first remote frame rendered");
+                        ctx.request_repaint();
+                    }
+                    Ok(fresh)
+                });
             // Use a single overlay under the controls. A prepared decoder
             // already has a frame, so it doesn't need the full open animation.
             let now = std::time::Instant::now();
-            let alpha = if self.state.settings_reduce_motion || snapshot.video_transition.is_some() {
+            let alpha = if self.opening_art.is_some() || self.state.settings_reduce_motion || snapshot.video_transition.is_some() {
                 self.video_fade_done_token = snapshot.token;
                 self.video_fade_started = None;
                 snapshot.video_transition.filter(|_| !self.state.settings_reduce_motion)
@@ -4963,6 +5102,220 @@ impl eframe::App for ValorShellApp {
                     audio_changes.push(change);
                 }
             };
+            if self.player_ui.vlc_recording
+                && (self.state.settings.skin_id != "vlc"
+                    || self.player_ui.vlc_loaded_token != Some(snapshot.token))
+            {
+                let _ = self.player.record_stream(None);
+                self.player_ui.vlc_recording = false;
+            }
+            if self.state.settings.skin_id == "vlc" {
+                use valor_ui::skins::vlc::data::{Preferences,Entry};
+                self.player_ui.vlc_preferences = Preferences::read(&self.state.settings);
+                self.player_ui.waveform_enabled = self.state.settings.vlc_waveform_seekbar;
+                self.player_ui.sub_timeline_enabled = self.state.settings.vlc_subtitle_timeline;
+                if let Some((done_path, peaks, cues)) = self.vlc_extract_slot.lock().take() {
+                    if snapshot.path.as_ref() == Some(&done_path) {
+                        if !peaks.is_empty() {
+                            self.player_ui.waveform_path = Some(done_path.clone());
+                            self.player_ui.waveform_peaks = peaks;
+                        }
+                        if !cues.is_empty() {
+                            self.player_ui.sub_timeline_path = Some(done_path);
+                            self.player_ui.sub_timeline_cues = cues;
+                        }
+                    }
+                }
+                let want_wave = self.state.settings.vlc_waveform_seekbar;
+                let want_subs = self.state.settings.vlc_subtitle_timeline;
+                let active_key = snapshot
+                    .path
+                    .as_ref()
+                    .filter(|p| !valor_player::is_network_source(p) && p.is_file())
+                    .map(|p| (p.clone(), want_wave, want_subs));
+                if active_key != self.vlc_extract_path {
+                    let prev_path = self.vlc_extract_path.as_ref().map(|k| k.0.clone());
+                    let next_path = active_key.as_ref().map(|k| k.0.clone());
+                    let need_wave = want_wave && (prev_path != next_path || self.player_ui.waveform_peaks.is_empty());
+                    let need_subs = want_subs && (prev_path != next_path || self.player_ui.sub_timeline_cues.is_empty());
+                    self.vlc_extract_path = active_key.clone();
+                    if prev_path != next_path {
+                        self.player_ui.waveform_peaks.clear();
+                        self.player_ui.waveform_path = None;
+                        self.player_ui.sub_timeline_cues.clear();
+                        self.player_ui.sub_timeline_path = None;
+                    }
+                    if let Some((target, _, _)) = active_key {
+                        if need_wave || need_subs {
+                            let slot = Arc::clone(&self.vlc_extract_slot);
+                            let ctx_clone = ctx.clone();
+                            std::thread::Builder::new()
+                                .name("vlc-media-extract".into())
+                                .spawn(move || {
+                                    let peaks = if need_wave {
+                                        valor_player::audio_graph::extract_waveform_peaks(&target, 120)
+                                            .unwrap_or_default()
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    let cues = if need_subs {
+                                        let sidecar =
+                                            valor_player::audio_graph::find_sidecar_subtitle(&target)
+                                                .map(|sp| {
+                                                    valor_player::audio_graph::parse_subtitle_cues(&sp)
+                                                })
+                                                .unwrap_or_default();
+                                        if !sidecar.is_empty() {
+                                            sidecar
+                                        } else {
+                                            valor_player::audio_graph::extract_embedded_subtitle_cues(
+                                                &target,
+                                            )
+                                        }
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    *slot.lock() = Some((target, peaks, cues));
+                                    ctx_clone.request_repaint();
+                                })
+                                .ok();
+                        }
+                    }
+                }
+                if self.player_ui.sub_timeline_enabled
+                    && self.player_ui.sub_timeline_cues.is_empty()
+                    && !self.player_ui.current_subtitle_cue.trim().is_empty()
+                    && snapshot.position_secs.is_finite()
+                {
+                    let pos = snapshot.position_secs.max(0.0);
+                    let cues = &mut self.player_ui.sub_timeline_cues;
+                    if let Some(last) = cues.last_mut() {
+                        if pos >= last.0 && pos <= last.1 + 0.8 {
+                            last.1 = last.1.max(pos + 2.0);
+                        } else if cues.len() < 2000 {
+                            cues.push((pos, pos + 2.0));
+                        }
+                    } else {
+                        cues.push((pos, pos + 2.0));
+                    }
+                }
+                let lib=&mut self.player_ui.vlc_library;
+                let rev=(self.state.data_revision,self.items.len(),self.state.playlists.len(),self.sessions.len(),self.folders.len());
+                if lib.revision!=Some(rev) {
+                    lib.files=std::sync::Arc::new(self.items.iter().filter(|m|!m.is_missing).map(|m|{
+                        let path=PathBuf::from(&m.file_path);
+                        let pos=self.positions.get(&m.fingerprint);
+                        Entry{title:m.title.clone(),audio:valor_core::path_utils::audio_mime(&path).is_some(),path,fingerprint:m.fingerprint.clone(),duration:m.duration,
+                            progress:pos.map_or(0.,|v|(v.position_secs/v.duration_secs.max(1.)) as f32),watched:pos.is_some_and(|v|v.completed)}
+                    }).collect());
+                    let mut folder_list = self.folders.clone();
+                    for item in self.items.iter().filter(|m| !m.is_missing) {
+                        if let Some(parent) = PathBuf::from(&item.file_path).parent() {
+                            if !folder_list.iter().any(|f| path_is_within(parent, f)) && !folder_list.contains(&parent.to_path_buf()) {
+                                folder_list.push(parent.to_path_buf());
+                            }
+                        }
+                    }
+                    folder_list.sort();
+                    lib.folders = folder_list;
+                    let mut seen_recent = std::collections::HashSet::new();
+                    let mut recent_entries = Vec::new();
+                    for session in &self.sessions {
+                        if !seen_recent.insert(session.fingerprint.clone()) {
+                            continue;
+                        }
+                        let pos = self.positions.get(&session.fingerprint);
+                        let resolved_path = self
+                            .items
+                            .iter()
+                            .find(|item| item.fingerprint == session.fingerprint && !item.is_missing)
+                            .map(|m| PathBuf::from(&m.file_path))
+                            .or_else(|| self.remote_stream_urls.get(&session.fingerprint).map(PathBuf::from))
+                            .or_else(|| {
+                                self.state
+                                    .network_tiles
+                                    .get(&session.fingerprint)
+                                    .filter(|m| !m.file_path.is_empty())
+                                    .map(|m| PathBuf::from(&m.file_path))
+                            })
+                            .or_else(|| {
+                                valor_core::network_history::is_network(&session.fingerprint)
+                                    .then(|| PathBuf::from(&session.fingerprint))
+                            });
+                        let Some(path) = resolved_path else { continue };
+                        let title = if !session.item_title.trim().is_empty() {
+                            session.item_title.clone()
+                        } else {
+                            path.file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .into_owned()
+                        };
+                        let dur = pos.map_or(session.end_pos_secs.max(0.), |p| p.duration_secs.max(0.));
+                        let prog = pos.map_or(0., |p| {
+                            if p.duration_secs > 0. {
+                                (p.position_secs / p.duration_secs).clamp(0., 1.) as f32
+                            } else {
+                                0.
+                            }
+                        });
+                        recent_entries.push(Entry {
+                            title,
+                            audio: valor_core::path_utils::audio_mime(&path).is_some(),
+                            path,
+                            fingerprint: session.fingerprint.clone(),
+                            duration: dur,
+                            progress: prog,
+                            watched: session.completed || pos.is_some_and(|p| p.completed),
+                        });
+                        if recent_entries.len() >= 30 {
+                            break;
+                        }
+                    }
+                    lib.recent = std::sync::Arc::new(recent_entries);
+                    lib.network = self
+                        .state
+                        .network_tiles
+                        .values()
+                        .filter(|m| !m.file_path.is_empty())
+                        .map(|m| {
+                            let pos = self.positions.get(&m.fingerprint);
+                            Entry {
+                                title: m.title.clone(),
+                                audio: false,
+                                path: PathBuf::from(&m.file_path),
+                                fingerprint: m.fingerprint.clone(),
+                                duration: m.duration,
+                                progress: pos.map_or(0., |v| {
+                                    (v.position_secs / v.duration_secs.max(1.)).clamp(0., 1.) as f32
+                                }),
+                                watched: pos.is_some_and(|v| v.completed),
+                            }
+                        })
+                        .collect();
+                    lib.playlists=self.state.playlists.iter().map(|p|(p.id.clone(),p.name.clone())).collect();
+                    lib.playlist_counts = self.state.playlists.iter().map(|p|(p.id.clone(), p.item_ids.len())).collect();
+                    lib.favorites=self.state.favourites.clone();
+                    lib.revision=Some(rev);
+                }
+            }
+            if self.state.settings.skin_id == "vlc"
+                && (self.player_ui.vlc_loaded_token != Some(snapshot.token)
+                    || snapshot.video_width > 0 && !self.player_ui.vlc_video_ready)
+            {
+                self.player_ui.vlc_loaded_token = Some(snapshot.token);
+                self.player_ui.vlc_video_ready = snapshot.video_width > 0;
+                self.player_ui.vlc_video_tracks = self.player.video_tracks();
+                self.player_ui.vlc_recent = self
+                    .player_ui
+                    .vlc_library
+                    .recent
+                    .iter()
+                    .take(15)
+                    .map(|e| e.path.clone())
+                    .collect();
+            }
+
             self.player_ui.auto_next = self.state.settings.auto_next;
             self.player_ui.auto_skip_intro = self.state.settings.auto_skip_intro;
             self.player_ui.auto_skip_outro = self.state.settings.auto_skip_outro;
@@ -5127,6 +5480,17 @@ impl eframe::App for ValorShellApp {
                 &mut send,
                 Some(&mut artwork),
             );
+            if waiting && remote_error.is_none() && snapshot.video_width > 0 && player_error_display.is_none() {
+                let art = self.opening_art.as_ref().and_then(|fp| self.state.tmdb_library_details.get(fp));
+                if let Some(path) = art.and_then(|info| info.backdrop_path.as_ref().or(info.poster_path.as_ref())) {
+                    if let Some(tex) = self.textures.get_or_request(&ctx, &path.to_string_lossy(), Some(path)) {
+                        valor_ui::design_tokens::paint_cover_image(ui, tex, video_rect, egui::CornerRadius::ZERO);
+                    }
+                }
+                ui.painter().rect_filled(video_rect, 0, egui::Color32::from_black_alpha(155));
+                valor_ui::spinner::playback_spinner(ui, video_rect.center(),
+                    valor_ui::spinner::cinema_radius(video_rect), stream_ui::RED, stream_reduced);
+            }
             if let Some(raw) = remote_error {
                 use valor_ui::playback_dialog::Choice;
                 match stream_ui::remote_issue(ui, stream_reduced, raw, stream_ui::Recovery::Retry) {
@@ -5274,7 +5638,7 @@ impl eframe::App for ValorShellApp {
                         snapshot.duration_secs,
                     );
                 }
-                let resume_pos = if self.state.settings.pause_info_card && !self.is_local_clip(std::path::Path::new(&item_id)) {
+                let resume_pos = if self.state.settings.save_playback_progress && !self.is_local_clip(std::path::Path::new(&item_id)) {
                     self.player_ui
                         .series_data
                         .as_ref()
@@ -5346,10 +5710,22 @@ impl eframe::App for ValorShellApp {
                     self.pre_pip_inner_size =
                         ctx.input(|i| i.viewport().inner_rect.map(|r| r.size()));
                     self.is_pip = true;
+                    if self.state.settings.skin_id.eq_ignore_ascii_case("vlc") {
+                        self.pre_pip_position = ctx.input(|i| i.viewport().outer_rect.map(|r| r.min));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(391.,339.)));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(391.,339.)));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(false));
+                        if let Some(pos) = self.pip_position {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
+                        }
+                        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("vlc_pip_queue"), false));
+                        tracing::debug!(token=snapshot.token,"entering VLC PiP");
+                    } else {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(260.0, 146.0)));
                     ctx.request_repaint();
                     ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(420.0, 236.0)));
+                    }
                 } else {
                     self.exit_pip(&ctx);
                 }
@@ -5394,6 +5770,113 @@ impl eframe::App for ValorShellApp {
                         }
                     }
                 }
+            }
+            if self.player_ui.player_skin == "vlc" {
+                if let Some(section) = action.vlc_open_settings {
+                    self.state.open_settings();
+                    self.state.settings_section = section;
+                    ctx.request_repaint();
+                }
+                if let Some(settings)=action.vlc_settings.take(){
+                    let before = valor_player::service::VideoPreferences::from(&self.state.settings);
+                    settings.apply(&mut self.state.settings);
+                    if before != (&self.state.settings).into() {
+                        self.apply_video_preferences();
+                    }
+                    tracing::debug!("Updated player preferences");
+                    self.state.persist_settings();
+                }
+                if let Some((name,paths))=action.vlc_playlist.take(){
+                    self.create_playlist(name,paths);
+                    self.player_ui.vlc_library.revision=None;
+                }
+                if action.vlc_updates {
+                    self.state.update_check_requested = true;
+                    self.state.update_open = true;
+                }
+                if action.vlc_action == Some(ShellAction::QuitApplication) {
+                    if self.state.settings.confirm_quit_while_playing && matches!(snapshot.state, PlaybackState::Playing|PlaybackState::Buffering|PlaybackState::Seeking) {
+                        self.confirm_quit=true;
+                        ctx.request_repaint();
+                    } else {
+                        self.request_quit(&ctx);
+                    }
+                    return;
+                }
+                let mut result = Ok(());
+                if let Some(id) = action.vlc_video {
+                    result = self.player.select_video_track(id);
+                    self.player_ui.vlc_video_tracks = self.player.video_tracks();
+                }
+                if let Some(enabled) = action.vlc_deinterlace {
+                    result = self.player.set_deinterlace(enabled);
+                }
+                if action.vlc_record {
+                    if self.player_ui.vlc_recording {
+                        result = self.player.record_stream(None);
+                        if result.is_ok() {
+                            self.player_ui.vlc_recording = false;
+                        }
+                    } else if let Some(path) = rfd::FileDialog::new()
+                        .set_file_name("Recording.mkv")
+                        .save_file()
+                    {
+                        result = self.player.record_stream(Some(&path));
+                        self.player_ui.vlc_recording = result.is_ok();
+                    }
+                }
+                if let Err(e) = result {
+                    self.player_ui.playback_notice = Some((
+                        e,
+                        std::time::Instant::now() + std::time::Duration::from_secs(4),
+                    ));
+                }
+                if let Some(cmd) = action.vlc_action.take() {
+                    match cmd {
+                        ShellAction::PlayPlaylist(_)
+                        | ShellAction::ShufflePlaylist(_)
+                        | ShellAction::CreatePlaylistWithItems { .. }
+                        | ShellAction::DeletePlaylist(_)
+                        | ShellAction::RenamePlaylist { .. }
+                        | ShellAction::AddToPlaylist { .. }
+                        | ShellAction::RemoveFromPlaylist { .. }
+                        | ShellAction::OpenAddToPlaylistModal(_)
+                        | ShellAction::OpenInExplorer(_)
+                        | ShellAction::MarkMovieWatched { .. }
+                        | ShellAction::ToggleFavourite(_)
+                        | ShellAction::EnqueueMedia(_)
+                        | ShellAction::AddFolderPicker
+                        | ShellAction::ScanAllFolders
+                        | ShellAction::ClearHistory { .. } => {
+                            self.apply_shell_action(cmd,&ctx);
+                            self.player_ui.vlc_library.revision=None;
+                        }
+                        _=>self.vlc_media_action(cmd,&snapshot),
+                    }
+                }
+                if let Some(url) = action.vlc_url.take() {
+                    self.play_any_source(&url);
+                }
+                if action.vlc_toggle_top {
+                    self.state.settings.always_on_top = !self.state.settings.always_on_top;
+                }
+                if action.vlc_snapshot {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .set_file_name("Snapshot.png")
+                        .save_file()
+                    {
+                        let msg = self
+                            .player
+                            .save_video_thumbnail(&path)
+                            .map(|_| "Snapshot saved".to_owned())
+                            .unwrap_or_else(|err| err);
+                        self.player_ui.playback_notice = Some((
+                            msg,
+                            std::time::Instant::now() + std::time::Duration::from_secs(3),
+                        ));
+                    }
+                }
+                self.media_source_dialog(&ctx, false);
             }
             if action.add_to_queue {
                 if let Some(mut paths) = rfd::FileDialog::new()
@@ -5501,12 +5984,7 @@ impl eframe::App for ValorShellApp {
                 ctx.request_repaint();
                 return;
             }
-            // Avoid flashing a loading indicator for a fast first frame.
-            let elapsed = self.opening_since.elapsed().as_secs_f64();
-            let fade = valor_ui::ui_helpers::arke_ease_out(((elapsed / 0.18).clamp(0.0, 1.0)) as f32);
-            let alpha = (fade * 255.0) as u8;
             let netflix = self.state.settings.skin_id.eq_ignore_ascii_case("netflix");
-            let show_spinner = elapsed > 0.12;
             let status_line = if self.resolving_magnet.is_some() {
                 match self.torrent.progress() {
                     Some(p) if !p.status_text.is_empty() => p.status_text,
@@ -5532,12 +6010,19 @@ impl eframe::App for ValorShellApp {
                 }
                 return;
             }
-            let poster = snapshot.path.as_deref().and_then(|path| {
+            let poster = self.opening_art.clone().or_else(|| snapshot.path.as_deref().and_then(|path| {
                 if !self.opening_poster.as_ref().is_some_and(|(since, cached, _)| *since == self.opening_since && cached == path) {
                     self.opening_poster = Some((self.opening_since, path.to_owned(), self.fingerprint_for_path(path)));
                 }
                 self.opening_poster.as_ref()?.2.clone()
-            }).and_then(|fp| {
+            })).and_then(|fp| {
+                    if let Some(info) = self.state.tmdb_library_details.get(&fp) {
+                        for path in [info.backdrop_path.as_ref(), info.poster_path.as_ref()].into_iter().flatten() {
+                            if let Some(texture) = self.textures.get_or_request(&ctx, &path.to_string_lossy(), Some(path)) {
+                                return Some(texture.clone());
+                            }
+                        }
+                    }
                     let path = valor_ui::media_pages::thumbnail_path(&fp)?;
                     self.textures.get_or_request(&ctx, &fp, Some(&path)).cloned()
                 });
@@ -5547,14 +6032,9 @@ impl eframe::App for ValorShellApp {
                     let rect = ui.max_rect();
                     ui.painter().rect_filled(rect, egui::CornerRadius::ZERO, egui::Color32::BLACK);
                     if let Some(tex) = &poster {
-                        ui.painter().image(
-                            tex.id(),
-                            rect,
-                            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)),
-                            egui::Color32::from_white_alpha(alpha),
-                        );
+                        valor_ui::design_tokens::paint_cover_image(ui, tex, rect, egui::CornerRadius::ZERO);
                     }
-                    if show_spinner {
+                    {
                         let center = rect.center();
                         let radius = valor_ui::spinner::cinema_radius(rect);
                         if netflix {
@@ -5585,7 +6065,7 @@ impl eframe::App for ValorShellApp {
         }
 
         if !ctx.egui_wants_keyboard_input() {
-            let (ctrl, shift) = ctx.input(|i| (i.modifiers.ctrl, i.modifiers.shift));
+            let (ctrl, shift) = ctx.input(|i| (if self.state.settings.skin_id == "vlc" { i.modifiers.command } else { i.modifiers.ctrl }, i.modifiers.shift));
             if ctrl {
                 if shift && ctx.input(|i| i.key_pressed(egui::Key::O)) {
                     self.open_multiple_files();
@@ -5598,7 +6078,7 @@ impl eframe::App for ValorShellApp {
                 } else if ctx.input(|i| i.key_pressed(egui::Key::N)) {
                     self.network.cancel_resume();
                     self.stream_bar = Some(Default::default());
-                } else if ctx.input(|i| i.key_pressed(egui::Key::V)) {
+                } else if self.state.settings.skin_id != "vlc" && ctx.input(|i| i.key_pressed(egui::Key::V)) {
                     self.open_from_clipboard();
                 } else if ctx.input(|i| i.key_pressed(egui::Key::Y)) {
                     self.save_playlist_to_file();
@@ -5674,12 +6154,16 @@ impl eframe::App for ValorShellApp {
                     os_is_light,
                 )
             };
-            if self.state.settings.skin_id == "amber-dark" && self.state.settings.theme_background.is_ascii() {
+            if !self.state.settings.skin_id.eq_ignore_ascii_case("netflix")
+                && self.state.settings.theme_background.is_ascii()
+            {
                 if let Some(base) = valor_ui::skin::parse_hex_color(&self.state.settings.theme_background) {
                     tt.apply_background(base);
                 }
             }
-            if !self.state.settings.accent_color.trim().is_empty() {
+            if !self.state.settings.skin_id.eq_ignore_ascii_case("netflix")
+                && !self.state.settings.accent_color.trim().is_empty()
+            {
                 tt.apply_accent_hex(&self.state.settings.accent_color);
             }
             ctx.data_mut(|d| d.insert_temp(tok_cache_id, (tok_sig, tt.clone())));
@@ -5750,7 +6234,9 @@ impl eframe::App for ValorShellApp {
             && self.pending_remove.is_none() && self.file_op.is_none() && self.state.share_modal.is_none() {
             self.music.shortcuts(&ctx);
         }
-        if self.state.search_focused || self.state.active_popup == Some(valor_ui::shell_state::ActivePopupMenu::SmallSearch)
+        let vlc_music=self.state.settings.skin_id=="vlc";
+        ctx.data_mut(|d|d.insert_temp(egui::Id::unique("vlc_music_skin"),vlc_music));
+        if (vlc_music && self.state.selected_nav==valor_ui::shell_state::NavItem::Home) || self.state.search_focused || self.state.active_popup == Some(valor_ui::shell_state::ActivePopupMenu::SmallSearch)
             || (!self.state.search_query.is_empty() && !self.state.search_dropdown_dismissed) {
             self.state.music_search = self.music.search_entries(&self.items, &self.state);
         } else {
@@ -5771,6 +6257,14 @@ impl eframe::App for ValorShellApp {
         };
         let video_before = self.state.in_settings()
             .then(|| valor_player::service::VideoPreferences::from(&self.state.settings));
+        let repeat_id = egui::Id::unique("vlc_active_queue_repeat");
+        ctx.data_mut(|data| {
+            if player_settings {
+                data.insert_temp(repeat_id, snapshot.repeat);
+            } else {
+                data.remove::<valor_player::queue::RepeatMode>(repeat_id);
+            }
+        });
         let touring = self.state.tour.active();
         let mut overlay_requested = false;
         let action = egui::CentralPanel::default()
@@ -5789,10 +6283,15 @@ impl eframe::App for ValorShellApp {
                     (!mini_video_active && !self.network.busy()).then_some(&mut hero_source as &mut dyn valor_ui::hero_preview::HeroPreviewSource),
                     |ui, state| self.music.library(ui, &self.items, state, &self.icons, &self.tokens, netflix),
                 );
-                if let Some(request) = valor_ui::hero_preview::take_overlay(ui.ctx()).filter(|_| !mini_video_active && !self.network.busy()) {
+                let library_overlay = valor_ui::hero_preview::take_overlay(ui.ctx());
+                let overlay = archive_overlay.or_else(|| library_overlay.filter(|_| !self.network.busy()));
+                if let Some(request) = overlay.filter(|_| !mini_video_active) {
+                    let Some(path) = self.network.preview_path(&request.path, self.state.settings.network_cache, ui.ctx()) else {
+                        return result;
+                    };
                     overlay_requested = true;
                     // Overlay playback takes precedence over the home billboard.
-                    hero_source.request = Some((request.path.clone(),request.start));
+                    hero_source.request = Some((path,request.start));
                     hero_source.seen = true;
                     let bridge=hero_source.bridge.clone();
                     // Pump the renderer during loading too. It preserves the artwork until a frame is ready.
@@ -5807,8 +6306,15 @@ impl eframe::App for ValorShellApp {
                 tracing::warn!(%error, "Could not save tour completion");
             }
         }
+        if player_settings {
+            if let Some(mode) = ctx.data(|data| data.get_temp::<valor_player::queue::RepeatMode>(repeat_id)) {
+                if mode != snapshot.repeat {
+                    let _ = self.player.send(PlayerCommand::SetRepeat { token: snapshot.token, mode });
+                }
+            }
+        }
         self.music.dialogs(ui.ctx(), &mut self.state.settings, &self.icons, &self.tokens);
-        let on_home = (self.state.selected_nav == NavItem::Home || overlay_requested) && !self.network.busy()
+        let on_home = ((self.state.selected_nav == NavItem::Home && !self.network.busy()) || overlay_requested)
             && (self.state.selected_folder.is_none() || overlay_requested)
             && !self.state.in_settings() && !self.state.cast_modal_open
             && ctx.input(|i| i.viewport().visible().unwrap_or(true)
@@ -5833,6 +6339,9 @@ impl eframe::App for ValorShellApp {
             }
         } else {
             self.hero_preview.stop();
+        }
+        if let Some(folder) = ctx.data_mut(|data| data.remove_temp::<PathBuf>(egui::Id::unique("vlc_music_folder"))) {
+            self.register_media_folder(folder);
         }
         if video_before.is_some_and(|before| before != (&self.state.settings).into()) {
             self.apply_video_preferences();
@@ -5995,6 +6504,206 @@ impl eframe::App for ValorShellApp {
             && self.lan.prompts.show(&ctx, &mut self.state, &self.tokens) {
             ShellAction::ConnectNewServer
         } else { action };
+        self.apply_shell_action(action, &ctx);
+
+        if let Some(mut bar) = self.stream_bar.take() {
+            match bar.show_themed(&ctx, &self.tokens) {
+                clipboard::StreamAction::Keep => self.stream_bar = Some(bar),
+                clipboard::StreamAction::Close => self.network.cancel_resume(),
+                clipboard::StreamAction::Play(url) => {
+                    if self.network.resuming() {
+                        self.network.submit(url);
+                    } else {
+                        self.play_any_source(&url);
+                    }
+                }
+            }
+        }
+        self.media_source_dialog(&ctx, netflix);
+        self.state.flush_settings_on_leave();
+        if mini_video_active {
+            self.render_in_app_mini_video(&ctx, mini_t, trim, fill);
+        }
+    }
+}
+
+impl ValorShellApp {
+    fn media_source_dialog(&mut self, ctx: &egui::Context, netflix: bool) {
+        if let Some((kind, mut input_val)) = self.file_dialog.take() {
+            let (title, hint, action_lbl) = match kind {
+                FileDialogKind::Disc => (
+                    "Open Disc",
+                    "Drive path or ISO file (e.g. D:\\ or C:\\movie.iso)",
+                    "Play",
+                ),
+                FileDialogKind::CaptureDevice => (
+                    "Open Capture Device",
+                    "Capture source (e.g. desktop:// or dshow://)",
+                    "Open",
+                ),
+                FileDialogKind::ConvertSave => (
+                    "Convert / Save",
+                    "Source media file path",
+                    "Select Output...",
+                ),
+                FileDialogKind::Stream => {
+                    ("Stream Media", "Stream source URL or file path", "Stream")
+                }
+            };
+            let palette = valor_ui::music_eq::palette(&self.tokens, netflix);
+            let mut submit = false;
+            let mut cancel = false;
+            let modal = egui::Modal::new(egui::Id::unique("media_source_dialog"))
+                .frame(
+                    egui::Frame::new()
+                        .fill(palette.chrome_bg)
+                        .inner_margin(22)
+                        .stroke(egui::Stroke::new(1., palette.divider))
+                        .corner_radius(18),
+                )
+                .backdrop_color(egui::Color32::from_black_alpha(154))
+                .show(ctx, |ui| {
+                    use egui::{
+                        vec2, Align, Align2, Button, FontId, Layout, Rect, RichText, Sense,
+                    };
+                    let width = (ctx.content_rect().width() - 80.).min(436.);
+                    ui.set_width(width);
+                    let (header, _) = ui.allocate_exact_size(vec2(width, 36.), Sense::hover());
+                    let badge = Rect::from_min_size(header.min, vec2(36., 36.));
+                    ui.painter().rect_filled(badge, 10, palette.soft_accent);
+                    self.icons.paint_icon(
+                        ui,
+                        if kind == FileDialogKind::Stream {
+                            "globe"
+                        } else {
+                            "folder-open"
+                        },
+                        badge.shrink(8.),
+                        palette.accent,
+                    );
+                    ui.painter().text(
+                        header.left_center() + vec2(48., 0.),
+                        Align2::LEFT_CENTER,
+                        title,
+                        FontId::proportional(20.),
+                        palette.text_primary,
+                    );
+                    ui.add_space(14.);
+                    ui.label(RichText::new(hint).size(13.).color(palette.text_secondary));
+                    ui.add_space(3.);
+                    let edit = egui::Frame::new()
+                        .fill(palette.field_fill)
+                        .corner_radius(10)
+                        .stroke(egui::Stroke::new(1., palette.divider_strong))
+                        .inner_margin(12)
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut input_val)
+                                    .frame(egui::Frame::NONE)
+                                    .desired_width(width - 26.)
+                                    .hint_text(if kind == FileDialogKind::Stream {
+                                        "https://…  or  /path/to/file"
+                                    } else {
+                                        ""
+                                    })
+                                    .text_color(palette.text_primary),
+                            )
+                        })
+                        .inner;
+                    let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if !edit.has_focus() && !enter {
+                        edit.request_focus();
+                    }
+                    ui.add_space(15.);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let valid = !input_val.trim().is_empty();
+                        let button = |name: &str, primary: bool| {
+                            Button::new(RichText::new(name).size(13.).color(if primary {
+                                palette.text_on_accent
+                            } else {
+                                palette.text_primary
+                            }))
+                            .min_size(vec2(94., 36.))
+                            .corner_radius(10)
+                            .fill(if primary {
+                                palette.accent
+                            } else {
+                                palette.field_fill
+                            })
+                            .stroke(egui::Stroke::NONE)
+                        };
+                        submit = valid && enter;
+                        submit |= ui.add_enabled(valid, button(action_lbl, true)).clicked();
+                        cancel = ui.add(button("Cancel", false)).clicked();
+                        if matches!(
+                            kind,
+                            FileDialogKind::Disc
+                                | FileDialogKind::ConvertSave
+                                | FileDialogKind::Stream
+                        ) && ui.add(button("Browse…", false)).clicked()
+                        {
+                            if let Some(path) = rfd::FileDialog::new().pick_file() {
+                                input_val = path.to_string_lossy().into_owned();
+                            }
+                        }
+                    });
+                });
+            if submit {
+                let target = input_val.trim().to_string();
+                if matches!(kind, FileDialogKind::ConvertSave) {
+                    if let Some(out) = rfd::FileDialog::new()
+                        .set_file_name("converted.mp4")
+                        .save_file()
+                    {
+                        let _ = std::process::Command::new(
+                            valor_cast::find_binary("ffmpeg")
+                                .unwrap_or_else(|| PathBuf::from("ffmpeg")),
+                        )
+                        .args(["-y", "-i", &target, "-c", "copy"])
+                        .arg(&out)
+                        .spawn();
+                    }
+                } else if !self.music.open_files(&[PathBuf::from(&target)]) {
+                    self.player_error = None;
+                    self.playback_started_at = chrono::Utc::now();
+                    let network = valor_player::is_network_source(std::path::Path::new(&target));
+                    let resume = if network {
+                        self.resume_secs_for(std::path::Path::new(&target))
+                    } else {
+                        0.0
+                    };
+                    if network {
+                        self.begin_opening(valor_player::clean_remote_media_title(
+                            &valor_player::display_name_from_url(&target),
+                        ));
+                        self.maybe_resolve_remote_name(&target);
+                    }
+                    let _ = self.player.send(PlayerCommand::Open {
+                        paths: self.expand_single(vec![PathBuf::from(target)]),
+                        start_index: 0,
+                        start_position_secs: resume,
+                        origin: valor_player::OpenOrigin::default(),
+                        server_started: false,
+                    });
+                }
+            } else if !cancel && !modal.should_close() {
+                self.file_dialog = Some((kind, input_val));
+            }
+        }
+    }
+
+    fn check_discord_presence(&mut self, ctx: &egui::Context) {
+        let activity = if self.player.snapshot().read().state == PlaybackState::Playing {
+            Some("Watching video")
+        } else if self.music.playing() {
+            Some("Listening to music")
+        } else {
+            None
+        };
+        self.presence.update(&mut self.state, ctx, activity, true);
+    }
+
+    fn apply_shell_action(&mut self,action:ShellAction,ctx:&egui::Context) {
         match action {
             ShellAction::ChangeTmdb(ref fp) | ShellAction::MapEpisode(ref fp) => {
                 let map_only = matches!(action, ShellAction::MapEpisode(_));
@@ -6035,7 +6744,7 @@ impl eframe::App for ValorShellApp {
             ShellAction::CloseWindow => self.close_window(&ctx, false),
             ShellAction::CheckAllApiConnections => {
                 if self.state.can_check_integration("discord") {
-                    self.presence.update(&mut self.state, &ctx, activity, true);
+                    self.check_discord_presence(ctx);
                 }
                 for id in ["tmdb", "omdb", "theintrodb", "introdb", "opensubtitles", "trakt"] {
                     if self.state.can_check_integration(id) {
@@ -6046,7 +6755,7 @@ impl eframe::App for ValorShellApp {
             }
             ShellAction::CheckApiConnection(service_id) if self.state.can_check_integration(&service_id) => {
                 if service_id == "discord" {
-                    self.presence.update(&mut self.state, &ctx, activity, true);
+                    self.check_discord_presence(ctx);
                 } else {
                     self.start_api_check(service_id, &ctx);
                 }
@@ -6115,7 +6824,8 @@ impl eframe::App for ValorShellApp {
                         return;
                     }
                 }
-                if self.maybe_open_source_picker(&path, 0.0, false) {
+                let resume_for_picker = self.resume_secs_for(&path);
+                if self.maybe_open_source_picker(&path, resume_for_picker, false) {
                     return;
                 }
                 let p_str = path.to_string_lossy().to_string();
@@ -6256,6 +6966,11 @@ impl eframe::App for ValorShellApp {
             }
             ShellAction::ImportFiles(paths, folder) => self.import_files(paths, folder),
             ShellAction::ClearHistory { reset_positions } => self.clear_history(reset_positions),
+            ShellAction::OpenHistorySource(url) => {
+                if !clipboard::browser_target(&url) || open_url_in_browser(&url).is_err() {
+                    self.state.notify("Could not open link", "Check the source URL and your default browser.");
+                }
+            }
             ShellAction::DeleteHistorySession(id) => self.delete_session(id),
             ShellAction::UndoDeleteHistorySession(id) => self.undo_delete_session(id),
             ShellAction::SyncTraktHistory => {
@@ -6270,13 +6985,16 @@ impl eframe::App for ValorShellApp {
                     let _ = std::thread::Builder::new()
                         .name("valor-trakt-sync".into())
                         .spawn(move || {
-                            let keys = fetch_trakt_watched_keys(&token, &username);
-                            if keys.is_empty() {
-                                let _ = tx.send(valor_ui::history::trakt::TraktSyncEvent::MarkFailed {
-                                    fingerprint: String::new(),
-                                });
-                            } else {
-                                let _ = tx.send(valor_ui::history::trakt::TraktSyncEvent::WatchedCacheUpdated(keys));
+                            match fetch_trakt_watched_keys_checked(&token, &username) {
+                                Ok(keys) => {
+                                    let _ = tx.send(valor_ui::history::trakt::TraktSyncEvent::WatchedCacheUpdated(keys));
+                                }
+                                Err(reason) => {
+                                    tracing::warn!("Trakt watched history sync failed: {reason}");
+                                    let _ = tx.send(valor_ui::history::trakt::TraktSyncEvent::MarkFailed {
+                                        fingerprint: String::new(),
+                                    });
+                                }
                             }
                         });
                 }
@@ -6567,8 +7285,18 @@ impl eframe::App for ValorShellApp {
                                         let path = self.db.get_kv(&format!("playlist-path/{key}"))
                                             .map_err(|e| tracing::warn!(%e, "Could not resolve playlist path"))
                                             .ok()??;
+                                        if valor_core::network_history::is_network(&path) {
+                                            return Some(PathBuf::from(path));
+                                        }
                                         return self.items.iter().find(|i| i.file_path == path)
-                                            .map(|i| PathBuf::from(&i.file_path));
+                                            .map(|i| PathBuf::from(&i.file_path))
+                                            .or_else(|| {
+                                                let p = PathBuf::from(&path);
+                                                p.is_file().then_some(p)
+                                            });
+                                    }
+                                    if valor_core::network_history::is_network(key) {
+                                        return Some(PathBuf::from(key));
                                     }
                                     let p = PathBuf::from(key);
                                     p.is_file().then_some(p)
@@ -7119,140 +7847,124 @@ impl eframe::App for ValorShellApp {
             }
             _ => {}
         }
+    }
 
-        if let Some(mut bar) = self.stream_bar.take() {
-            match bar.show(&ctx) {
-                clipboard::StreamAction::Keep => self.stream_bar = Some(bar),
-                clipboard::StreamAction::Close => self.network.cancel_resume(),
-                clipboard::StreamAction::Play(url) => {
-                    if self.network.resuming() {
-                        self.network.submit(url);
-                    } else {
-                        self.play_any_source(&url);
-                    }
-                }
-            }
-        }
-        if let Some((kind, mut input_val)) = self.file_dialog.take() {
-            let (title, hint, action_lbl) = match kind {
-                FileDialogKind::Disc => ("Open Disc", "Drive path or ISO file (e.g. D:\\ or C:\\movie.iso)", "Play"),
-                FileDialogKind::CaptureDevice => ("Open Capture Device", "Capture source (e.g. desktop:// or dshow://)", "Open"),
-                FileDialogKind::ConvertSave => ("Convert / Save", "Source media file path", "Select Output..."),
-                FileDialogKind::Stream => ("Stream Media", "Stream source URL or file path", "Stream"),
-            };
-            let palette = valor_ui::music_eq::palette(&self.tokens, netflix);
-            let mut submit = false;
-            let mut cancel = false;
-            let modal = egui::Modal::new(egui::Id::unique("media_source_dialog"))
-                .frame(egui::Frame::new().fill(palette.chrome_bg).inner_margin(22)
-                    .stroke(egui::Stroke::new(1., palette.divider)).corner_radius(18))
-                .backdrop_color(egui::Color32::from_black_alpha(154))
-                .show(&ctx, |ui| {
-                    use egui::{vec2, Align, Align2, Button, FontId, Layout, Rect, RichText, Sense};
-                    let width = (ctx.content_rect().width()-80.).min(436.);
-                    ui.set_width(width);
-                    let (header, _) = ui.allocate_exact_size(vec2(width,36.), Sense::hover());
-                    let badge = Rect::from_min_size(header.min,vec2(36.,36.));
-                    ui.painter().rect_filled(badge,10,palette.soft_accent);
-                    self.icons.paint_icon(ui,if kind == FileDialogKind::Stream {"globe"}else{"folder-open"},
-                        badge.shrink(8.),palette.accent);
-                    ui.painter().text(header.left_center()+vec2(48.,0.),Align2::LEFT_CENTER,title,
-                        FontId::proportional(20.),palette.text_primary);
-                    ui.add_space(14.);
-                    ui.label(RichText::new(hint).size(13.).color(palette.text_secondary));
-                    ui.add_space(3.);
-                    let edit = egui::Frame::new().fill(palette.field_fill).corner_radius(10)
-                        .stroke(egui::Stroke::new(1.,palette.divider_strong)).inner_margin(12)
-                        .show(ui,|ui|ui.add(egui::TextEdit::singleline(&mut input_val)
-                            .frame(egui::Frame::NONE).desired_width(width-26.)
-                            .hint_text(if kind == FileDialogKind::Stream {"https://…  or  /path/to/file"}else{""})
-                            .text_color(palette.text_primary))).inner;
-                    let enter=edit.lost_focus() && ui.input(|i|i.key_pressed(egui::Key::Enter));
-                    if !edit.has_focus() && !enter { edit.request_focus(); }
-                    ui.add_space(15.);
-                    ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
-                        let valid=!input_val.trim().is_empty();
-                        let button = |name:&str,primary:bool| Button::new(RichText::new(name).size(13.)
-                            .color(if primary {palette.text_on_accent} else {palette.text_primary}))
-                            .min_size(vec2(94.,36.)).corner_radius(10)
-                            .fill(if primary {palette.accent} else {palette.field_fill}).stroke(egui::Stroke::NONE);
-                        submit=valid && enter;
-                        submit |= ui.add_enabled(valid,button(action_lbl,true)).clicked();
-                        cancel=ui.add(button("Cancel",false)).clicked();
-                        if matches!(kind,FileDialogKind::Disc | FileDialogKind::ConvertSave | FileDialogKind::Stream)
-                            && ui.add(button("Browse…",false)).clicked() {
-                            if let Some(path)=rfd::FileDialog::new().pick_file() {
-                                input_val=path.to_string_lossy().into_owned();
-                            }
-                        }
-                    });
-                });
-            if submit {
-                let target = input_val.trim().to_string();
-                if matches!(kind, FileDialogKind::ConvertSave) {
-                    if let Some(out) = rfd::FileDialog::new()
-                        .set_file_name("converted.mp4")
-                        .save_file()
-                    {
-                        let _ = std::process::Command::new(valor_cast::find_binary("ffmpeg").unwrap_or_else(|| PathBuf::from("ffmpeg")))
-                            .args(["-y", "-i", &target, "-c", "copy"])
-                            .arg(&out)
-                            .spawn();
-                    }
-                } else if !self.music.open_files(&[PathBuf::from(&target)]) {
-                    self.player_error = None;
-                    self.playback_started_at = chrono::Utc::now();
-                    let network = valor_player::is_network_source(std::path::Path::new(&target));
-                    let resume = if network { self.resume_secs_for(std::path::Path::new(&target)) } else { 0.0 };
-                    if network {
-                        self.begin_opening(valor_player::clean_remote_media_title(
-                            &valor_player::display_name_from_url(&target),
+    fn vlc_media_action(&mut self, action: ShellAction, snapshot: &valor_player::PlayerSnapshot) {
+        match action {
+            ShellAction::OpenFilePicker => self.open_single_file(),
+            ShellAction::OpenMultipleFilesPicker => self.open_multiple_files(),
+            ShellAction::PlayMedia(path) => self.start_playback(path),
+            ShellAction::OpenFolderPicker => {
+                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                    let mut files: Vec<_> = std::fs::read_dir(dir)
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|p| {
+                            p.is_file()
+                                && p.extension().is_some_and(|ext| {
+                                    matches!(
+                                        ext.to_string_lossy().to_ascii_lowercase().as_str(),
+                                        "mp4"
+                                            | "mkv"
+                                            | "mov"
+                                            | "webm"
+                                            | "m4v"
+                                            | "ts"
+                                            | "avi"
+                                            | "wmv"
+                                            | "flv"
+                                            | "mp3"
+                                            | "wav"
+                                            | "flac"
+                                            | "m4a"
+                                    )
+                                })
+                        })
+                        .collect();
+                    files.sort();
+                    if files.is_empty() {
+                        self.player_ui.playback_notice = Some((
+                            "No playable files in folder".into(),
+                            std::time::Instant::now() + std::time::Duration::from_secs(3),
                         ));
-                        self.maybe_resolve_remote_name(&target);
+                    } else {
+                        self.open_media_paths(files);
                     }
-                    let _ = self.player.send(PlayerCommand::Open {
-                        paths: self.expand_single(vec![PathBuf::from(target)]),
-                        start_index: 0,
-                        start_position_secs: resume,
-                        origin: valor_player::OpenOrigin::default(),
-                        server_started: false,
-                    });
                 }
-            } else if !cancel && !modal.should_close() {
-                self.file_dialog = Some((kind, input_val));
             }
-        }
-        self.state.flush_settings_on_leave();
-        if mini_video_active {
-            self.render_in_app_mini_video(&ctx, mini_t, trim, fill);
+            ShellAction::OpenLocationFromClipboard => self.open_from_clipboard(),
+            ShellAction::SavePlaylistToFile => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_file_name("Playlist.m3u8")
+                    .save_file()
+                {
+                    let mut text = String::from("#EXTM3U\n");
+                    for entry in &snapshot.queue {
+                        text.push_str(&entry.path.to_string_lossy());
+                        text.push('\n');
+                    }
+                    if let Err(e) = std::fs::write(path, text) {
+                        self.player_ui.playback_notice = Some((
+                            e.to_string(),
+                            std::time::Instant::now() + std::time::Duration::from_secs(4),
+                        ));
+                    }
+                }
+            }
+            ShellAction::ToggleQuitAtEndOfPlaylist => {
+                self.state.quit_at_end_of_playlist = !self.state.quit_at_end_of_playlist
+            }
+            ShellAction::OpenDiscDialog => {
+                self.file_dialog = Some((FileDialogKind::Disc, String::new()))
+            }
+            ShellAction::OpenCaptureDeviceDialog => {
+                self.file_dialog = Some((FileDialogKind::CaptureDevice, String::new()))
+            }
+            ShellAction::ConvertSaveDialog => {
+                self.file_dialog = Some((FileDialogKind::ConvertSave, String::new()))
+            }
+            ShellAction::StreamDialog => {
+                self.file_dialog = Some((FileDialogKind::Stream, String::new()))
+            }
+            _ => {}
         }
     }
-}
 
-impl ValorShellApp {
     fn render_in_app_mini_video(&mut self, ctx: &egui::Context, mini_t: f32, trim: f32, fill: f32) {
         let snapshot = self.player.snapshot().read().clone();
         if snapshot.state == PlaybackState::Idle {
             self.player_ui.mini_player = false;
             return;
         }
-        // Keep autosaving progress while minimized in-app.
-        if matches!(snapshot.state, PlaybackState::Playing | PlaybackState::Paused)
-            && self.resume_save_state.last_saved_at.elapsed() >= std::time::Duration::from_secs(20)
-        {
-            if let Some(path) = snapshot.path.clone() {
-                self.save_playback_session(&path, snapshot.position_secs, snapshot.duration_secs);
-            }
-        }
         let win = ctx.viewport_rect();
+        use valor_ui::skins::vlc::{mini,tokens};
+        let vlc = self.state.settings.skin_id.eq_ignore_ascii_case("vlc");
         let width_id = egui::Id::unique("valor_in_app_mini_video_width");
+        let width_id = if vlc { width_id.with("vlc") } else { width_id };
         let min_w = 192.0_f32;
         let max_w = (win.width() - 32.0).clamp(min_w, 820.0);
         let mut w = ctx
             .data(|d| d.get_temp::<f32>(width_id))
-            .unwrap_or(336.0)
+            .unwrap_or(if vlc { 391.0 } else { 336.0 })
             .clamp(min_w, max_w);
-        let mut size = egui::vec2(w, w * 9.0 / 16.0);
+        let pip = vlc && self.is_pip;
+        let qid=if pip {egui::Id::unique("vlc_pip_queue")} else {egui::Id::unique("vlc_mini_queue_open")};
+        let queue_open=vlc&&ctx.data(|d|d.get_temp::<bool>(qid)).unwrap_or(false);
+        let mini_size=|w:f32|{
+            if !vlc{return egui::vec2(w,w*9./16.);}
+            let h=((w-16.)*9./16.).round()+128.;
+            let room=(win.height()-h-32.).min(351.);
+            egui::vec2(w,h+if queue_open&&room>=156.{room}else{0.})
+        };
+        let mut size=mini_size(w);
+        if pip {
+            size = egui::vec2(391., if queue_open {690.} else {339.});
+            if (win.size()-size).length_sq() < 1. {
+                self.pip_position = ctx.input(|i| i.viewport().outer_rect.map(|r|r.min)).or(self.pip_position);
+            }
+        }
         let offset_id = egui::Id::unique("valor_in_app_mini_video_offset");
         let mut offset = ctx
             .data(|d| d.get_temp::<egui::Vec2>(offset_id))
@@ -7268,6 +7980,10 @@ impl ValorShellApp {
         let mut expand = false;
         let mut close_player = false;
         let mut toggle_play = false;
+        let mut next_item = false;
+        let mut prev_item = false;
+        let mut seek_to: Option<f64> = None;
+        let mut jump_queue: Option<usize> = None;
         let mut resized = false;
         let is_playing = matches!(snapshot.state, PlaybackState::Playing);
         let title = self
@@ -7303,16 +8019,22 @@ impl ValorShellApp {
             return;
         }
 
-        egui::Area::new(area_id)
+        egui::Area::new(area_id.with(pip))
             .fade_in(false)
             .default_size(size)
+            .constrain(!pip)
             .order(egui::Order::Foreground)
-            .fixed_pos(pos)
+            .fixed_pos(if pip {win.min} else {pos})
             .show(ctx, |ui| {
                 let (rect, drag_resp) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
                 let hovered = ui.rect_contains_pointer(rect);
 
                 // Top-left & bottom-right resize handles (drag to shrink or enlarge freely).
+                if pip {
+                    if drag_resp.drag_started() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                    }
+                } else {
                 let tl_resize = egui::Rect::from_min_size(rect.min, egui::Vec2::splat(18.0));
                 let br_resize = egui::Rect::from_min_size(
                     egui::pos2(rect.max.x - 18.0, rect.max.y - 18.0),
@@ -7329,13 +8051,13 @@ impl ValorShellApp {
                 if tl_resp.dragged() {
                     let delta = tl_resp.drag_delta();
                     w = (w - delta.x).clamp(min_w, max_w);
-                    size = egui::vec2(w, w * 9.0 / 16.0);
+                    size=mini_size(w);
                     ctx.data_mut(|d| d.insert_temp(width_id, w));
                     resized = true;
                 } else if br_resp.dragged() {
                     let delta = br_resp.drag_delta();
                     w = (w + delta.x).clamp(min_w, max_w);
-                    size = egui::vec2(w, w * 9.0 / 16.0);
+                    size=mini_size(w);
                     ctx.data_mut(|d| d.insert_temp(width_id, w));
                     resized = true;
                 } else if hovered {
@@ -7360,19 +8082,23 @@ impl ValorShellApp {
                 }
 
                 // The first Area layout hides its widgets. Keep the movie visible on that pass.
+                }
                 let p = if ui.is_sizing_pass() {
                     ctx.layer_painter(ui.layer_id())
                 } else {
                     ui.painter().clone()
                 };
-                let rad = if cinema { egui::CornerRadius::ZERO } else { egui::CornerRadius::same(12) };
+                let card=rect;
+                let palette=vlc.then(||tokens::VlcPalette::resolve(ctx,&self.state.settings.vlc_appearance,self.state.settings.vlc_player_accent.map(|[r,g,b]|egui::Color32::from_rgb(r,g,b)).unwrap_or(tokens::raw::DARK_ACCENT_MAIN)));
+                let rect=if let Some(pal)=&palette{p.rect_filled(card,14,pal.tokens.bg_a3);mini::video(card)}else{card};
+                let rad = if vlc{egui::CornerRadius::same(6)}else if cinema { egui::CornerRadius::ZERO } else { egui::CornerRadius::same(12) };
                 p.rect_filled(rect.translate(egui::vec2(0.0, 6.0)), rad, egui::Color32::from_black_alpha(120));
                 p.rect_filled(rect, rad, egui::Color32::BLACK);
                 let video_shape = video_surface(
                     if cinema { rect } else { rect.shrink(1.0) },
                     callback_error,
                     Some(snapshot.token),
-                    if cinema { 0. } else { 11. },
+                    if vlc{6.}else if cinema { 0. } else { 11. },
                     fit, None,
                     move |fbo, vw, vh, cached| bridge.render_frame(fbo, vw, vh, cached),
                 );
@@ -7389,6 +8115,36 @@ impl ValorShellApp {
                     return;
                 }
 
+                if let Some(pal)=palette{
+                    let a=mini::controls(ui,card,&pal.tokens,&snapshot,&title,is_playing,ui.rect_contains_pointer(rect));
+                    toggle_play=a.toggle;next_item=a.next;prev_item=a.prev;seek_to=a.seek;jump_queue=a.jump;close_player=a.close;
+                    expand=a.open||(!pip&&drag_resp.clicked()&&ui.rect_contains_pointer(rect)&&!resized);
+                    if a.lists {
+                        ctx.data_mut(|d|d.insert_temp(qid,!queue_open));
+                        if pip {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(391.,if queue_open {339.} else {690.})));
+                        }
+                    }
+                    let token=snapshot.token;
+                    if let Some((from,to))=a.reorder {
+                        if let Err(error)=self.player.send(PlayerCommand::MoveQueueItem{token,from,to}) {
+                            tracing::warn!(token,from,to,%error,"queue reorder failed");
+                        }
+                    }
+                    if a.clear{let _=self.player.send(PlayerCommand::ClearQueue{token});}
+                    if a.add{if let Some(paths)=rfd::FileDialog::new().pick_files(){let _=self.player.send(PlayerCommand::Enqueue{token,paths});}}
+                    if a.sort{
+                        let mut order:Vec<_>=(0..snapshot.queue.len()).collect();
+                        let mut sorted=order.clone();
+                        sorted.sort_by_cached_key(|&i|snapshot.queue[i].title.to_lowercase());
+                        for (to,id) in sorted.into_iter().enumerate(){
+                            if let Some(from)=order.iter().position(|&x|x==id).filter(|&x|x!=to){
+                                order.remove(from);order.insert(to,id);
+                                let _=self.player.send(PlayerCommand::MoveQueueItem{token,from,to});
+                            }
+                        }
+                    }
+                } else {
                 // Vector icons painted over a separate foreground painter so they are
                 // always crisp and legible over the OpenGL video surface on every OS.
                 let fg = ctx.layer_painter(egui::LayerId::new(
@@ -7397,16 +8153,6 @@ impl ValorShellApp {
                 ));
 
                 if hovered || resized {
-                    fg.rect_filled(
-                        egui::Rect::from_min_max(rect.min, egui::pos2(rect.max.x, rect.min.y + 42.0)),
-                        egui::CornerRadius { nw: 12, ne: 12, sw: 0, se: 0 },
-                        egui::Color32::from_black_alpha(125),
-                    );
-                    fg.rect_filled(
-                        egui::Rect::from_min_max(egui::pos2(rect.min.x, rect.max.y - 46.0), rect.max),
-                        egui::CornerRadius { nw: 0, ne: 0, sw: 12, se: 12 },
-                        egui::Color32::from_black_alpha(125),
-                    );
                     fg.text(
                         egui::pos2(rect.left() + 20.0, rect.top() + 20.0),
                         egui::Align2::LEFT_CENTER,
@@ -7540,16 +8286,41 @@ impl ValorShellApp {
                 if drag_resp.clicked() && !expand && !close_player && !toggle_play && !resized {
                     expand = true;
                 }
+                }
+                if close_player {
+                    // handled below
+                }
+                let _ = (next_item, prev_item, seek_to, jump_queue);
             });
 
-        if close_player {
+        if pip && (close_player || expand) {
+            if close_player && snapshot.state != PlaybackState::Finished {
+                if let Err(error)=self.player.send(PlayerCommand::Pause{token:snapshot.token}) {
+                    tracing::warn!(token=snapshot.token,%error,"PiP pause failed");
+                }
+            }
+            self.exit_pip(ctx);
+            ctx.request_repaint();
+        } else if close_player {
             self.player_ui.mini_player = false;
             self.leave_video(ctx, &snapshot);
         } else if expand {
             self.player_ui.mini_player = false;
             ctx.request_repaint();
+        } else if toggle_play && snapshot.state == PlaybackState::Finished {
+            if let Err(error)=self.player.send(PlayerCommand::JumpToQueue{token:snapshot.token,index:snapshot.queue_index}) {
+                tracing::warn!(token=snapshot.token,%error,"replay failed");
+            }
         } else if toggle_play {
             let _ = self.player.send(PlayerCommand::Toggle { token: snapshot.token });
+        } else if next_item {
+            let _ = self.player.send(PlayerCommand::Next { token: snapshot.token });
+        } else if prev_item {
+            let _ = self.player.send(PlayerCommand::Prev { token: snapshot.token });
+        } else if let Some(pos_s) = seek_to {
+            let _ = self.player.send(PlayerCommand::Seek { token: snapshot.token, seconds: pos_s, exact: true });
+        } else if let Some(idx) = jump_queue {
+            let _ = self.player.send(PlayerCommand::JumpToQueue { token: snapshot.token, index: idx });
         }
 
         if matches!(snapshot.state, PlaybackState::Playing | PlaybackState::Loading | PlaybackState::Buffering) {
@@ -8147,6 +8918,7 @@ fn fetch_web_db_and_tidb_bookmarks(
     tidb_synced |= bookmarks.len() > before;
 
     BookmarkSyncResult {
+        tmdb_id,
         fingerprint: fingerprint.to_string(),
         bookmarks,
         tmdb_rating,
@@ -8272,9 +9044,16 @@ fn curl_http_json(
     }
     cmd.arg(url);
     let Ok(output) = cmd.output() else {
+        tracing::warn!("curl spawn failed for {method} {url}");
         return (0, None, false);
     };
     if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        tracing::warn!(
+            "curl failed for {method} {url} status={:?} stderr={}",
+            output.status.code(),
+            stderr.trim()
+        );
         return (0, None, false);
     }
     let text = String::from_utf8_lossy(&output.stdout);
@@ -8286,7 +9065,14 @@ fn curl_http_json(
     let json = if raw_body.is_empty() {
         None
     } else {
-        serde_json::from_str::<serde_json::Value>(raw_body).ok()
+        match serde_json::from_str::<serde_json::Value>(raw_body) {
+            Ok(v) => Some(v),
+            Err(_) => {
+                let preview: String = raw_body.chars().take(240).collect();
+                tracing::warn!("Non-JSON response for {method} {url} status={status} body={preview}");
+                None
+            }
+        }
     };
     (status, json, status > 0)
 }
@@ -8521,10 +9307,42 @@ fn for_each_trakt_list(
     }
 }
 
-fn fetch_trakt_watched_keys(access_token: &str, username: &str) -> std::collections::HashSet<String> {
+fn fetch_trakt_watched_keys_checked(
+    access_token: &str,
+    username: &str,
+) -> Result<std::collections::HashSet<String>, String> {
+    let token = access_token.trim();
+    if token.is_empty() {
+        return Err("not connected".into());
+    }
+    let slug = if username.trim().is_empty() { "me" } else { username.trim() };
+    let cid = trakt_client_id();
+    let auth = format!("Bearer {token}");
+    let headers = [
+        ("Authorization", auth.as_str()),
+        ("trakt-api-version", "2"),
+        ("trakt-api-key", cid.as_str()),
+        ("User-Agent", VALOR_USER_AGENT),
+    ];
     let mut out = std::collections::HashSet::new();
-    for_each_trakt_list(access_token, username, "watched", |v, _| ingest_watched(v, &mut out));
-    out
+    for kind in ["movie", "show"] {
+        let url = format!("https://api.trakt.tv/users/{slug}/watched/{kind}s?limit=1000");
+        let (status, response, reached) = curl_http_json("GET", &url, None, &headers);
+        tracing::info!("Trakt GET {url} status={status} reached={reached}");
+        if !reached {
+            return Err(format!("offline or unreachable requesting {url}"));
+        }
+        if status == 401 {
+            return Err("login expired (HTTP 401)".into());
+        }
+        if !(200..300).contains(&status) {
+            return Err(format!("HTTP {status} for {url}: {response:?}"));
+        }
+        if let Some(v) = response {
+            ingest_watched(&v, &mut out);
+        }
+    }
+    Ok(out)
 }
 
 fn fetch_trakt_ratings(access_token: &str, username: &str) -> std::collections::HashMap<String, f32> {
@@ -8605,9 +9423,11 @@ fn tmdb_artwork(id: u64, kind: &str, size: &str, image: Option<&str>) -> Option<
 fn load_tmdb_art(info: &mut valor_ui::shell_state::TmdbSeriesInfo, json: &serde_json::Value, kind: &str) {
     info.poster_path = tmdb_artwork(info.tmdb_id, kind, "w500", json["poster_path"].as_str());
     info.backdrop_path = tmdb_artwork(info.tmdb_id, kind, "w780", json["backdrop_path"].as_str());
+    tracing::info!(id = info.tmdb_id, ready = info.backdrop_path.is_some(), "TMDB artwork finished");
 }
 
 fn parse_tmdb_details(info: &mut valor_ui::shell_state::TmdbSeriesInfo, json: &serde_json::Value, kind: &str) {
+    tracing::info!(id = info.tmdb_id, "TMDB result");
     let tv = kind == "tv";
     if let Some(name) = json[if tv { "name" } else { "title" }].as_str() {
         info.name = name.to_owned();
@@ -8653,11 +9473,13 @@ impl ValorShellApp {
 
     fn prioritize_open_movie(&mut self, ctx: &egui::Context) {
         use std::sync::atomic::Ordering;
-        let Some(fp) = self.state.netflix_detail.as_ref().filter(|d| d.series.is_none()).map(|d| d.fp.clone())
+        let archive_movie = self.network.archive.as_ref().and_then(|a| a.selected_movie());
+        let Some(fp) = archive_movie.map(|m| m.fingerprint.clone())
+            .or_else(|| self.state.netflix_detail.as_ref().filter(|d| d.series.is_none()).map(|d| d.fp.clone()))
             .or_else(|| ctx.data(|d| d.get_temp::<String>(egui::Id::unique("library_movie")))) else { return };
         if self.last_detail_request.as_ref().is_some_and(|(last, at)| last == &fp && at.elapsed().as_secs() < 60) { return; }
         if self.detail_worker.load(Ordering::Acquire) { return; }
-        let Some(item) = self.items.iter().chain(self.state.library_cache.active_items.iter()).find(|i| i.fingerprint == fp).cloned() else { return };
+        let Some(item) = archive_movie.or_else(|| self.items.iter().chain(self.state.library_cache.active_items.iter()).find(|i| i.fingerprint == fp)).cloned() else { return };
         if self.state.tmdb_library_details.get(&fp).is_some_and(|i|
             !i.name.is_empty() && self.has_cached_match(&fp) && chrono::Utc::now().timestamp() - i.fetched_at < 3600 && (i.cast.is_empty() || i.cast.iter().any(|p| p.profile_url.is_some()))) {
             self.last_detail_request = Some((fp,std::time::Instant::now()));
@@ -9247,6 +10069,15 @@ type TitleSender = Sender<(String, u64, Vec<String>, f32, valor_ui::shell_state:
 
 fn fetch_title_details(token: &str, kind: &str, id: u64, preview: Option<(&str, &TitleSender)>)
     -> Option<valor_ui::shell_state::TmdbSeriesInfo> {
+    fetch_progressive_details(token, kind, id, |info| {
+        if let Some((fp, tx)) = preview {
+            let _ = tx.send((fp.to_string(), id, info.genres.clone(), info.vote_average, info.clone()));
+        }
+    })
+}
+
+fn fetch_progressive_details(token: &str, kind: &str, id: u64,
+    publish: impl FnOnce(&valor_ui::shell_state::TmdbSeriesInfo)) -> Option<valor_ui::shell_state::TmdbSeriesInfo> {
     let json = tmdb_get_json(token, &format!("https://api.themoviedb.org/3/{kind}/{id}?append_to_response=credits,release_dates,content_ratings"))?;
     json["id"].as_u64()?;
     let mut info = valor_ui::shell_state::TmdbSeriesInfo {
@@ -9257,9 +10088,7 @@ fn fetch_title_details(token: &str, kind: &str, id: u64, preview: Option<(&str, 
     };
     info.fetched_at = chrono::Utc::now().timestamp();
     parse_tmdb_details(&mut info, &json, kind);
-    if let Some((fp, tx)) = preview {
-        let _ = tx.send((fp.to_string(), id, info.genres.clone(), info.vote_average, info.clone()));
-    }
+    publish(&info);
     load_tmdb_art(&mut info, &json, kind);
     Some(info)
 }

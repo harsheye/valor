@@ -1,0 +1,109 @@
+diff --git a/crates/valor-player/src/remote.rs b/crates/valor-player/src/remote.rs
+index cadbc38..671ae2a 100644
+--- a/crates/valor-player/src/remote.rs
++++ b/crates/valor-player/src/remote.rs
+@@ -46,6 +46,8 @@ pub(crate) struct Remote {
+     pub zip_disk_ahead: f64,
+     stalls: u8,
+     stalled: bool,
++    landing: bool,
++    landing_pts: Option<f64>,
+     buffer: f64,
+     starving: bool,
+     last_profile: Option<u8>,
+@@ -64,6 +66,9 @@ fn playback_pressure(previous: bool, stalled: bool, ahead: f64, remaining: f64)
+ impl Remote {
+     pub fn pause_wait(&self, remaining: f64) -> f64 {
+         let wait = pause_wait_for_stalls(self.stalls, remaining);
++        if self.landing {
++            return wait.min(2.);
++        }
+         // Preserve the original quick-start policy in conservative mode.
+         if !crate::range_plan::adaptive() && self.stalls == 0 && self.zip_buffer.is_some() {
+             return 0.2;
+@@ -143,9 +148,23 @@ impl Remote {
+         self.buffer = 0.;
+         self.stalls = 0;
+         self.stalled = false;
++        self.landing = crate::range_plan::adaptive();
++        self.landing_pts = None;
+         self.mark("seek");
+         self.frame = self.trace.is_some();
+     }
++    // A reported seek position alone does not mean playback has resumed.
++    fn observe_landing(&mut self, pts: Option<f64>) {
++        if let Some(now) = pts.filter(|t| t.is_finite()) {
++            if self.landing_pts.is_some_and(|prev| now > prev) {
++                self.landing = false;
++                self.stalled = false;
++                self.sample = None;
++            }
++        }
++        self.landing_pts = pts;
++    }
++
+     pub fn ready(&mut self) {
+         self.mark("decoder-ready");
+         self.audio = self.trace.is_some();
+@@ -156,6 +175,11 @@ impl Remote {
+             self.mark("audio-pts");
+             self.audio = false;
+         }
++        if self.landing {
++            let moving = !m.get_property::<bool>("seeking").unwrap_or(true)
++                && !m.get_property::<bool>("paused-for-cache").unwrap_or(false);
++            self.observe_landing(moving.then(|| m.get_property::<f64>("time-pos").ok()).flatten());
++        }
+         let elapsed = self.sample.map(|t| t.elapsed());
+         if elapsed.is_some_and(|d| d < Duration::from_millis(500))
+         {
+@@ -191,7 +215,7 @@ impl Remote {
+             return Some(false);
+         }
+         // A completed pause raises the target for the next recovery.
+-        if self.stalled && !stalled {
++        if !self.landing && self.stalled && !stalled {
+             self.stalls = (self.stalls + 1).min(2);
+         } else if !stalled && buf > 15. {
+             self.stalls = self.stalls.saturating_sub(1);
+@@ -495,7 +519,17 @@ fn seek_resets_stall_profile_to_initial_wait() {
+     r.seek();
+     assert_eq!(r.stalls, 0);
+     assert!(!r.stalled);
+-    assert_eq!(r.pause_wait(120.0), if crate::range_plan::adaptive() {5.} else {2.});
++    assert_eq!(r.pause_wait(120.0), 2.);
++    if crate::range_plan::adaptive() {
++        r.observe_landing(Some(42.));
++        r.observe_landing(Some(42.));
++        assert_eq!(r.pause_wait(120.), 2.);
++        r.observe_landing(None);
++        r.observe_landing(Some(43.));
++        assert_eq!(r.pause_wait(120.), 2.);
++        r.observe_landing(Some(43.04));
++        assert_eq!(r.pause_wait(120.), 5.);
++    }
+     r.sample_with_disk(&m, 120.0, 0.0);
+     assert_eq!(r.stalls, 0);
+ }
+diff --git a/crates/valor-player/src/service.rs b/crates/valor-player/src/service.rs
+index 934c1ae..ff42a27 100644
+--- a/crates/valor-player/src/service.rs
++++ b/crates/valor-player/src/service.rs
+@@ -1040,7 +1040,16 @@ impl PlayerCore {
+         match &command {
+             PlayerCommand::Seek { token, .. } | PlayerCommand::SeekRel { token, .. }
+             | PlayerCommand::Skip { token, .. } | PlayerCommand::SkipRel { token, .. }
+-                if *token == active_token => self.remote.seek(),
++                if *token == active_token => {
++                    self.remote.seek();
++                    if crate::range_plan::adaptive()
++                        && (self.remote.direct_config.is_some() || self.remote.zip_buffer.is_some())
++                    {
++                        if let Some(m) = self.mpv.as_ref() {
++                            self.remote.apply_wait(m, 0., 0.);
++                        }
++                    }
++                }
+             PlayerCommand::SelectTrack{..}|PlayerCommand::DisableSubtitles{..}|PlayerCommand::LoadSubtitle{..}=>self.remote.switch=None,
+             PlayerCommand::Open{..}|PlayerCommand::Stop{..}|PlayerCommand::Shutdown=>self.remote=Default::default(),
+             _=>{}

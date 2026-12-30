@@ -190,7 +190,7 @@ pub(super) fn title_pattern(title: &str) -> Option<regex::Regex> {
     let words: Vec<_> = title
         .split(|c: char| !c.is_alphanumeric())
         .filter(|word| !word.is_empty())
-        .map(regex::escape)
+        .map(|word| word.chars().map(|c| c.to_string()).collect::<Vec<_>>().join("['’]?"))
         .collect();
     if words.is_empty() {
         return None;
@@ -208,34 +208,39 @@ fn remote_hit(
     pattern: &regex::Regex,
     year: Option<u32>,
 ) -> Option<u64> {
-    let mut hits = results
-        .iter()
-        .filter(|hit| {
-            ["title", "name", "original_title", "original_name"]
-                .iter()
-                .filter_map(|key| hit[*key].as_str())
-                .any(|s| pattern.is_match(s))
-                && year.is_none_or(|y| {
-                    ["release_date", "first_air_date"]
-                        .iter()
-                        .filter_map(|key| hit[*key].as_str()?.get(..4)?.parse::<u32>().ok())
-                        .any(|v| v == y)
-                })
-        })
-        .filter_map(|hit| hit["id"].as_u64().filter(|id| *id > 0));
-    let first = hits.next()?;
-    hits.all(|id| id == first).then_some(first)
+    let mut ranked = results.iter().filter_map(|hit| {
+        let id = hit["id"].as_u64().filter(|id| *id > 0)?;
+        let similarity = ["title", "name", "original_title", "original_name"].iter()
+            .enumerate().filter(|(_, key)| hit[**key].as_str().is_some_and(|s| pattern.is_match(s)))
+            .map(|(i, _)| if i < 2 { 2 } else { 1 }).max()?;
+        let distance = if let Some(y) = year {
+            let release = ["release_date", "first_air_date"].iter()
+                .find_map(|key| hit[*key].as_str()?.get(..4)?.parse::<u32>().ok())?;
+            y.abs_diff(release)
+        } else { 0 };
+        if distance > 1 { return None; }
+        Some((id, (1 - distance, similarity), hit["popularity"].as_f64().unwrap_or_default()))
+    }).collect::<Vec<_>>();
+    ranked.sort_by(|a,b| b.1.cmp(&a.1).then_with(|| b.2.total_cmp(&a.2)));
+    let best = ranked.first()?;
+    if year.is_none() && ranked.iter().any(|r| r.0 != best.0) { return None; }
+    Some(best.0)
 }
 
 pub(super) fn search_id(token: &str, kind: &str, title: &str, year: Option<u32>) -> Option<u64> {
-    if valor_player::is_generic_or_opaque_remote_title(title) {
+    if valor_player::is_generic_or_opaque_remote_title(title) && !is_numeric_title(title) {
         return None;
     }
     let pattern = title_pattern(title)?;
+    type Cache = std::collections::HashMap<(String, String, Option<u32>), Option<u64>>;
+    static CACHE: std::sync::LazyLock<std::sync::Mutex<Cache>> = std::sync::LazyLock::new(Default::default);
+    let key = (kind.to_owned(), title.to_lowercase(), year);
+    if let Some(id) = CACHE.lock().ok()?.get(&key).copied() { return id; }
     let mut url = format!(
         "https://api.themoviedb.org/3/search/{kind}?query={}",
         url_encode_query(title)
     );
+    let unfiltered = url.clone();
     if let Some(year) = year {
         let field = if kind == "tv" {
             "first_air_date_year"
@@ -245,7 +250,20 @@ pub(super) fn search_id(token: &str, kind: &str, title: &str, year: Option<u32>)
         url.push_str(&format!("&{field}={year}"));
     }
     let search = tmdb_get_json(token, &url)?;
-    remote_hit(search["results"].as_array()?, &pattern, year)
+    let mut id = remote_hit(search["results"].as_array()?, &pattern, year);
+    if id.is_none() && year.is_some() {
+        let retry = tmdb_get_json(token, &unfiltered)?;
+        id = remote_hit(retry["results"].as_array()?, &pattern, year);
+    }
+    if let Ok(mut cache) = CACHE.lock() {
+        if cache.len() >= 256 { cache.clear(); }
+        cache.insert(key, id);
+    }
+    id
+}
+
+pub(super) fn is_numeric_title(s: &str) -> bool {
+    s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit())
 }
 
 #[test]
@@ -261,6 +279,7 @@ fn remote_match_requires_unique_full_title_and_year() {
     assert_eq!(remote_hit(&hits, &pattern, None), None);
     assert_eq!(remote_hit(&hits, &pattern, Some(2000)), None);
     assert_eq!(remote_hit(&hits[..1], &pattern, None), None);
+    assert!(title_pattern("Dont Move").unwrap().is_match("Don't Move"));
     assert!(!title_pattern("It").unwrap().is_match("Titanic"));
     assert!(title_pattern("...").is_none());
 }
