@@ -1,9 +1,9 @@
 use super::*;
 use egui::{pos2, vec2};
 
-pub(super) const MAX_CUSTOM_CONTROLS: usize = 8;
+pub(super) const MAX_CUSTOM_CONTROLS: usize = 12;
 
-/// All customizable controls available in the Figma "Customize Player" modal.
+/// All customizable controls available in the Figma "Customize Player" / "Edit layout" bar.
 pub(super) const ALL_CUSTOM_CONTROLS: &[(&str, &str, &str, f32)] = &[
     ("spacer", "Spacer", "0", 24.),
     ("divider", "Divider", "divider", 24.),
@@ -22,7 +22,7 @@ pub(super) const ALL_CUSTOM_CONTROLS: &[(&str, &str, &str, f32)] = &[
     ("zoom", "Zoom", "zoom", 24.),
     ("right_sidebar", "Right Sidebar", "sidebar-right", 32.),
     ("quit", "Quit Valor", "quit", 28.),
-    ("settings", "VLC Settings", "settings", 28.),
+    ("settings", "Settings", "settings", 28.),
     ("go_home", "Go Home", "home", 28.),
     ("thumbnail", "Thumbnail", "thumbnail", 28.),
     ("file_name", "File Name", "info", 28.),
@@ -36,6 +36,15 @@ pub(super) const ALL_CUSTOM_CONTROLS: &[(&str, &str, &str, f32)] = &[
     ("bookmark", "Bookmark", "bookmark", 24.),
     ("bookmarks", "Bookmarks", "bookmarks", 28.),
     ("playlists", "Playlists", "playlist", 24.),
+    ("prev", "Previous", "previous", 24.),
+    ("play", "Play / Pause", "play", 24.),
+    ("next", "Next", "next", 24.),
+    ("mute", "Mute / Sound", "volume-high", 24.),
+    ("audio", "Audio", "audio", 24.),
+    ("subtitles", "Subtitles", "subtitles", 24.),
+    ("playback_settings", "Player Settings", "playback-settings", 24.),
+    ("fullscreen", "Fullscreen", "fullscreen", 24.),
+    ("sidebar", "Left Sidebar", "sidebar", 24.),
 ];
 
 pub(super) fn default_custom_controls() -> Vec<String> {
@@ -1358,6 +1367,30 @@ fn render_custom_control(
         .clicked()
     {
         match id {
+            "prev" => c.prev(),
+            "play" => c.toggle(),
+            "next" => c.next(),
+            "mute" => c.set_muted(!c.muted),
+            "audio" => {
+                s.playlist_open = false;
+                s.color_grading_open = false;
+                s.quick_panel_tab = 5;
+                s.quick_panel_open = true;
+            }
+            "subtitles" => {
+                s.playlist_open = false;
+                s.color_grading_open = false;
+                s.quick_panel_tab = 6;
+                s.quick_panel_open = true;
+            }
+            "playback_settings" => {
+                s.playlist_open = false;
+                s.color_grading_open = false;
+                s.quick_panel_tab = 0;
+                s.quick_panel_open = true;
+            }
+            "fullscreen" => c.toggle_fullscreen(),
+            "sidebar" => s.sidebar_open = !s.sidebar_open,
             "fwd10" => trigger_skip(c, s, 10.),
             "back10" => trigger_skip(c, s, -10.),
             "fwd15" => trigger_skip(c, s, 15.),

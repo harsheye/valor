@@ -195,8 +195,15 @@ pub(super) fn show(
     // Red dashed "Drop here to hide" trash zone on the bottom-right.
     let hide_zone = Rect::from_min_size(panel.right_bottom() - vec2(168., 78.), vec2(148., 60.));
     let hide_col = Color32::from_rgb(0xE0, 0x52, 0x52);
-    p.rect_filled(hide_zone, 8, Color32::from_rgba_unmultiplied(0xE0, 0x52, 0x52, 24));
-    crate::design_tokens::paint_dashed_border(&p, hide_zone, 8., 4., Stroke::new(1.2, hide_col));
+    let dragging_over_hide = ui
+        .input(|i| i.pointer.interact_pos())
+        .is_some_and(|pos| hide_zone.contains(pos));
+    p.rect_filled(
+        hide_zone,
+        8,
+        Color32::from_rgba_unmultiplied(0xE0, 0x52, 0x52, if dragging_over_hide { 56 } else { 24 }),
+    );
+    crate::design_tokens::paint_dashed_border(&p, hide_zone, 8., 4., Stroke::new(1.4, hide_col));
     icons::draw_svg_icon(&p, hide_zone.center() - vec2(0., 9.), 18., hide_col, "remove");
     p.text(
         hide_zone.center() + vec2(0., 14.),
@@ -205,7 +212,19 @@ pub(super) fn show(
         fonts::inter_regular(12.),
         hide_col,
     );
-    let _ = &hide_zone;
+    if live {
+        // Highlight the live bottom bar with a crisp orange outline while editing layout.
+        let screen = ui.ctx().content_rect();
+        let strip = Rect::from_min_size(
+            screen.left_bottom() + vec2(155., -54.),
+            vec2((screen.width() - 488.).max(30.), 54.),
+        );
+        let top_p = ui.ctx().layer_painter(egui::LayerId::new(
+            Order::Tooltip,
+            Id::unique("vlc_edit_strip_outline"),
+        ));
+        top_p.rect_stroke(strip.expand(2.), 6, Stroke::new(1.2, t.accent_main), StrokeKind::Outside);
+    }
     None
 }
 
