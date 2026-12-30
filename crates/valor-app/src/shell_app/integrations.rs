@@ -14,7 +14,12 @@ pub(super) fn check(service: &str, credential: &str) -> CheckResult {
     if key.is_empty() && !matches!(service, "introdb" | "theintrodb") {
         return Ok(Status::Invalid("Open Connect and enter your credentials.".into()));
     }
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    let agent = https_agent();
+    check_with_agent(service, key, agent)
+}
+
+pub(super) fn https_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
         .user_agent(VALOR_USER_AGENT)
         .https_only(true)
         .http_status_as_error(false)
@@ -28,7 +33,10 @@ pub(super) fn check(service: &str, credential: &str) -> CheckResult {
         )
         .timeout_global(Some(Duration::from_secs(10)))
         .build()
-        .into();
+        .into()
+}
+
+fn check_with_agent(service: &str, key: &str, agent: ureq::Agent) -> CheckResult {
     let request = match service {
         "tmdb" if key.contains('.') => agent
             .get("https://api.themoviedb.org/3/configuration")

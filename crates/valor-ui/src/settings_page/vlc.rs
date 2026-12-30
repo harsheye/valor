@@ -152,6 +152,25 @@ pub(super) fn appearance_with_icons(
     action
 }
 
+fn settings_frame(window: Rect) -> Rect {
+    let available = (window.size() - vec2(32., 32.)).max(egui::Vec2::ZERO);
+    Rect::from_center_size(window.center(), available.min(vec2(1048., 865.)))
+}
+
+#[test]
+fn vlc_settings_stay_centered_and_bounded() {
+    for (size, expected) in [
+        (vec2(3440., 1440.), vec2(1048., 865.)),
+        (vec2(1280., 720.), vec2(1048., 688.)),
+        (vec2(600., 480.), vec2(568., 448.)),
+    ] {
+        let window = Rect::from_min_size(pos2(8., 24.), size);
+        let frame = settings_frame(window);
+        assert_eq!(frame.center(), window.center());
+        assert_eq!(frame.size(), expected);
+    }
+}
+
 pub(super) fn render(
     ui: &mut Ui,
     state: &mut ShellState,
@@ -225,11 +244,12 @@ pub(super) fn render(
     pal.accent_tint = tk.bg_accent_bright;
     pal.apply_to_shell_tokens(&mut page_tokens);
     let mt = &page_tokens;
-    let frame_rect = window_rect;
-    ui.painter().rect_filled(frame_rect, 0, tk.bg_b1);
+    let frame_rect = settings_frame(window_rect);
+    let window_cr = 12;
+    ui.painter().rect_filled(window_rect, 0, tk.bg_b2);
+    ui.painter().rect_filled(frame_rect, window_cr, tk.bg_b1);
     let wide = frame_rect.width() >= 620.;
-    let sidebar_w = 216.;
-    let window_cr = 0;
+    let sidebar_w = 200.;
     let (sidebar_rect, right_rect) = if wide {
         let s = Rect::from_min_max(
             frame_rect.min,
@@ -386,6 +406,7 @@ pub(super) fn render(
         });
     }
 
+    ui.painter().rect_stroke(frame_rect, window_cr, (1., pal.border), egui::StrokeKind::Outside);
     // Right pane: Header bar + scrollable category content.
     let mut inner_ui = ui.new_child(egui::UiBuilder::new().max_rect(right_rect));
     inner_ui.set_clip_rect(right_rect.intersect(ui.clip_rect()));

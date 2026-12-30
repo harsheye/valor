@@ -258,6 +258,7 @@ pub struct ValorShellApp {
     trakt_tx: Sender<valor_ui::history::trakt::TraktSyncEvent>,
     trakt_rx: Receiver<valor_ui::history::trakt::TraktSyncEvent>,
     trakt_ratings_requested: bool,
+    trakt_presence: trakt_watch::Presence,
     /// Integrations "Check connection" results from probe threads.
     api_check_tx: Sender<(String, u64, integrations::CheckResult)>,
     api_check_generation: std::collections::HashMap<String,u64>,
@@ -1112,6 +1113,7 @@ impl ValorShellApp {
             trakt_tx: std::sync::mpsc::channel().0,
             trakt_rx: std::sync::mpsc::channel().1,
             trakt_ratings_requested: false,
+            trakt_presence: Default::default(),
             api_check_tx: std::sync::mpsc::channel().0,
             api_check_generation: Default::default(),
             api_check_rx: std::sync::mpsc::channel().1,
@@ -3400,6 +3402,7 @@ impl eframe::App for ValorShellApp {
         self.sound.flush(&mut self.state);
         self.state.flush_pending_settings();
         self.hero_preview.shutdown();
+        self.trakt_presence.shutdown(self.state.settings.trakt_access_token.trim());
         self.player.shutdown(std::time::Duration::from_millis(300));
     }
 
@@ -4341,6 +4344,7 @@ impl eframe::App for ValorShellApp {
             }
             snapshot.title = Some(title);
         }
+        self.update_trakt_presence(&snapshot);
         self.player_ui.skip_secs = self.state.settings.skip_secs.max(1) as f64;
         self.player_ui.auto_skip_intro = self.state.settings.auto_skip_intro;
         self.player_ui.auto_skip_outro = self.state.settings.auto_skip_outro;
