@@ -109,12 +109,21 @@ impl VlcState {
     }
 
     fn active_controls(&self) -> Vec<String> {
-        let controls = self
+        let mut controls = self
             .custom_controls
             .as_ref()
             .filter(|list| !is_legacy_partial_controls(list))
             .cloned()
             .unwrap_or_else(bar::default_custom_controls);
+        // Always keep the timeline inline in the single 54px row (matching VLC redesign)
+        // by inserting "seek" before "mute" (or at midpoint) if a saved layout omits it.
+        if !controls.iter().any(|id| id == "seek") {
+            let pos = controls
+                .iter()
+                .position(|id| id == "mute" || id == "volume")
+                .unwrap_or(controls.len() / 2);
+            controls.insert(pos, "seek".to_string());
+        }
         controls
             .into_iter()
             .take(bar::MAX_CUSTOM_CONTROLS)
@@ -258,12 +267,8 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
     }
     controller.fullscreen = crate::player_ui::fullscreen_layout(&ctx, controller.fullscreen);
     let fullscreen = controller.fullscreen;
-    let lift = if fullscreen { 32. } else { 0. };
-    let width = if fullscreen {
-        (win_rect.width() - 24.).clamp(1., 900.)
-    } else {
-        win_rect.width()
-    };
+    let lift = 0.;
+    let width = win_rect.width();
     let bar_rect = Rect::from_center_size(
         Pos2::new(
             win_rect.center().x,
@@ -524,13 +529,9 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
 
     // Header + Bottom bar + Seek bar
     if chrome_visible {
-        if fullscreen {
-            ui.painter()
-                .rect_filled(bar_rect.expand(3.), 18, Color32::from_black_alpha(95));
-        }
         ui.painter().rect(
             bar_rect,
-            if fullscreen { 16 } else { 0 },
+            0,
             if fullscreen {
                 pal.surface
             } else {
