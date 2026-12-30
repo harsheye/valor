@@ -2016,7 +2016,8 @@ pub(super) fn playlist(
         .show(ui.ctx(), |ui| {
             bar::theme(ui);
             egui::Frame::new()
-                .fill(tk.bg_b1_transparent)
+                .fill(tk.bg_a3)
+                .stroke(Stroke::new(1., tk.divider_bright))
                 .corner_radius(10)
                 .show(ui, |ui| {
                     ui.set_width(width);
@@ -2848,7 +2849,8 @@ pub(super) fn quick_panel(
         .show(ui.ctx(), |ui| {
             bar::theme(ui);
             egui::Frame::new()
-                .fill(tk.bg_b1_transparent)
+                .fill(tk.bg_a3)
+                .stroke(Stroke::new(1., tk.divider_bright))
                 .corner_radius(10)
                 .show(ui, |ui| {
                     ui.set_width(width);

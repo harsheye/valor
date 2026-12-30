@@ -764,16 +764,22 @@ pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut V
     let token = c.snapshot().token;
     let mut close = false;
     let width = match dialog {
-        Dialog::Preferences => 920_f32,
+        Dialog::Preferences => 1048_f32,
         Dialog::Customize => 1048_f32,
         Dialog::Help | Dialog::Welcome => 760_f32,
         Dialog::Network | Dialog::NewPlaylist => 640_f32,
         _ => 420_f32,
     }
-    .min(ctx.content_rect().width() - 48.);
+    .min(ctx.content_rect().width() - 40.);
 
-    let modal = egui::Modal::new(Id::unique("vlc_dialog")).frame(if matches!(dialog,Dialog::Customize) {
+    let modal = egui::Modal::new(Id::unique("vlc_dialog")).frame(if matches!(dialog, Dialog::Customize) {
         egui::Frame::NONE
+    } else if dialog == Dialog::Preferences {
+        egui::Frame::new()
+            .fill(pal.tokens.bg_b1)
+            .stroke(Stroke::new(1., pal.tokens.divider_bright))
+            .inner_margin(0)
+            .corner_radius(12)
     } else {
         egui::Frame::new()
             .fill(pal.panel)
@@ -795,6 +801,8 @@ pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut V
             let page_id = Id::unique("vlc_prefs_modal_page");
             let global_id = Id::unique("vlc_prefs_modal_global");
             let all_id = Id::unique("vlc_prefs_modal_all");
+            let synced_id = Id::unique("vlc_prefs_modal_synced");
+            let tk = pal.tokens;
             if let Some(tab) = s.preferences_tab.take() {
                 let initial = match tab {
                     0 => settings::SettingsPage::Playback,
@@ -814,76 +822,189 @@ pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut V
             let mut all = ctx
                 .data(|d| d.get_temp::<settings_pages::AllSettingsLocalState>(all_id))
                 .unwrap_or_default();
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Settings").font(fonts::inter_medium(16.)).color(pal.tokens.fg_1));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if panels::close_icon_button(ui, &pal) {
-                        close = true;
-                    }
-                });
-            });
-            ui.separator();
-            let body_h = (ctx.content_rect().height() - 190.).clamp(280., 560.);
+            let synced = ctx.data(|d| d.get_temp::<bool>(synced_id)).unwrap_or(false);
+            if !synced {
+                let prefs = &c.ui_state().vlc_preferences;
+                global.theme_idx = match prefs.appearance.as_str() {
+                    "light" => 1,
+                    "system" => 2,
+                    _ => 0,
+                };
+                global.show_confirm_dialogs = prefs.confirm;
+                global.check_updates_auto = prefs.updates;
+                global.developer_mode = prefs.stats_overlay;
+                ctx.data_mut(|d| d.insert_temp(synced_id, true));
+            }
+            let query = global.search.trim().to_lowercase();
+            // Header band (matching SettingsDialog.qml bgB2 header)
+            let (hdr, _) = ui.allocate_exact_size(vec2(width, 60.), Sense::hover());
+            ui.painter().rect_filled(hdr, egui::CornerRadius { nw: 12, ne: 12, sw: 0, se: 0 }, tk.bg_b2);
+            ui.painter().hline(hdr.x_range(), hdr.bottom(), Stroke::new(1., tk.divider_dim));
+            let hdr_title = if query.is_empty() { active.title() } else { "Search Results" };
+            ui.painter().text(
+                egui::pos2(hdr.left() + 24., hdr.center().y),
+                Align2::LEFT_CENTER,
+                hdr_title,
+                fonts::inter_medium(16.),
+                tk.fg_1,
+            );
+            let close_r = Rect::from_center_size(egui::pos2(hdr.right() - 28., hdr.center().y), vec2(28., 28.));
+            let close_resp = ui.interact(close_r, Id::unique("vlc_prefs_close"), Sense::click());
+            if close_resp.hovered() {
+                ui.painter().rect_filled(close_r, 4, tk.bg_a1);
+            }
+            icons::draw_svg_icon(ui.painter(), close_r.center(), 16., if close_resp.hovered() { tk.fg_1 } else { tk.fg_a2 }, "close");
+            if close_resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Close").clicked() {
+                ctx.data_mut(|d| d.remove::<bool>(synced_id));
+                close = true;
+            }
+            let search_r = Rect::from_min_size(
+                egui::pos2(hdr.right() - 292., hdr.center().y - 16.),
+                vec2(240., 32.),
+            );
+            crate::search_overlay::vlc_input(
+                ui,
+                search_r,
+                Id::unique("vlc_prefs_search"),
+                &mut global.search,
+                "Search settings…",
+            );
+
+            let total_h = (ctx.content_rect().height() - 168.).clamp(320., 740.);
+            let body_h = total_h;
+            let mut changed_global = false;
             ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.;
+                // Left category rail (Global + Player settings clearly separated)
                 ui.allocate_ui_with_layout(
-                    vec2(196., body_h),
+                    vec2(204., body_h),
                     egui::Layout::top_down(egui::Align::LEFT),
                     |ui| {
+                        ui.add_space(10.);
                         egui::ScrollArea::vertical()
                             .id_salt("vlc_prefs_nav")
-                            .max_height(body_h)
+                            .max_height(body_h - 16.)
                             .show(ui, |ui| {
-                                for page in settings::SettingsPage::ALL {
-                                    let sel = active == page;
-                                    if components::setting_category(
-                                        ui,
-                                        &pal.tokens,
-                                        188.,
-                                        page.icon(),
-                                        page.icon_active(),
-                                        page.label(),
-                                        sel,
-                                    )
-                                    .clicked()
-                                    {
-                                        active = page;
+                                ui.add_space(2.);
+                                for (idx, page) in settings::SettingsPage::ALL.into_iter().enumerate() {
+                                    if idx == 4 {
+                                        ui.add_space(8.);
+                                        ui.painter().hline(
+                                            (ui.cursor().left() + 12.)..=(ui.cursor().left() + 188.),
+                                            ui.cursor().top(),
+                                            Stroke::new(1., tk.divider_dim),
+                                        );
+                                        ui.add_space(8.);
+                                        ui.horizontal(|ui| {
+                                            ui.add_space(12.);
+                                            ui.label(RichText::new("PLAYER SETTINGS").font(fonts::inter_medium(10.5)).color(tk.fg_a3));
+                                        });
+                                        ui.add_space(4.);
                                     }
+                                    let sel = query.is_empty() && active == page;
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(8.);
+                                        if components::setting_category(
+                                            ui,
+                                            &tk,
+                                            188.,
+                                            page.icon(),
+                                            page.icon_active(),
+                                            page.label(),
+                                            sel,
+                                        )
+                                        .clicked()
+                                        {
+                                            active = page;
+                                            global.search.clear();
+                                        }
+                                    });
                                 }
                             });
                     },
                 );
-                ui.separator();
+                let div_x = ui.cursor().left();
+                ui.painter().vline(div_x, ui.cursor().top()..=(ui.cursor().top() + body_h), Stroke::new(1., tk.divider_dim));
                 ui.allocate_ui_with_layout(
-                    vec2((width - 224.).max(260.), body_h),
+                    vec2((width - 208.).max(260.), body_h),
                     egui::Layout::top_down(egui::Align::LEFT),
                     |ui| {
                         egui::ScrollArea::vertical()
                             .id_salt("vlc_prefs_body")
                             .max_height(body_h)
                             .show(ui, |ui| {
-                                let _ = settings::render_settings_page(
-                                    ui,
-                                    &pal.tokens,
-                                    active,
-                                    &mut global,
-                                    &mut all,
-                                );
+                                ui.add_space(12.);
+                                ui.horizontal(|ui| {
+                                    ui.add_space(20.);
+                                    ui.vertical(|ui| {
+                                        ui.set_width((width - 248.).max(220.));
+                                        if !query.is_empty() {
+                                            let matches: Vec<_> = settings::SettingsPage::ALL
+                                                .into_iter()
+                                                .filter(|p| {
+                                                    p.label().to_lowercase().contains(&query)
+                                                        || p.title().to_lowercase().contains(&query)
+                                                })
+                                                .collect();
+                                            if matches.is_empty() {
+                                                ui.label(RichText::new("No matching settings pages.").color(tk.fg_a3));
+                                            }
+                                            for p in matches {
+                                                if components::button(ui, &tk, ui.available_width().min(360.), Some(p.icon()), p.title(), false).clicked() {
+                                                    active = p;
+                                                    global.search.clear();
+                                                }
+                                                ui.add_space(6.);
+                                            }
+                                        } else {
+                                            changed_global = settings::render_settings_page(
+                                                ui,
+                                                &tk,
+                                                active,
+                                                &mut global,
+                                                &mut all,
+                                            ) && active == settings::SettingsPage::General;
+                                        }
+                                    });
+                                });
+                                ui.add_space(16.);
                             });
                     },
                 );
             });
-            ui.separator();
-            ui.horizontal(|ui| {
-                if components::button(ui, &pal.tokens, 168., None, "Open full settings", false).clicked() {
-                    c.action_mut().vlc_open_settings = Some(7);
-                    close = true;
+            // Persist real Global preferences whenever changed
+            if changed_global {
+                let mut prefs = c.ui_state().vlc_preferences.clone();
+                prefs.appearance = match global.theme_idx {
+                    1 => "light",
+                    2 => "system",
+                    _ => "dark",
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if components::button(ui, &pal.tokens, 88., None, "Done", true).clicked() {
-                        close = true;
-                    }
-                });
-            });
+                .into();
+                prefs.confirm = global.show_confirm_dialogs;
+                prefs.updates = global.check_updates_auto;
+                prefs.stats_overlay = global.developer_mode;
+                if prefs != c.ui_state().vlc_preferences {
+                    c.ui_state_mut().vlc_preferences = prefs.clone();
+                    c.action_mut().vlc_settings = Some(prefs);
+                }
+            }
+            // Footer bar
+            let (ftr, _) = ui.allocate_exact_size(vec2(width, 52.), Sense::hover());
+            ui.painter().hline(ftr.x_range(), ftr.top(), Stroke::new(1., tk.divider_dim));
+            let full_r = Rect::from_min_size(egui::pos2(ftr.left() + 20., ftr.center().y - 16.), vec2(160., 32.));
+            let mut full_ui = ui.new_child(egui::UiBuilder::new().max_rect(full_r));
+            if components::button(&mut full_ui, &tk, 160., None, "Open full settings", false).clicked() {
+                c.action_mut().vlc_open_settings = Some(7);
+                ctx.data_mut(|d| d.remove::<bool>(synced_id));
+                close = true;
+            }
+            let done_r = Rect::from_min_size(egui::pos2(ftr.right() - 108., ftr.center().y - 16.), vec2(88., 32.));
+            let mut done_ui = ui.new_child(egui::UiBuilder::new().max_rect(done_r));
+            if components::button(&mut done_ui, &tk, 88., None, "Done", true).clicked() {
+                ctx.data_mut(|d| d.remove::<bool>(synced_id));
+                close = true;
+            }
             ctx.data_mut(|d| {
                 d.insert_temp(page_id, active);
                 d.insert_temp(global_id, global);
