@@ -67,6 +67,7 @@ pub struct Preferences {
     pub audio_delay: f64,
     pub audio_downmix: String,
     pub waveform_seekbar: bool,
+    pub precise_seek: bool,
     pub subtitle_timeline: bool,
 }
 
@@ -123,11 +124,13 @@ impl Preferences {
             audio_delay: s.audio_delay_secs,
             audio_downmix: s.audio_downmix.clone(),
             waveform_seekbar: s.vlc_waveform_seekbar,
+            precise_seek: s.vlc_precise_seek,
             subtitle_timeline: s.vlc_subtitle_timeline,
         }
     }
 
     pub fn apply(&self, s: &mut Settings) {
+        s.vlc_precise_seek = self.precise_seek;
         s.vlc_player_accent = self.accent;
         s.vlc_appearance = self.appearance.clone();
         s.vlc_custom_controls = self.custom_controls.clone();

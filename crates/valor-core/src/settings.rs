@@ -582,6 +582,10 @@ pub struct Settings {
     pub player_video_effects: VideoEffectsSettings,
     #[serde(default = "default_true")]
     pub vlc_waveform_seekbar: bool,
+    #[serde(default = "default_true")]
+    pub vlc_precise_seek: bool,
+    #[serde(default)]
+    pub vlc_sub_delay: f64,
     #[serde(default)]
     pub vlc_sidebar_collapsed: bool,
     #[serde(default = "default_true")]
@@ -733,6 +737,8 @@ impl Default for Settings {
             player_audio_effects: AudioEffectsSettings::default(),
             player_video_effects: VideoEffectsSettings::default(),
             vlc_waveform_seekbar: true,
+            vlc_precise_seek: true,
+            vlc_sub_delay: 0.,
             vlc_sidebar_collapsed: false,
             vlc_subtitle_timeline: true,
             audio_boost_preset: "off".into(),

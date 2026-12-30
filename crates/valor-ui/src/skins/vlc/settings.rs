@@ -279,6 +279,11 @@ pub(crate) fn setting_row_spec(
     info_tooltip: Option<&str>,
     control: impl FnOnce(&mut Ui),
 ) {
+    let jump = Id::unique("vlc_row_jump");
+    if ui.data(|d| d.get_temp::<&'static str>(jump)) == Some(label) {
+        ui.data_mut(|d| d.remove::<&'static str>(jump));
+        ui.scroll_to_cursor(Some(egui::Align::Center));
+    }
     let stacked = ui.available_width() < 620.;
     let height = if row_h > 44. { row_h + 16. } else { 44. };
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(),height + if stacked {28.} else {0.}),Sense::hover());
