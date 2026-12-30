@@ -59,6 +59,11 @@ pub fn reusable(link: &str) -> bool {
     })
 }
 
+/// Keep signed URLs and local paths out of preference keys.
+pub fn playback_key(identity: &[u8]) -> String {
+    format!("vlc_file_v1:{}", blake3::hash(identity))
+}
+
 pub fn key(link: &str) -> String {
     if reusable(link) {
         link.to_owned()
