@@ -58,6 +58,7 @@ struct VlcState {
     sidebar_open: bool,
     sidebar_section: u8,
     sidebar_folder: Option<std::path::PathBuf>,
+    sidebar_playlist: Option<(String, String)>,
     sidebar_music_view: Option<u8>,
     sidebar_music_group: Option<String>,
     sidebar_nav_back: Vec<(u8, Option<std::path::PathBuf>, Option<u8>)>,

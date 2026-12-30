@@ -21,6 +21,7 @@ pub struct Library {
     pub network: Vec<Entry>,
     pub playlists: Vec<(String, String)>,
     pub playlist_counts: std::collections::HashMap<String, usize>,
+    pub playlist_items: std::collections::HashMap<String, Vec<Entry>>,
     pub favorites: std::collections::HashSet<String>,
 }
 

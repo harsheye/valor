@@ -5295,6 +5295,61 @@ impl eframe::App for ValorShellApp {
                         .collect();
                     lib.playlists=self.state.playlists.iter().map(|p|(p.id.clone(),p.name.clone())).collect();
                     lib.playlist_counts = self.state.playlists.iter().map(|p|(p.id.clone(), p.item_ids.len())).collect();
+                    lib.playlist_items = self
+                        .state
+                        .playlists
+                        .iter()
+                        .map(|p| {
+                            let entries = p
+                                .item_ids
+                                .iter()
+                                .filter_map(|id| {
+                                    if let Some(m) = self.items.iter().find(|it| it.id == *id || it.file_path == *id) {
+                                        let pos = self.positions.get(&m.fingerprint);
+                                        let path = std::path::PathBuf::from(&m.file_path);
+                                        let audio = valor_core::path_utils::audio_mime(&path).is_some();
+                                        return Some(valor_ui::skins::vlc::data::Entry {
+                                            path,
+                                            title: m.title.clone(),
+                                            fingerprint: m.fingerprint.clone(),
+                                            duration: m.duration,
+                                            audio,
+                                            progress: pos.map_or(0., |v| (v.position_secs / v.duration_secs.max(1.)).clamp(0., 1.) as f32),
+                                            watched: pos.is_some_and(|v| v.completed),
+                                        });
+                                    }
+                                    if id.starts_with("http://") || id.starts_with("https://") {
+                                        let path = std::path::PathBuf::from(id);
+                                        let matched_remote = self
+                                            .state
+                                            .all_remote_items
+                                            .iter()
+                                            .find(|r| r.matches_stream(id));
+                                        let title = matched_remote
+                                            .map(|r| r.playback_title())
+                                            .unwrap_or_else(|| {
+                                                id.rsplit('/').next().unwrap_or(id).split('?').next().unwrap_or(id).to_string()
+                                            });
+                                        let fp = matched_remote
+                                            .map(|r| r.fingerprint.clone())
+                                            .unwrap_or_else(|| id.clone());
+                                        let pos = self.positions.get(&fp);
+                                        return Some(valor_ui::skins::vlc::data::Entry {
+                                            path,
+                                            title,
+                                            fingerprint: fp,
+                                            duration: pos.map_or(0., |v| v.duration_secs),
+                                            audio: false,
+                                            progress: pos.map_or(0., |v| (v.position_secs / v.duration_secs.max(1.)).clamp(0., 1.) as f32),
+                                            watched: pos.is_some_and(|v| v.completed),
+                                        });
+                                    }
+                                    None
+                                })
+                                .collect();
+                            (p.id.clone(), entries)
+                        })
+                        .collect();
                     lib.favorites=self.state.favourites.clone();
                     lib.revision=Some(rev);
                 }

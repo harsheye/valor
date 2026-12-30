@@ -1722,6 +1722,77 @@ pub(super) fn saved_playlists(
                     }
                 }
                 _ => {
+                    // Open playlist detail view when user clicks a playlist row
+                    if let Some((open_id, open_name)) = s.sidebar_playlist.clone() {
+                        let mut pl_items = c
+                            .ui_state()
+                            .vlc_library
+                            .playlist_items
+                            .get(&open_id)
+                            .cloned()
+                            .unwrap_or_default();
+                        match s.sidebar_sort {
+                            1 => pl_items.sort_by_key(|e| (!e.watched, e.title.to_lowercase())),
+                            3 => pl_items.reverse(),
+                            4 | 6 | 8 => pl_items.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase())),
+                            5 | 7 | 9 => pl_items.sort_by(|a, b| b.title.to_lowercase().cmp(&a.title.to_lowercase())),
+                            0 => pl_items.sort_by_key(|e| (e.watched, e.title.to_lowercase())),
+                            _ => {}
+                        }
+                        ui.horizontal(|ui| {
+                            if borderless_icon_button(ui, &pal, VlcIcon::Back, 16., false, "Back to playlists") {
+                                s.sidebar_playlist = None;
+                            }
+                            ui.label(RichText::new(&open_name).strong().color(pal.text_primary));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if accent_button(ui, &pal, "Play", !pl_items.is_empty()) {
+                                    c.action_mut().vlc_action = Some(ShellAction::PlayPlaylist(open_id.clone()));
+                                }
+                            });
+                        });
+                        ui.separator();
+                        let mut play_item = None;
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 2.;
+                            let mut shown = 0usize;
+                            for entry in &pl_items {
+                                if !entry.title.to_lowercase().contains(&query) {
+                                    continue;
+                                }
+                                shown += 1;
+                                let icon = if valor_player::is_network_source(&entry.path) {
+                                    VlcIcon::Network
+                                } else if entry.audio {
+                                    VlcIcon::Music
+                                } else {
+                                    VlcIcon::Video
+                                };
+                                if sidebar_media_row(
+                                    ui,
+                                    &pal,
+                                    ("pl_item", &entry.path),
+                                    icon,
+                                    &entry.title,
+                                    entry.progress,
+                                    false,
+                                    |_| {},
+                                ) {
+                                    play_item = Some(entry.path.clone());
+                                }
+                            }
+                            if shown == 0 {
+                                ui.weak(if query.is_empty() {
+                                    "No items in this playlist"
+                                } else {
+                                    "No matching items"
+                                });
+                            }
+                        });
+                        if let Some(path) = play_item {
+                            c.action_mut().vlc_action = Some(ShellAction::PlayMedia(path));
+                        }
+                        return;
+                    }
                     // Figma Playlists view (sheet 17) + playlist context menu (sheet 21)
                     let playlists = c.ui_state().vlc_library.playlists.clone();
                     let active_media = c.snapshot().path.clone();
@@ -1872,7 +1943,7 @@ pub(super) fn saved_playlists(
                                         }
                                     },
                                 ) {
-                                    play = Some(id.clone());
+                                    s.sidebar_playlist = Some((id.clone(), name.clone()));
                                 }
                             });
                         }
