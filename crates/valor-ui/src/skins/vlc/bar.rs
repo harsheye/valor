@@ -1,7 +1,7 @@
 use super::*;
 use egui::{pos2, vec2};
 
-pub(super) const MAX_CUSTOM_CONTROLS: usize = 12;
+pub(super) const MAX_CUSTOM_CONTROLS: usize = 24;
 
 /// All customizable controls available in the Figma "Customize Player" / "Edit layout" bar.
 pub(super) const ALL_CUSTOM_CONTROLS: &[(&str, &str, &str, f32)] = &[
@@ -45,10 +45,30 @@ pub(super) const ALL_CUSTOM_CONTROLS: &[(&str, &str, &str, f32)] = &[
     ("playback_settings", "Player Settings", "playback-settings", 24.),
     ("fullscreen", "Fullscreen", "fullscreen", 24.),
     ("sidebar", "Left Sidebar", "sidebar", 24.),
+    ("volume", "Volume Slider", "volume-high", 24.),
+    ("video", "Video Tracks", "video", 24.),
 ];
 
 pub(super) fn default_custom_controls() -> Vec<String> {
-    vec!["back10".into(), "fwd10".into(), "speed".into(), "pip".into()]
+    vec![
+        "prev",
+        "play",
+        "next",
+        "back10",
+        "fwd10",
+        "pip",
+        "spacer",
+        "mute",
+        "volume",
+        "audio",
+        "subtitles",
+        "playback_settings",
+        "right_sidebar",
+        "fullscreen",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
 }
 
 pub(super) fn custom_control_meta(id: &str) -> (&'static str, &'static str) {
@@ -1033,6 +1053,162 @@ pub(super) fn controls(
         return;
     }
 
+    // Unified draggable bottom bar (ControlBar.qml + PlayerControlLayout.qml):
+    // When `advanced` is active, render the full-width bottom row strictly from
+    // `s.active_controls()`, with no hardcoded duplicate buttons.
+    if advanced {
+        let seek_r = seek_rect_for(r, s);
+        let time_y = seek_r.center().y;
+        let time_long = |secs: f64| {
+            let n = secs.max(0.) as u64;
+            format!("{:02}:{:02}:{:02}", n / 3600, n / 60 % 60, n % 60)
+        };
+        let p = ui.painter();
+        let (elapsed_str, dur_str) = if wide {
+            (
+                time_long(position),
+                if c.duration <= 0. {
+                    "LIVE".into()
+                } else if s.show_remaining {
+                    format!("−{}", time_long(c.duration - position))
+                } else {
+                    time_long(c.duration)
+                },
+            )
+        } else {
+            (
+                fmt_time(position),
+                if c.duration <= 0. {
+                    "LIVE".into()
+                } else if s.show_remaining {
+                    format!("−{}", fmt_time((c.duration - position).max(0.)))
+                } else {
+                    fmt_time(c.duration)
+                },
+            )
+        };
+        let end_pos = if wide {
+            seek_r.right_center() + vec2(46., 0.)
+        } else {
+            pos2(right - 16., time_y)
+        };
+        let end_hit = if wide {
+            Rect::from_center_size(end_pos, vec2(76., 28.))
+        } else {
+            Rect::from_center_size(end_pos + vec2(-28., 0.), vec2(58., 20.))
+        };
+        if ui
+            .interact(end_hit, Id::unique("vlc_dur_toggle"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text("Toggle remaining / total time")
+            .clicked()
+        {
+            s.show_remaining = !s.show_remaining;
+        }
+        let time_font = if wide {
+            fonts::inter_regular(15.)
+        } else {
+            FontId::proportional(12.)
+        };
+        let time_col = if wide {
+            pal.tokens.fg_a2
+        } else {
+            pal.text_secondary
+        };
+        if wide {
+            p.text(
+                seek_r.left_center() - vec2(46., 0.),
+                Align2::CENTER_CENTER,
+                elapsed_str,
+                time_font.clone(),
+                time_col,
+            );
+            p.text(end_pos, Align2::CENTER_CENTER, dur_str, time_font, time_col);
+        } else {
+            p.text(
+                pos2(left + 16., time_y),
+                Align2::LEFT_CENTER,
+                elapsed_str,
+                time_font.clone(),
+                time_col,
+            );
+            p.text(end_pos, Align2::RIGHT_CENTER, dur_str, time_font, time_col);
+        }
+
+        // Right-clicking empty area of the bottom bar offers "Customize Player…"
+        let row_pad_x = if wide { 20. } else { 12. };
+        let row_rect = Rect::from_min_max(
+            pos2(left + row_pad_x, y - 18.),
+            pos2(right - row_pad_x, y + 18.),
+        );
+        let bg_resp = ui.interact(row_rect, Id::unique("vlc_unified_bar_bg"), Sense::click());
+        bg_resp.context_menu(|ui| {
+            menu_style(ui);
+            if icon_menu_item(ui, "Customize Player…", VlcIcon::Paint, pal.icon_default, "") {
+                s.custom_controls_draft = s.active_controls();
+                s.dialog = Some(menus::Dialog::Customize);
+            }
+        });
+
+        let items = s.active_controls();
+        let item_gap = if wide { 6. } else { 4. };
+        let spacer_count = items.iter().filter(|id| id.as_str() == "spacer").count();
+        let fixed_w: f32 = items
+            .iter()
+            .map(|id| match id.as_str() {
+                "spacer" => 0.,
+                "divider" => 12.,
+                "play" => if wide { 54. } else { 38. },
+                "volume" => if wide { 96. } else { 68. },
+                "speed" => 44.,
+                "file_name" | "folder_name" => 120.,
+                _ => if wide { 34. } else { 30. },
+            })
+            .sum();
+        let gaps_w = if items.len() > 1 {
+            (items.len() - 1) as f32 * item_gap
+        } else {
+            0.
+        };
+        let free_w = (row_rect.width() - fixed_w - gaps_w).max(0.);
+        let spacer_w = if spacer_count > 0 {
+            free_w / spacer_count as f32
+        } else {
+            0.
+        };
+
+        let mut x = row_rect.left();
+        for (idx, item_id) in items.iter().enumerate() {
+            let slot_w = match item_id.as_str() {
+                "spacer" => spacer_w,
+                "divider" => 12.,
+                "play" => if wide { 54. } else { 38. },
+                "volume" => if wide { 96. } else { 68. },
+                "speed" => 44.,
+                "file_name" | "folder_name" => 120.,
+                _ => if wide { 34. } else { 30. },
+            };
+            let slot_rect = Rect::from_min_size(pos2(x, y - 16.), vec2(slot_w.max(0.), 32.));
+            x += slot_w + item_gap;
+            if slot_rect.left() > row_rect.right() + 2. {
+                break;
+            }
+            if item_id == "spacer" {
+                continue;
+            }
+            if item_id == "divider" {
+                ui.painter().vline(
+                    slot_rect.center().x,
+                    (y - 10.)..=(y + 10.),
+                    Stroke::new(1., pal.divider),
+                );
+                continue;
+            }
+            render_unified_control(ui, slot_rect, idx, item_id, c, s, &pal, wide, opened);
+        }
+        return;
+    }
+
     // Transport cluster:
     // - Single-row: left-aligned [Prev][Play/Pause][Next]
     // - 2-row Figma (`page_043.png`): centered [Prev][Play/Pause][Next] on bottom row
@@ -1261,51 +1437,29 @@ pub(super) fn controls(
         );
     }
 
-    // Advanced / Customized 2-row bottom-left custom controls (capped at MAX_CUSTOM_CONTROLS = 8)
-    if advanced && s.dialog != Some(menus::Dialog::Customize) {
-        let origin = if wide { left + 155. } else { left + 12. };
-        let left_avail = if wide {
-            width - 488.
-        } else if width >= 760. {
-            (prev_x - 28. - (left + 12.)).max(0.)
-        } else {
-            0.
-        };
-        if left_avail >= 40. {
-            let items: Vec<_> = s
-                .active_controls()
-                .into_iter()
-                .take(MAX_CUSTOM_CONTROLS)
-                .collect();
-            let mut row_ui = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(Rect::from_min_max(
-                        pos2(origin, y - 15.),
-                        pos2(origin + left_avail, y + 15.),
-                    ))
-                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
-            );
-            theme(&mut row_ui);
-            row_ui.set_clip_rect(Rect::from_min_max(
-                pos2(origin, y - 16.),
-                pos2(origin + left_avail, y + 16.),
-            ));
-            row_ui.spacing_mut().item_spacing.x = 4.;
-            for item_id in items {
-                render_custom_control(&mut row_ui, &item_id, c, s, &pal);
-            }
-        }
-    }
+    // Old duplicate strip removed: `advanced` now renders the unified bar above and returns early.
 }
 
-fn render_custom_control(
+fn render_unified_control(
     ui: &mut Ui,
+    slot: Rect,
+    idx: usize,
     id: &str,
     c: &mut PlayerController<'_>,
     s: &mut VlcState,
     pal: &VlcPalette,
+    wide: bool,
+    opened: &mut bool,
 ) {
     match id {
+        "volume" => {
+            let track = Rect::from_center_size(
+                slot.center(),
+                if wide { vec2(88., 28.) } else { vec2(62., 16.) },
+            );
+            volume_wedge(ui, track, c, pal);
+            return;
+        }
         "file_name" | "folder_name" => {
             let path = c.snapshot().path.as_deref();
             let path = if id == "folder_name" {
@@ -1314,16 +1468,29 @@ fn render_custom_control(
                 path
             };
             if let Some(name) = path.and_then(|p| p.file_name()) {
-                ui.label(
-                    egui::RichText::new(name.to_string_lossy())
-                        .font(fonts::inter_regular(14.))
-                        .color(pal.tokens.fg_a2),
+                let text = name.to_string_lossy().into_owned();
+                let galley = crate::cnx_player::elide_middle(
+                    ui.ctx(),
+                    &text,
+                    fonts::inter_regular(13.5),
+                    slot.width(),
+                );
+                ui.painter().galley(
+                    pos2(slot.left() + 4., slot.center().y - galley.size().y * 0.5),
+                    galley,
+                    pal.tokens.fg_a2,
                 );
             }
             return;
         }
         "speed" => {
-            ui.menu_button(format!("{}×", c.speed), |ui| {
+            let mut child = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(slot)
+                    .layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)),
+            );
+            theme(&mut child);
+            child.menu_button(format!("{}×", c.speed), |ui| {
                 menu_style(ui);
                 for rate in [0.25, 0.5, 0.75, 1., 1.25, 1.5, 2., 3., 4.] {
                     if ui
@@ -1340,54 +1507,121 @@ fn render_custom_control(
         _ => {}
     }
 
-    let (label, icon) = custom_control_meta(id);
+    let is_play = id == "play";
+    let (label, base_icon) = custom_control_meta(id);
     let active = match id {
+        "mute" => c.muted,
         "shuffle" => c.snapshot().shuffle,
         "repeat" => c.snapshot().repeat != valor_player::queue::RepeatMode::Off,
         "record" => c.ui_state().vlc_recording,
         "right_sidebar" => s.playlist_open,
+        "sidebar" => s.sidebar_open,
         "hdr" => c.ui_state().hdr_tm_enabled,
+        "video" => s.quick_panel_open && s.quick_panel_tab == 4,
+        "audio" => s.quick_panel_open && s.quick_panel_tab == 5,
+        "subtitles" => s.quick_panel_open && s.quick_panel_tab == 6,
+        "playback_settings" => s.quick_panel_open && s.quick_panel_tab < 4,
         _ => false,
     };
-    let (rect, resp) = ui.allocate_exact_size(vec2(28., 26.), Sense::click());
-    if resp.hovered() || active {
-        ui.painter()
-            .rect_filled(rect, 5, if active { pal.accent_soft } else { pal.hover });
+    let tip = match id {
+        "play" if c.playing => "Pause",
+        "play" => "Play",
+        "mute" if c.muted => "Unmute",
+        "mute" => "Mute",
+        "fullscreen" if c.fullscreen => "Exit fullscreen",
+        "fullscreen" => "Fullscreen",
+        "right_sidebar" => "Queue & Chapters",
+        _ => label,
+    };
+
+    let btn_rect = if is_play {
+        Rect::from_center_size(slot.center(), if wide { vec2(54., 28.) } else { vec2(38., 26.) })
+    } else {
+        Rect::from_center_size(slot.center(), if wide { vec2(32., 32.) } else { vec2(28., 28.) })
+    };
+    let resp = ui
+        .interact(btn_rect, Id::unique(("vlc_ubar", idx, id)), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(tip);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tip));
+    let hot = resp.hovered() || resp.has_focus();
+    if is_play || hot || active {
+        let fill = if is_play {
+            if hot {
+                pal.accent.gamma_multiply(0.88)
+            } else {
+                pal.accent
+            }
+        } else if active {
+            pal.accent_soft
+        } else {
+            pal.hover
+        };
+        ui.painter().rect_filled(btn_rect, 6, fill);
     }
+
+    let icon_name: std::borrow::Cow<'_, str> = match id {
+        "play" if c.playing => "pause".into(),
+        "play" => "play".into(),
+        "mute" if c.muted || c.volume <= 0.5 => "volume-muted".into(),
+        "mute" if c.volume < 55. => "volume-low".into(),
+        "mute" => "volume-high".into(),
+        "fullscreen" if c.fullscreen => "fullscreen-exit".into(),
+        "audio" if active => "audio-active".into(),
+        "subtitles" if active => "subtitles-active".into(),
+        "playback_settings" if active => "playback-settings-active".into(),
+        "right_sidebar" if active => "sidebar-right-active".into(),
+        _ => base_icon.into(),
+    };
     icons::draw_svg_icon(
         ui.painter(),
-        rect.center(),
-        24.,
-        if active { pal.accent } else { pal.icon_default },
-        icon,
+        btn_rect.center(),
+        if wide { 22. } else { 18. },
+        if is_play {
+            pal.on_accent
+        } else if active {
+            pal.accent
+        } else if hot {
+            pal.text_primary
+        } else {
+            pal.tokens.fg_a2
+        },
+        &icon_name,
     );
-    if resp
-        .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text(label)
-        .clicked()
-    {
+
+    if resp.clicked() {
         match id {
             "prev" => c.prev(),
             "play" => c.toggle(),
             "next" => c.next(),
             "mute" => c.set_muted(!c.muted),
+            "video" => {
+                s.playlist_open = false;
+                s.color_grading_open = false;
+                s.quick_panel_tab = 4;
+                s.quick_panel_open = !active;
+                *opened = true;
+            }
             "audio" => {
                 s.playlist_open = false;
                 s.color_grading_open = false;
                 s.quick_panel_tab = 5;
-                s.quick_panel_open = true;
+                s.quick_panel_open = !active;
+                *opened = true;
             }
             "subtitles" => {
                 s.playlist_open = false;
                 s.color_grading_open = false;
                 s.quick_panel_tab = 6;
-                s.quick_panel_open = true;
+                s.quick_panel_open = !active;
+                *opened = true;
             }
             "playback_settings" => {
                 s.playlist_open = false;
                 s.color_grading_open = false;
                 s.quick_panel_tab = 0;
-                s.quick_panel_open = true;
+                s.quick_panel_open = !active;
+                *opened = true;
             }
             "fullscreen" => c.toggle_fullscreen(),
             "sidebar" => s.sidebar_open = !s.sidebar_open,
@@ -1419,6 +1653,12 @@ fn render_custom_control(
             "right_sidebar" => {
                 s.right_panel_tab = 0;
                 s.playlist_open = !s.playlist_open;
+                if s.playlist_open {
+                    s.quick_panel_open = false;
+                    s.color_grading_open = false;
+                    c.ui_state_mut().panel = None;
+                    c.ui_state_mut().subtitles_popup_open = false;
+                }
             }
             "quit" => c.action_mut().vlc_action = Some(crate::shell::ShellAction::QuitApplication),
             "settings" => s.dialog = Some(menus::Dialog::Preferences),

@@ -206,10 +206,8 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
             .vlc_preferences
             .custom_controls
             .clone();
-        if let Some(custom) = &state.custom_controls {
-            if !custom.is_empty() {
-                state.advanced = true;
-            }
+        if !state.compact {
+            state.advanced = true;
         }
     }
 
@@ -1602,7 +1600,7 @@ fn vlc_custom_controls_capped_and_accent_swatches_ordered() {
     assert_eq!(panels::ACCENT_SWATCHES[8].1, [128, 128, 128]);
 
     let oversized = VlcState {
-        custom_controls: Some((0..15).map(|i| format!("ctrl_{i}")).collect()),
+        custom_controls: Some((0..bar::MAX_CUSTOM_CONTROLS + 5).map(|i| format!("ctrl_{i}")).collect()),
         ..Default::default()
     };
     assert_eq!(oversized.active_controls().len(), bar::MAX_CUSTOM_CONTROLS);

@@ -499,11 +499,43 @@ pub(super) fn show(
                         );
                         let icon_name = bar::custom_control_meta(key).1;
                         match key.as_str() {
-                            "spacer" => {}
+                            "spacer" => {
+                                overlay_p.text(
+                                    slot.center(),
+                                    Align2::CENTER_CENTER,
+                                    "↔",
+                                    fonts::inter_regular(14.),
+                                    t.fg_a3,
+                                );
+                            }
                             "divider" => {
                                 overlay_p.line_segment(
                                     [slot.center() - vec2(0., 8.), slot.center() + vec2(0., 8.)],
                                     Stroke::new(1.2, t.fg_a2),
+                                );
+                            }
+                            "volume" => {
+                                let w_rect = Rect::from_center_size(slot.center(), vec2((slot.width() - 10.).clamp(16., 34.), 10.));
+                                let pts = vec![
+                                    pos2(w_rect.left(), w_rect.center().y - 2.),
+                                    pos2(w_rect.right(), w_rect.top()),
+                                    pos2(w_rect.right(), w_rect.bottom()),
+                                    pos2(w_rect.left(), w_rect.center().y + 2.),
+                                ];
+                                overlay_p.add(egui::Shape::convex_polygon(
+                                    pts,
+                                    t.accent_main.gamma_multiply(0.75),
+                                    Stroke::NONE,
+                                ));
+                            }
+                            "play" => {
+                                overlay_p.rect_filled(slot.shrink(2.), 4, t.accent_main);
+                                icons::draw_svg_icon(
+                                    overlay_p,
+                                    slot.center(),
+                                    18.,
+                                    Color32::WHITE,
+                                    icon_name,
                                 );
                             }
                             _ => {
