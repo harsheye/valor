@@ -2145,6 +2145,50 @@ fn list_row(
     response.on_hover_cursor(CursorIcon::PointingHand)
 }
 
+#[derive(Clone, Copy)]
+enum QueueRow {
+    Folder { id: Id, first: usize, depth: usize, up: usize },
+    Track { index: usize, depth: usize },
+}
+
+fn tree_rows(queue: &[valor_player::PlayerQueueEntry], collapsed: &std::collections::HashSet<Id>) -> Vec<QueueRow> {
+    let mut rows = Vec::with_capacity(queue.len());
+    let mut previous = Vec::new();
+    let mut parents = Vec::new();
+    for (index, entry) in queue.iter().enumerate() {
+        parents.clear();
+        // Never turn a URL, access token or query parameter into a folder label.
+        if !entry.path.to_string_lossy().contains("://") {
+            parents.extend(entry.path.ancestors().skip(1).take_while(|p| p.file_name().is_some()).take(4));
+            parents.reverse();
+        }
+        let mut hidden = false;
+        for (depth, parent) in parents.iter().enumerate() {
+            let id = Id::unique(("queue_folder", parent));
+            if previous.get(depth) != Some(parent) {
+                rows.push(QueueRow::Folder { id, first: index, depth, up: parents.len() - depth });
+            }
+            if collapsed.contains(&id) { hidden = true; break; }
+        }
+        if !hidden { rows.push(QueueRow::Track { index, depth: parents.len() }); }
+        std::mem::swap(&mut previous, &mut parents);
+    }
+    rows
+}
+
+#[test]
+fn vlc_playlist_tree_preserves_queue_indices() {
+    let queue: Vec<_> = ["Series/A/1.mkv", "Series/A/2.mkv", "Series/B/3.mkv", "https://example.invalid/private/movie"]
+        .into_iter().map(|p| valor_player::PlayerQueueEntry { path: p.into(), ..Default::default() }).collect();
+    let rows = tree_rows(&queue, &Default::default());
+    assert_eq!(rows.len(), 7);
+    let QueueRow::Folder { id, depth: 1, .. } = rows[1] else { panic!() };
+    let folded = tree_rows(&queue, &[id].into_iter().collect());
+    assert_eq!(folded.len(), 5);
+    assert!(matches!(folded[3], QueueRow::Track { index: 2, depth: 2 }));
+    assert!(matches!(folded[4], QueueRow::Track { index: 3, depth: 0 }));
+}
+
 pub(super) fn playlist(
     ui: &mut Ui,
     c: &mut PlayerController<'_>,
@@ -2486,14 +2530,38 @@ pub(super) fn playlist(
                                             });
                                     }
                                     ui.spacing_mut().item_spacing.y = 12.;
+                                    let tree = c.ui_state().vlc_preferences.window.playlist_tree
+                                        .then(|| tree_rows(&c.snapshot().queue, &s.collapsed_folders));
+                                    let visible = tree.as_ref().map_or(count, Vec::len);
                                     egui::ScrollArea::vertical()
-                                        .id_salt("queue")
+                                        .id_salt(("queue", tree.is_some()))
                                         .max_height(
                                             height - if s.queue_picker_open { 268. } else { 120. },
                                         )
                                         .auto_shrink([false, true])
-                                        .show_rows(ui, 32., count, |ui, rows| {
-                                            for index in rows {
+                                        .show_rows(ui, 32., visible, |ui, rows| {
+                                            for slot in rows {
+                                                let item = tree.as_ref().map_or(QueueRow::Track { index: slot, depth: 0 }, |rows| rows[slot]);
+                                                let (index, depth) = match item {
+                                                    QueueRow::Track { index, depth } => (index, depth),
+                                                    QueueRow::Folder { id, first, depth, up } => {
+                                                        let folder = c.snapshot().queue[first].path.ancestors().nth(up)
+                                                            .and_then(|p| p.file_name()).unwrap_or_default().to_string_lossy();
+                                                        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.), Sense::click());
+                                                        let origin = r.left_center() + vec2(16. * depth as f32, 0.);
+                                                        let folded = s.collapsed_folders.contains(&id);
+                                                        let color = if resp.hovered() || resp.has_focus() { pal.accent } else { pal.text_secondary };
+                                                        draw_vlc_icon(ui.painter(), origin + vec2(12., 0.), 16., 1.5, color,
+                                                            if folded { VlcIcon::ChevronRight } else { VlcIcon::ChevronDown });
+                                                        let title = crate::cnx_player::elide_middle(ui.ctx(), &folder, fonts::inter_medium(14.),
+                                                            (r.right() - origin.x - 32.).max(1.));
+                                                        ui.painter().galley_with_override_text_color(origin + vec2(32., -title.size().y / 2.), title, color);
+                                                        if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() && !s.collapsed_folders.remove(&id) {
+                                                            s.collapsed_folders.insert(id);
+                                                        }
+                                                        continue;
+                                                    }
+                                                };
                                                 let entry = c.snapshot().queue[index].clone();
                                                 let active = index == c.snapshot().queue_index;
                                                 let (row, _) = ui.allocate_exact_size(
@@ -2501,7 +2569,7 @@ pub(super) fn playlist(
                                                     Sense::hover(),
                                                 );
                                                 let hit = Rect::from_min_max(
-                                                    row.min + vec2(42., 0.),
+                                                    row.min + vec2(42. + depth as f32 * 16., 0.),
                                                     row.max - vec2(44., 0.),
                                                 );
                                                 let resp = ui.interact(
@@ -2528,12 +2596,12 @@ pub(super) fn playlist(
                                                 );
                                                 if drag.drag_stopped() {
                                                     if let Some(pos) = drag.interact_pointer_pos() {
-                                                        let to = (index as isize
-                                                            + ((pos.y - row.center().y) / 44.)
-                                                                .round()
-                                                                as isize)
-                                                            .clamp(0, count as isize - 1)
-                                                            as usize;
+                                                        let target = (slot as isize + ((pos.y - row.center().y) / 44.).round() as isize)
+                                                            .clamp(0, visible as isize - 1) as usize;
+                                                        let to = tree.as_ref().map_or(target, |rows| match rows[target] {
+                                                            QueueRow::Track { index, .. } => index,
+                                                            QueueRow::Folder { first, .. } => first,
+                                                        });
                                                         if to != index {
                                                             command = Some(Cmd::MoveQueueItem {
                                                                 token,

@@ -133,7 +133,7 @@ fn navigation(ui: &mut Ui, bar: Rect, state: &mut ShellState, action: &mut Shell
     }
     if !state.in_settings() || bar.width() >= 836. {
         let collapsed = rail_collapsed(ui, state, bar.width());
-        let rect = Rect::from_center_size(pos2(x+80.,y),vec2(32.,32.));
+        let rect = Rect::from_center_size(pos2(x+40.,y),vec2(32.,32.));
         let resp = ui.interact(rect, Id::unique("vlc_sidebar_toggle"), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand)
             .on_hover_text(if collapsed { "Expand sidebar" } else { "Collapse sidebar" });
@@ -148,6 +148,33 @@ fn navigation(ui: &mut Ui, bar: Rect, state: &mut ShellState, action: &mut Shell
             }
         }
     }
+    let left = x + 104.;
+    let right = bar.right() - if mac { 96. } else { 254. };
+    if state.selected_nav == NavItem::Library && owns_page(ui, state)
+        && !state.in_settings() && state.library_tab != LibraryTab::Playlists && right - left >= 96. {
+        let labels = right - left >= 312.;
+        let width = if labels { 104. } else { 32. };
+        let start = (bar.center().x - width * 1.5).clamp(left, right - width * 3.);
+        for (i, (tab, label, icon)) in [
+            (LibraryTab::Videos, "Videos", "videos"),
+            (LibraryTab::Movies, "Movies", "video"),
+            (LibraryTab::Series, "Series", "tv"),
+        ].into_iter().enumerate() {
+            let rect = Rect::from_center_size(pos2(start + width * (i as f32 + 0.5), y), vec2(width, 32.));
+            let hit = ui.interact(rect, Id::unique(("vlc_tab", label)), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            let color = if tab == state.library_tab || hit.hovered() || hit.has_focus() { tk.accent_main } else { tk.fg_a2 };
+            draw_svg_icon(ui.painter(), if labels { rect.left_center() + vec2(16., 0.) } else { rect.center() }, 20., color, icon);
+            if labels {
+                ui.painter().text(rect.left_center() + vec2(32., 0.), Align2::LEFT_CENTER, label, fonts::inter_regular(14.), color);
+            }
+            if hit.clicked() {
+                state.library_tab = tab;
+                state.library_tab_user_picked = true;
+            }
+            if !labels { hit.on_hover_text(label); }
+        }
+    } else if bar.center().x > left + 24. && bar.center().x < right - 24. {
     ui.painter().text(
         bar.center(),
         Align2::CENTER_CENTER,
@@ -155,8 +182,9 @@ fn navigation(ui: &mut Ui, bar: Rect, state: &mut ShellState, action: &mut Shell
         fonts::inter_regular(14.),
         tk.fg_a2,
     );
+    }
     for (name, cx) in [
-        ("more", x + 40.),
+        ("more", x + 80.),
         ("search", bar.right() - if mac { 76. } else { 234. }),
         ("settings", bar.right() - if mac { 34. } else { 192. }),
     ] {
@@ -425,35 +453,6 @@ pub(super) fn page(
         ui.spacing_mut().item_spacing = vec2(0., 0.);
         ui.add_space(12.);
         if !home {
-            ui.horizontal(|ui| {
-                ui.add_space(pad);
-                for (t, label, icon) in [
-                    (LibraryTab::Videos, "Videos", "videos"),
-                    (LibraryTab::Movies, "Movies", "video"),
-                    (LibraryTab::Series, "Series", "tv"),
-                ] {
-                    let (r, h) = ui.allocate_exact_size(vec2(104., 32.), Sense::click());
-                    let color = if tab == t { tk.accent_main } else { tk.fg_a2 };
-                    draw_svg_icon(
-                        ui.painter(),
-                        r.left_center() + vec2(12., 0.),
-                        24.,
-                        color,
-                        icon,
-                    );
-                    ui.painter().text(
-                        r.left_center() + vec2(30., 0.),
-                        Align2::LEFT_CENTER,
-                        label,
-                        fonts::inter_regular(14.),
-                        color,
-                    );
-                    if h.clicked() {
-                        s.library_tab = t;
-                        s.library_tab_user_picked = true;
-                    }
-                }
-            });
             if tab == LibraryTab::Videos {
                 videos_page(ui, s, cache, &cards, w, pad, positions, &mut action);
             } else {
@@ -1516,7 +1515,7 @@ fn vlc_actions_stay_clear_of_platform_controls() {
         let mut state = ShellState::new();
         let width = 960.;
         fonts::install_vlc_fonts(&ctx);
-        let target = pos2(if mac { 139. } else { 65. }, 20.);
+        let target = pos2(if mac { 179. } else { 105. }, 20.);
         for step in 0..4 {
             let mut events = vec![];
             if step >= 1 {

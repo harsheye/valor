@@ -28,7 +28,347 @@ pub struct AllSettingsLocalState {
     pub extensions: ExtensionsState,
 }
 
-// ---------- Interface (`settings-interface-2.txt`) ----------
+use valor_core::settings::{AudioEffectsSettings, PictureSettings};
+
+impl AllSettingsLocalState {
+    pub(crate) fn seed_capture(&mut self, capture: &valor_core::settings::CaptureSettings) {
+        self.video.snap_folder.clone_from(&capture.folder);
+        self.video.snap_prefix.clone_from(&capture.prefix);
+        self.video.snap_format_idx = capture.format.min(2).into();
+        self.video.snap_size_idx = usize::from(capture.original);
+        self.video.snap_sequential = capture.sequential;
+        self.video.snap_preview = capture.preview;
+        self.recording.save_folder.clone_from(&capture.recording_folder);
+    }
+
+    pub(crate) fn save_capture(&self, capture: &mut valor_core::settings::CaptureSettings) {
+        capture.folder.clone_from(&self.video.snap_folder);
+        capture.recording_folder.clone_from(&self.recording.save_folder);
+        capture.prefix.clone_from(&self.video.snap_prefix);
+        capture.format = self.video.snap_format_idx.min(2) as u8;
+        capture.original = self.video.snap_size_idx == 1;
+        capture.sequential = self.video.snap_sequential;
+        capture.preview = self.video.snap_preview;
+    }
+
+    pub(crate) fn seed_source(&mut self, source: valor_core::settings::PlaybackSource) {
+        let source = source.validated();
+        let perf = &mut self.performance;
+        if perf.thread_source != Some(source.threads) {
+            perf.threads = source.threads.to_string();
+            perf.thread_source = Some(source.threads);
+        }
+        perf.h264_loop_idx = source.skip_loop.into();
+        self.playback.load_matching_mkv = source.linked_mkv;
+        perf.postproc_idx = usize::from(source.postprocess);
+        perf.clock_sync_idx = source.clock_sync.into();
+        if perf.average_source != Some(source.clock_average) {
+            perf.clock_ref_avg = source.clock_average.to_string();
+            perf.average_source = Some(source.clock_average);
+        }
+        perf.drop_frames = source.drop_frames;
+        self.subtitles.auto_load = source.load_subtitles;
+        self.subtitles.matching_idx = source.subtitle_match.into();
+        let net = &mut self.network;
+        net.buffering_idx = source.buffering.into();
+        [net.local_files, net.discs, net.streams, net.live_capture] =
+            source.read_ahead.map(|v| f64::from(v) / 100.);
+    }
+
+    pub(crate) fn save_source(&mut self, source: &mut valor_core::settings::PlaybackSource) {
+        let perf = &mut self.performance;
+        if let Ok(n @ 0..=64) = perf.threads.trim().parse::<u8>() {
+            source.threads = n;
+            perf.thread_source = Some(n);
+        }
+        source.skip_loop = perf.h264_loop_idx.min(2) as u8;
+        source.linked_mkv = self.playback.load_matching_mkv;
+        source.postprocess = perf.postproc_idx == 1;
+        source.clock_sync = perf.clock_sync_idx.min(2) as u8;
+        if let Ok(n @ 0..=1000) = perf.clock_ref_avg.trim().parse::<u16>() {
+            source.clock_average = n;
+            perf.average_source = Some(n);
+        }
+        source.drop_frames = perf.drop_frames;
+        source.load_subtitles = self.subtitles.auto_load;
+        source.subtitle_match = self.subtitles.matching_idx.min(4) as u8;
+        let net = &self.network;
+        source.buffering = net.buffering_idx.min(2) as u8;
+        source.read_ahead = [net.local_files, net.discs, net.streams, net.live_capture]
+            .map(|v| (v.clamp(0., 1.) * 100.).round() as u8);
+    }
+
+    pub(crate) fn seed_input(&mut self, input: valor_core::settings::VlcInput) {
+        let input = input.validated();
+        self.interface.auto_hide_controls_idx = input.hide_mode.into();
+        self.interface.hide_after_secs = f64::from(input.hide_ms) / 1000.;
+        let c = &mut self.controls;
+        c.single_click_idx = input.ignore_click as usize;
+        c.double_click_idx = input.double_pause as usize;
+        c.scroll_wheel_idx = input.wheel_seek as usize;
+        c.horiz_scroll_idx = input.horizontal_volume as usize;
+        c.reverse_scroll = input.reverse;
+        c.reset_shortcuts = false;
+        for (field, secs) in [&mut c.skip_very_short, &mut c.skip_medium, &mut c.skip_long]
+            .into_iter().zip(input.jumps)
+        {
+            if Self::seconds(field) != Some(secs) && !field.is_empty() {
+                *field = secs.to_string();
+            }
+        }
+    }
+
+    fn seconds(text: &str) -> Option<u32> {
+        text.trim().trim_end_matches('s').trim().parse().ok().filter(|n| (1..=3600).contains(n))
+    }
+
+    pub(crate) fn save_input(&self, input: &mut valor_core::settings::VlcInput) {
+        input.hide_mode = self.interface.auto_hide_controls_idx.min(2) as u8;
+        input.hide_ms = (self.interface.hide_after_secs * 1000.).round().clamp(0., 10000.) as u16;
+        let c = &self.controls;
+        input.ignore_click = c.single_click_idx == 1;
+        input.double_pause = c.double_click_idx == 1;
+        input.wheel_seek = c.scroll_wheel_idx == 1;
+        input.horizontal_volume = c.horiz_scroll_idx == 1;
+        input.reverse = c.reverse_scroll;
+        for (field, secs) in [&c.skip_very_short, &c.skip_medium, &c.skip_long]
+            .into_iter().zip(&mut input.jumps)
+        {
+            if let Some(value) = Self::seconds(field) { *secs = value; }
+        }
+    }
+
+    pub(crate) fn seed_effects(&mut self, a: &AudioEffectsSettings, p: &PictureSettings) {
+        let fx = a.playback.validated();
+        let audio = &mut self.audio;
+        audio.normalize_loudness = fx.normalize;
+        audio.night_mode = fx.night;
+        audio.replay_gain_idx = fx.replay_gain.into();
+        audio.eq_enabled = fx.equalizer;
+        audio.two_pass = fx.two_pass;
+        audio.spatial_mode_idx = usize::from(fx.surround);
+        audio.chorus_flanger = fx.chorus;
+        audio.karaoke = fx.karaoke;
+        audio.resampling_idx = fx.resampling.into();
+        audio.passthrough = fx.passthrough;
+        let values = [fx.target_db, fx.replay_preamp, fx.pitch];
+        for (idx, field) in [&mut audio.target_level, &mut audio.replay_gain_preamp, &mut audio.pitch_shift].into_iter().enumerate() {
+            if audio.numeric_source.is_none() || (audio.numeric_source.map(|v| v[idx]) != Some(values[idx])
+                && field.trim().parse::<f32>().ok() != Some(values[idx])) {
+                *field = values[idx].to_string();
+            }
+        }
+        audio.numeric_source = Some(values);
+        self.audio.compressor = a.compressor_enabled;
+        self.audio.stereo_widening = a.widener_enabled;
+        self.audio.spatial_audio = a.spatializer_enabled;
+        self.video.brightness = p.lighting as f64;
+        self.video.gamma = p.shadows as f64;
+        self.video.contrast = p.contrast as f64;
+        self.video.saturation = p.vibrance as f64;
+        self.video.hue = p.hue as f64 * 1.8;
+    }
+
+    pub(crate) fn save_effects(&mut self, a: &mut AudioEffectsSettings, p: &mut PictureSettings) {
+        let audio = &self.audio;
+        let fx = &mut a.playback;
+        fx.normalize = audio.normalize_loudness;
+        fx.night = audio.night_mode;
+        fx.replay_gain = audio.replay_gain_idx.min(2) as u8;
+        fx.equalizer = audio.eq_enabled;
+        fx.two_pass = audio.two_pass;
+        fx.surround = audio.spatial_mode_idx == 1;
+        fx.chorus = audio.chorus_flanger;
+        fx.karaoke = audio.karaoke;
+        fx.resampling = audio.resampling_idx.min(2) as u8;
+        fx.passthrough = audio.passthrough;
+        for (field, value, range) in [
+            (&audio.target_level, &mut fx.target_db, -40. ..=-6.),
+            (&audio.replay_gain_preamp, &mut fx.replay_preamp, -15. ..=15.),
+            (&audio.pitch_shift, &mut fx.pitch, -12. ..=12.),
+        ] {
+            if let Some(number) = field.trim().parse::<f32>().ok().filter(|v| range.contains(v)) {
+                *value = number;
+            }
+        }
+        // The next frame can already belong to another file. Compare its
+        // values with the accepted edit, even if no intervening frame ran.
+        self.audio.numeric_source = Some([fx.target_db, fx.replay_preamp, fx.pitch]);
+        a.compressor_enabled = self.audio.compressor;
+        a.widener_enabled = self.audio.stereo_widening;
+        a.spatializer_enabled = self.audio.spatial_audio;
+        let level = |n: f64| n.round().clamp(-100., 100.) as i32;
+        if p.shadows != level(self.video.gamma) {
+            p.shadows = level(self.video.gamma);
+            p.enabled = true;
+        }
+        let next = (level(self.video.brightness), level(self.video.contrast),
+            level(self.video.saturation), level(self.video.hue / 1.8));
+        if next != (p.lighting, p.contrast, p.vibrance, p.hue) {
+            (p.lighting, p.contrast, p.vibrance, p.hue) = next;
+            p.enabled = true;
+        }
+    }
+}
+
+#[test]
+fn framing_defaults_custom_ratios() {
+    use valor_core::settings::FramingDefaults;
+    let mut defaults = FramingDefaults::default();
+    let mut editor = VideoState::default();
+    editor.custom_aspect = "3:2, 1.85:1, 3:2".into();
+    editor.custom_crop = "5:4".into();
+    editor.save_ratios(&mut defaults, false);
+    assert_eq!(defaults.list(false).len(), FramingDefaults::STANDARD.len() + 2);
+    editor.seed_ratios(&defaults, "1.85:1", "5:4");
+    editor.save_ratios(&mut defaults, true);
+    assert_eq!(defaults.aspect, "1.85:1");
+    assert_eq!(defaults.crop, "5:4");
+    editor.custom_crop = "1:0".into();
+    editor.save_ratios(&mut defaults, false);
+    assert_eq!(defaults.custom_crop, "5:4");
+    for invalid in ["0:0", "1000:1", "2:3:4", "2:NaN", "-2:1", "1:2;3:4"] {
+        assert!(FramingDefaults::ratio(invalid).is_none());
+    }
+}
+
+#[test]
+fn capture_layout_rejects_invalid_ratios() {
+    let mut editor = VideoState::default();
+    let mut layout = valor_core::settings::VideoLayout::default();
+    editor.seed_layout(layout);
+    editor.monitor_par = "5:4".into();
+    editor.zoom_idx = 2;
+    editor.save_layout(&mut layout);
+    for invalid in ["0:0", "4:0", "0:4", "333:1", "1:2:3", "NaN:1"] {
+        editor.monitor_par = invalid.into();
+        editor.save_layout(&mut layout);
+        assert_eq!(layout.pixel_ratio, [5, 4]);
+    }
+    let mut restored = VideoState::default();
+    restored.seed_layout(layout);
+    assert_eq!(restored.monitor_par, "5:4");
+    assert!(!restored.scale_to_window);
+}
+
+#[test]
+fn capture_preferences_roundtrip() {
+    let mut editor = AllSettingsLocalState::default();
+    let mut settings = valor_core::settings::CaptureSettings::default();
+    editor.seed_capture(&settings);
+    editor.video.snap_format_idx = 2;
+    editor.video.snap_sequential = false;
+    editor.video.snap_prefix = "Frame".into();
+    editor.recording.save_folder = "/tmp/clips".into();
+    editor.save_capture(&mut settings);
+    let mut next = AllSettingsLocalState::default();
+    next.seed_capture(&settings);
+    assert_eq!(next.video.snap_format_idx, 2);
+    assert!(!next.video.snap_sequential);
+    assert_eq!(next.video.snap_prefix, "Frame");
+    assert_eq!(next.recording.save_folder, "/tmp/clips");
+}
+
+#[test]
+fn rust_source_editor_roundtrip() {
+    use valor_core::settings::PlaybackSource;
+    let mut editor = AllSettingsLocalState::default();
+    let mut source = PlaybackSource::default();
+    editor.seed_source(source);
+    editor.network.local_files = 0.8;
+    editor.playback.load_matching_mkv = false;
+    editor.performance.postproc_idx = 1;
+    editor.performance.clock_sync_idx = 1;
+    editor.performance.clock_ref_avg = "65".into();
+    editor.performance.threads = "8".into();
+    editor.performance.drop_frames = false;
+    editor.subtitles.matching_idx = 4;
+    editor.save_source(&mut source);
+    assert_eq!(source.threads, 8);
+    assert_eq!(source.read_ahead, [80, 30, 50, 30]);
+    editor.performance.threads = "256".into();
+    editor.performance.clock_ref_avg = "1001".into();
+    editor.save_source(&mut source);
+    assert_eq!(source.threads, 8);
+    let mut restored = AllSettingsLocalState::default();
+    restored.seed_source(source);
+    assert_eq!(restored.performance.threads, "8");
+    assert!(!restored.playback.load_matching_mkv);
+    assert_eq!(restored.performance.postproc_idx, 1);
+    assert_eq!(restored.performance.clock_sync_idx, 1);
+    assert_eq!(restored.performance.clock_ref_avg, "65");
+    assert!(!restored.performance.drop_frames);
+    assert_eq!(restored.subtitles.matching_idx, 4);
+    let mut folders = "Subs; French".to_string();
+    restored.subtitles.seed_folders(&folders);
+    for invalid in ["../private", "Subs; /tmp", "https://example.invalid", "Subs:..", "A;B;C;D;E;F;G;H;I"] {
+        restored.subtitles.extra_folders = invalid.into();
+        restored.subtitles.save_folders(&mut folders);
+        assert_eq!(folders, "Subs; French");
+    }
+}
+
+#[test]
+fn rust_audio_editor_rejects_invalid_input() {
+    let mut local = AllSettingsLocalState::default();
+    let mut settings = AudioEffectsSettings::default();
+    let mut picture = PictureSettings::default();
+    local.seed_effects(&settings, &picture);
+    local.audio.target_level = "NaN".into();
+    local.audio.replay_gain_preamp = "16".into();
+    local.audio.pitch_shift = "-4.5".into();
+    local.audio.night_mode = true;
+    local.save_effects(&mut settings, &mut picture);
+    assert_eq!(settings.playback.target_db, -18.);
+    assert_eq!(settings.playback.replay_preamp, 0.);
+    assert_eq!(settings.playback.pitch, -4.5);
+    assert!(settings.playback.night);
+    local.seed_effects(&AudioEffectsSettings::default(), &picture);
+    assert_eq!(local.audio.pitch_shift, "0");
+    assert!(!local.audio.night_mode);
+    let mut next = AudioEffectsSettings::default();
+    local.save_effects(&mut next, &mut picture);
+    assert_eq!(next.playback.pitch, 0.);
+    local.seed_effects(&settings, &picture);
+    assert_eq!(local.audio.pitch_shift, "-4.5");
+}
+
+#[test]
+fn vlc_input_roundtrip() {
+    let mut local = AllSettingsLocalState::default();
+    let mut input = valor_core::settings::VlcInput::default();
+    local.seed_input(input);
+    local.controls.skip_medium = "77 s".into();
+    local.controls.skip_long = "999999".into();
+    local.controls.reverse_scroll = true;
+    local.controls.double_click_idx = 1;
+    local.interface.hide_after_secs = 2.5;
+    local.save_input(&mut input);
+    assert_eq!(input.jumps, [3, 77, 300]);
+    assert_eq!(input.hide_ms, 2500);
+    let mut restored = AllSettingsLocalState::default();
+    restored.seed_input(input);
+    assert!(restored.controls.reverse_scroll);
+    assert_eq!(restored.controls.double_click_idx, 1);
+    assert_eq!(restored.controls.skip_medium, "77");
+}
+
+#[test]
+fn vlc_catalog_effects() {
+    let mut local = AllSettingsLocalState::default();
+    let mut audio = AudioEffectsSettings::default();
+    let mut picture = PictureSettings { hue: -25, sharpness: 17, ..Default::default() };
+    local.seed_effects(&audio, &picture);
+    assert_eq!(local.video.hue, -45.);
+    local.save_effects(&mut audio, &mut picture);
+    assert!(!picture.enabled);
+    local.video.hue = 180.;
+    local.audio.compressor = true;
+    local.save_effects(&mut audio, &mut picture);
+    assert!(picture.enabled && audio.compressor_enabled);
+    assert_eq!((picture.hue, picture.sharpness), (100, 17));
+}
+
 #[derive(Debug, Clone)]
 pub struct InterfaceState {
     pub use_custom_skin: bool,
@@ -92,6 +432,56 @@ impl Default for InterfaceState {
             fs_controls_sensitivity: 1.0, // matches settings-interface-2.txt fill 158/316 (Medium)
         }
     }
+}
+
+impl InterfaceState {
+    pub(crate) fn seed_window(&mut self, w: valor_core::settings::VlcWindow) {
+        self.show_tray_icon = w.tray;
+        self.window_opacity = w.opacity.clamp(10, 100).into();
+        self.playlist_tree = w.playlist_tree;
+        self.show_cover_art = w.show_cover;
+        self.start_minimized_tray = w.start_in_tray && w.tray;
+        self.pause_when_minimized = w.pause_minimized;
+        self.bring_to_front_idx = w.focus_mode.min(2).into();
+        self.fs_controls_opacity = w.controls_opacity.clamp(10, 100).into();
+        self.fs_controls_sensitivity = w.sensitivity.min(2).into();
+    }
+
+    pub(crate) fn save_window(&self, w: &mut valor_core::settings::VlcWindow) {
+        let enable_start = self.start_minimized_tray && !w.start_in_tray;
+        w.tray = self.show_tray_icon || enable_start;
+        w.start_in_tray = self.start_minimized_tray && w.tray;
+        w.pause_minimized = self.pause_when_minimized;
+        w.opacity = self.window_opacity.round().clamp(10., 100.) as u8;
+        w.playlist_tree = self.playlist_tree;
+        w.show_cover = self.show_cover_art;
+        w.focus_mode = self.bring_to_front_idx.min(2) as u8;
+        w.controls_opacity = self.fs_controls_opacity.round().clamp(10., 100.) as u8;
+        w.sensitivity = self.fs_controls_sensitivity.round().clamp(0., 2.) as u8;
+    }
+}
+
+#[test]
+fn vlc_window_controls_restore_and_keep_tray_reachable() {
+    let mut w = valor_core::settings::VlcWindow::default();
+    let mut editor = InterfaceState::default();
+    editor.seed_window(w);
+    editor.start_minimized_tray = true;
+    editor.fs_controls_opacity = 55.;
+    editor.window_opacity = 67.;
+    editor.playlist_tree = true;
+    editor.show_cover_art = false;
+    editor.pause_when_minimized = true;
+    editor.save_window(&mut w);
+    assert!(w.start_in_tray && w.tray);
+    editor.seed_window(w);
+    assert!(editor.show_tray_icon && editor.pause_when_minimized);
+    assert_eq!(editor.window_opacity, 67.);
+    assert!(w.playlist_tree && !w.show_cover);
+    assert_eq!(editor.fs_controls_opacity, 55.);
+    editor.show_tray_icon = false;
+    editor.save_window(&mut w);
+    assert!(!w.start_in_tray && !w.tray);
 }
 
 pub fn render_interface_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut InterfaceState) -> bool {
@@ -204,8 +594,12 @@ impl Default for PrivacyState {
 pub fn render_privacy_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut PrivacyState) -> bool {
     let mut changed = false;
     section_header(ui, tk, "History");
-    setting_row_spec(ui, tk, 36.0, "Never remember items matching", Some("Patterns or folder names excluded from history."), |ui| {
-        text_input(ui, tk, 310.0, 36.0, &mut st.exclude_pattern, "", true);
+    setting_row_spec(ui, tk, 36.0, "Never remember items matching", Some("Exclude paths from local watch history and play counts. Separate fragments with ; and use * for wildcards. Resume and Trakt are separate."), |ui| {
+        let response = text_input(ui, tk, 310.0, 36.0, &mut st.exclude_pattern, "Private; *.sample.mkv", true);
+        if st.exclude_pattern.len() > 2048 {
+            ui.painter().rect_stroke(response.rect, 2., egui::Stroke::new(1., tk.accent_main), egui::StrokeKind::Inside);
+            response.on_hover_text("History paused until exclusions fit within 2048 bytes.");
+        }
     });
 
     ui.add_space(20.0);
@@ -228,6 +622,7 @@ pub fn render_privacy_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut Privacy
 // ---------- Controls (`settings-controls.txt`) ----------
 #[derive(Debug, Clone)]
 pub struct ControlsState {
+    pub reset_shortcuts: bool,
     pub skip_very_short: String,
     pub skip_short: String,
     pub skip_medium: String,
@@ -249,6 +644,7 @@ impl Default for ControlsState {
     fn default() -> Self {
         Self {
             skip_very_short: "3 s".into(),
+            reset_shortcuts: false,
             skip_short: "10 s".into(),
             skip_medium: "60 s".into(),
             skip_long: "300 s".into(),
@@ -274,7 +670,7 @@ pub fn render_controls_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut Contro
     const HSCROLL: &[DropdownItem<'static>] = &[DropdownItem::text("Seek"), DropdownItem::text("Volume")];
 
     setting_row_spec(ui, tk, 32.0, "Reset all shortcuts", None, |ui| {
-        small_action_button_w(ui, 310.0, "Reset", tk.bg_a4, tk.fg_a2, tk.bg_a2);
+        st.reset_shortcuts = small_action_button_w(ui, 310.0, "Reset", tk.bg_a4, tk.fg_a2, tk.bg_a2).clicked();
     });
 
     ui.add_space(20.0);
@@ -393,7 +789,7 @@ pub fn render_playback_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut Playba
     setting_row_spec(ui, tk, 36.0, "Repair damaged AVI files", Some("Action when opening broken or incomplete AVI indexes."), |ui| {
         compact_dropdown(ui, tk, Id::unique("pb_avi"), 310.0, AVI, &mut st.repair_avi_idx);
     });
-    setting_row_spec(ui, tk, 32.0, "Load matching .mkv files from the same folder", Some("Automatically load sibling .mkv files with matching names."), |ui| {
+    setting_row_spec(ui, tk, 32.0, "Load matching .mkv files from the same folder", Some("Follow linked Matroska chapter segments in the local file’s folder."), |ui| {
         toggle(ui, tk, &mut st.load_matching_mkv);
     });
 
@@ -439,7 +835,9 @@ pub struct VideoState {
     pub advanced_open: bool,
     pub custom_aspect: String,
     pub custom_crop: String,
+    ratio_lists: valor_core::settings::FramingDefaults,
     pub monitor_par: String,
+    ratio_source: Option<[u16; 2]>,
     pub timeshift_size_idx: usize,
 }
 
@@ -471,8 +869,68 @@ impl Default for VideoState {
             advanced_open: true,
             custom_aspect: String::new(),
             custom_crop: String::new(),
+            ratio_lists: Default::default(),
             monitor_par: "1:1".into(),
+            ratio_source: None,
             timeshift_size_idx: 1,
+        }
+    }
+}
+
+impl VideoState {
+    pub(crate) fn seed_ratios(&mut self, framing: &valor_core::settings::FramingDefaults, aspect: &str, crop: &str) {
+        if self.ratio_lists.custom_aspect != framing.custom_aspect {
+            self.custom_aspect.clone_from(&framing.custom_aspect);
+        }
+        if self.ratio_lists.custom_crop != framing.custom_crop {
+            self.custom_crop.clone_from(&framing.custom_crop);
+        }
+        self.ratio_lists.clone_from(framing);
+        self.aspect_idx = framing.list(false).iter().position(|&r| r == aspect).unwrap_or(0);
+        self.crop_idx = framing.list(true).iter().position(|&r| r == crop).unwrap_or(0);
+    }
+
+    pub(crate) fn ratio(&self, crop: bool) -> String {
+        let i = if crop { self.crop_idx } else { self.aspect_idx };
+        self.ratio_lists.list(crop).get(i).copied().unwrap_or("auto").to_owned()
+    }
+
+    pub(crate) fn save_ratios(&mut self, framing: &mut valor_core::settings::FramingDefaults, defaults: bool) {
+        use valor_core::settings::FramingDefaults;
+        if defaults {
+            framing.aspect = self.ratio(false);
+            framing.crop = self.ratio(true);
+        }
+        for (draft, list, selected) in [
+            (&self.custom_aspect, &mut framing.custom_aspect, &mut framing.aspect),
+            (&self.custom_crop, &mut framing.custom_crop, &mut framing.crop),
+        ] {
+            if let Some(choices) = FramingDefaults::choices(draft) {
+                list.clone_from(draft);
+                if !selected.is_empty() && !choices.contains(&selected.as_str()) { *selected = "auto".into(); }
+            }
+        }
+        self.ratio_lists.clone_from(framing);
+    }
+
+    pub(crate) fn seed_layout(&mut self, layout: valor_core::settings::VideoLayout) {
+        self.deinterlace_idx = layout.deinterlace.min(2).into();
+        self.position_idx = layout.position.min(2).into();
+        self.zoom_idx = layout.zoom_mode.min(2).into();
+        self.scale_to_window = self.zoom_idx != 2;
+        if self.ratio_source != Some(layout.pixel_ratio) {
+            self.monitor_par = format!("{}:{}", layout.pixel_ratio[0], layout.pixel_ratio[1]);
+            self.ratio_source = Some(layout.pixel_ratio);
+        }
+    }
+
+    pub(crate) fn save_layout(&mut self, layout: &mut valor_core::settings::VideoLayout) {
+        layout.deinterlace = self.deinterlace_idx.min(2) as u8;
+        layout.position = self.position_idx.min(2) as u8;
+        layout.zoom_mode = self.zoom_idx.min(2) as u8;
+        if let Some(pair) = valor_core::settings::VideoLayout::parse_ratio(&self.monitor_par) {
+            layout.pixel_ratio = pair;
+            self.ratio_source = Some(pair);
         }
     }
 }
@@ -480,8 +938,6 @@ impl Default for VideoState {
 pub fn render_video_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut VideoState) -> bool {
     let mut changed = false;
     const AUTO: &[DropdownItem<'static>] = &[DropdownItem::text("Automatic"), DropdownItem::text("On"), DropdownItem::text("Off")];
-    const ASPECT: &[DropdownItem<'static>] = &[DropdownItem::text("Automatic"), DropdownItem::text("16:9"), DropdownItem::text("4:3"), DropdownItem::text("21:9"), DropdownItem::text("1:1")];
-    const CROP: &[DropdownItem<'static>] = &[DropdownItem::text("None"), DropdownItem::text("16:9"), DropdownItem::text("4:3"), DropdownItem::text("21:9"), DropdownItem::text("1:1")];
     const ZOOM: &[DropdownItem<'static>] = &[DropdownItem::text("Fit"), DropdownItem::text("Fill"), DropdownItem::text("100%")];
     const POS: &[DropdownItem<'static>] = &[DropdownItem::text("Center"), DropdownItem::text("Top"), DropdownItem::text("Bottom")];
     const FMT: &[DropdownItem<'static>] = &[DropdownItem::text("PNG"), DropdownItem::text("JPG"), DropdownItem::text("WEBP")];
@@ -515,13 +971,19 @@ pub fn render_video_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut VideoStat
     ui.add_space(20.0);
     section_header(ui, tk, "Framing");
     setting_row_spec(ui, tk, 36.0, "Aspect ratio", Some("Override the display aspect ratio."), |ui| {
-        changed |= compact_dropdown(ui, tk, Id::unique("vd_aspect"), 310.0, ASPECT, &mut st.aspect_idx);
+        let mut items: Vec<_> = st.ratio_lists.list(false).into_iter().map(DropdownItem::text).collect();
+        items[0] = DropdownItem::text("Automatic");
+        changed |= compact_dropdown(ui, tk, Id::unique("vd_aspect"), 310.0, &items, &mut st.aspect_idx);
     });
     setting_row_spec(ui, tk, 36.0, "Crop", Some("Crop the video frame to a target ratio."), |ui| {
-        changed |= compact_dropdown(ui, tk, Id::unique("vd_crop"), 310.0, CROP, &mut st.crop_idx);
+        let mut items: Vec<_> = st.ratio_lists.list(true).into_iter().map(DropdownItem::text).collect();
+        items[0] = DropdownItem::text("None");
+        changed |= compact_dropdown(ui, tk, Id::unique("vd_crop"), 310.0, &items, &mut st.crop_idx);
     });
     setting_row_spec(ui, tk, 32.0, "Scale video to the window", Some("Automatically scale video to fit the window size."), |ui| {
-        toggle(ui, tk, &mut st.scale_to_window);
+        if toggle(ui, tk, &mut st.scale_to_window).clicked() {
+            st.zoom_idx = if st.scale_to_window { 0 } else { 2 };
+        }
     });
     setting_row_spec(ui, tk, 36.0, "Zoom", Some("Default video zoom mode."), |ui| {
         compact_dropdown(ui, tk, Id::unique("vd_zoom"), 310.0, ZOOM, &mut st.zoom_idx);
@@ -533,11 +995,15 @@ pub fn render_video_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut VideoStat
     ui.add_space(20.0);
     section_header(ui, tk, "Snapshots");
     setting_row_spec(ui, tk, 36.0, "Save to", Some("Folder where video snapshots are saved."), |ui| {
-        small_action_button(ui, "Browse", tk.bg_a4, tk.fg_a2, tk.bg_a2);
-        text_input(ui, tk, 210.0, 36.0, &mut st.snap_folder, "", true);
+        capture_folder(ui, tk, &mut st.snap_folder, false);
     });
     setting_row_spec(ui, tk, 36.0, "File name prefix", Some("Prefix added to saved snapshot filenames."), |ui| {
-        text_input(ui, tk, 310.0, 36.0, &mut st.snap_prefix, "1", true);
+        let response = text_input(ui, tk, 310.0, 36.0, &mut st.snap_prefix, "Snapshot", true);
+        let capture = valor_core::settings::CaptureSettings { prefix: st.snap_prefix.clone(), ..Default::default() };
+        if !capture.valid_prefix() {
+            ui.painter().rect_stroke(response.rect, 2., egui::Stroke::new(1., tk.accent_main), egui::StrokeKind::Inside);
+            response.on_hover_text("Enter a filename prefix without path separators.");
+        }
     });
     setting_row_spec(ui, tk, 36.0, "Format", Some("Image format for saved snapshots."), |ui| {
         compact_dropdown(ui, tk, Id::unique("vd_sfmt"), 310.0, FMT, &mut st.snap_format_idx);
@@ -556,13 +1022,17 @@ pub fn render_video_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut VideoStat
     {
         ui.add_space(20.0);
         setting_row_spec(ui, tk, 36.0, "Custom aspect ratios", Some("Comma-separated list of custom aspect ratios."), |ui| {
-            text_input(ui, tk, 310.0, 36.0, &mut st.custom_aspect, "", true);
+            ratio_field(ui, tk, &mut st.custom_aspect);
         });
         setting_row_spec(ui, tk, 36.0, "Custom crop ratios", Some("Comma-separated list of custom crop ratios."), |ui| {
-            text_input(ui, tk, 310.0, 36.0, &mut st.custom_crop, "", true);
+            ratio_field(ui, tk, &mut st.custom_crop);
         });
         setting_row_spec(ui, tk, 36.0, "Monitor pixel aspect ratio", Some("Pixel aspect ratio of your display (default 1:1)."), |ui| {
-            text_input(ui, tk, 310.0, 36.0, &mut st.monitor_par, "1:1", true);
+            let field = text_input(ui, tk, 310.0, 36.0, &mut st.monitor_par, "1:1", true);
+            if valor_core::settings::VideoLayout::parse_ratio(&st.monitor_par).is_none() {
+                ui.painter().rect_stroke(field.rect, 2., egui::Stroke::new(1., tk.accent_main), egui::StrokeKind::Inside);
+                field.on_hover_text("Enter a pixel ratio between 1:32 and 32:1.");
+            }
         });
         // Literal label preserved verbatim from settings-video-2.txt
 
@@ -573,6 +1043,7 @@ pub fn render_video_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut VideoStat
 // ---------- Audio (`settings-audio-2.txt`) ----------
 #[derive(Debug, Clone)]
 pub struct AudioState {
+    numeric_source: Option<[f32; 3]>,
     pub enable_audio: bool,
     pub output_device_idx: usize,
     pub speaker_setup_idx: usize,
@@ -620,7 +1091,8 @@ impl Default for AudioState {
             startup_volume: "200%".into(),
             volume_step: "1".into(),
             normalize_loudness: false,
-            target_level: "1".into(),
+            numeric_source: None,
+            target_level: "-18".into(),
             night_mode: false,
             replay_gain_idx: 0,
             replay_gain_preamp: "0.0".into(),
@@ -648,6 +1120,14 @@ impl Default for AudioState {
     }
 }
 
+fn audio_number(ui: &mut Ui, tk: &VlcThemeTokens, value: &mut String, fallback: &str, min: f32, max: f32) {
+    let response = text_input(ui, tk, 310., 36., value, fallback, true);
+    if !value.trim().parse::<f32>().is_ok_and(|v| (min..=max).contains(&v)) {
+        ui.painter().rect_stroke(response.rect, 2., egui::Stroke::new(1., tk.accent_main), egui::StrokeKind::Inside);
+        response.on_hover_text(format!("Enter a number from {min} to {max}. The previous value is still active."));
+    }
+}
+
 pub fn render_audio_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut AudioState) -> bool {
     let mut changed = false;
     const RG: &[DropdownItem<'static>] = &[DropdownItem::text("Off"), DropdownItem::text("Track"), DropdownItem::text("Album")];
@@ -661,8 +1141,8 @@ pub fn render_audio_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut AudioStat
     setting_row_spec(ui, tk, 32.0, "Normalize loudness", Some("Automatically balance loud and quiet passages."), |ui| {
         changed |= toggle(ui, tk, &mut st.normalize_loudness).clicked();
     });
-    setting_row_spec(ui, tk, 36.0, "Target level", Some("Target loudness normalization level."), |ui| {
-        text_input(ui, tk, 310.0, 36.0, &mut st.target_level, "1", true);
+    setting_row_spec(ui, tk, 36.0, "Target level", Some("Target RMS level in dBFS, from −40 to −6."), |ui| {
+        audio_number(ui, tk, &mut st.target_level, "-18", -40., -6.);
     });
     setting_row_spec(ui, tk, 32.0, "Night mode", Some("Compress dynamic range for quieter listening."), |ui| {
         changed |= toggle(ui, tk, &mut st.night_mode).clicked();
@@ -670,8 +1150,8 @@ pub fn render_audio_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut AudioStat
     setting_row_spec(ui, tk, 36.0, "Replay gain", Some("Apply ReplayGain metadata tags when available."), |ui| {
         compact_dropdown(ui, tk, Id::unique("au_rg"), 310.0, RG, &mut st.replay_gain_idx);
     });
-    setting_row_spec(ui, tk, 36.0, "Replay gain preamp", Some("Pre-amplification offset for ReplayGain playback."), |ui| {
-        text_input(ui, tk, 310.0, 36.0, &mut st.replay_gain_preamp, "0.0", true);
+    setting_row_spec(ui, tk, 36.0, "Replay gain preamp", Some("ReplayGain offset in dB, from −15 to +15."), |ui| {
+        audio_number(ui, tk, &mut st.replay_gain_preamp, "0.0", -15., 15.);
     });
 
     ui.add_space(20.0);
@@ -697,8 +1177,8 @@ pub fn render_audio_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut AudioStat
     setting_row_spec(ui, tk, 32.0, "Compressor", Some("Enable dynamic range compressor."), |ui| {
         toggle(ui, tk, &mut st.compressor);
     });
-    setting_row_spec(ui, tk, 36.0, "Pitch shift", Some("Shift audio pitch in semitones."), |ui| {
-        text_input(ui, tk, 310.0, 36.0, &mut st.pitch_shift, "0.00", true);
+    setting_row_spec(ui, tk, 36.0, "Pitch shift", Some("Shift pitch by −12 to +12 semitones."), |ui| {
+        audio_number(ui, tk, &mut st.pitch_shift, "0.00", -12., 12.);
     });
     setting_row_spec(ui, tk, 32.0, "Chorus/flanger", Some("Apply chorus/flanger modulation effect."), |ui| {
         toggle(ui, tk, &mut st.chorus_flanger);
@@ -744,6 +1224,7 @@ pub fn render_audio_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut AudioStat
 // ---------- Subtitles (`settings-subtitles-2.txt`) ----------
 #[derive(Debug, Clone)]
 pub struct SubtitlesState {
+    pub colors: [[u8; 3]; 3],
     pub enable_subs: bool,
     pub preferred_lang_idx: usize,
     pub encoding_idx: usize,
@@ -767,6 +1248,7 @@ pub struct SubtitlesState {
     pub osd_filename_secs: f64,
     pub advanced_open: bool,
     pub extra_folders: String,
+    folder_source: Option<String>,
     pub ignore_ass_styles: bool,
     pub shadow_angle: String,
     pub text_dir_idx: usize,
@@ -777,6 +1259,7 @@ pub struct SubtitlesState {
 impl Default for SubtitlesState {
     fn default() -> Self {
         Self {
+            colors: [[0; 3]; 3],
             enable_subs: true,
             preferred_lang_idx: 0,
             encoding_idx: 0,
@@ -800,6 +1283,7 @@ impl Default for SubtitlesState {
             osd_filename_secs: 5.0,
             advanced_open: true,
             extra_folders: String::new(),
+            folder_source: None,
             ignore_ass_styles: false,
             shadow_angle: "0".into(),
             text_dir_idx: 0,
@@ -807,6 +1291,88 @@ impl Default for SubtitlesState {
             vis_size_idx: 0,
         }
     }
+}
+
+#[test]
+fn vlc_subtitle_editor_roundtrip() {
+    let mut editor = SubtitlesState::default();
+    let mut style = valor_core::settings::VlcSubtitleStyle {
+        bold: true, opacity: 65, position: 2, distance: 1, shadow_rgb: [42, 0, 7],
+        utf8: true, ..Default::default()
+    };
+    let original = style;
+    let mut backdrop = String::from("transparent");
+    editor.seed_style(style, &backdrop);
+    editor.save_style(&mut style, &mut backdrop);
+    assert_eq!(style, original);
+    assert_eq!(backdrop, "transparent");
+    editor.bg_mode_idx = 1;
+    editor.bg_opacity = 33.;
+    editor.colors[2] = [1, 20, 75];
+    editor.save_style(&mut style, &mut backdrop);
+    assert_eq!(style.background_opacity, 33);
+    assert_eq!(style.background_rgb, [1, 20, 75]);
+    assert_eq!(backdrop, "semi");
+}
+
+impl SubtitlesState {
+    pub(crate) fn seed_folders(&mut self, folders: &str) {
+        if self.folder_source.as_deref() != Some(folders) {
+            self.extra_folders = folders.to_owned();
+            self.folder_source = Some(folders.to_owned());
+        }
+    }
+
+    pub(crate) fn save_folders(&mut self, folders: &mut String) {
+        if valor_core::settings::PlaybackSource::subtitle_folders(&self.extra_folders).is_some()
+            && *folders != self.extra_folders {
+            folders.clone_from(&self.extra_folders);
+            self.folder_source = Some(folders.clone());
+        }
+    }
+
+    pub(crate) fn seed_style(&mut self, s: valor_core::settings::VlcSubtitleStyle, backdrop: &str) {
+        self.bold = s.bold;
+        self.text_opacity = s.opacity.min(100).into();
+        self.outline_idx = s.outline.min(2).into();
+        self.shadow = s.shadow;
+        self.shadow_dist_idx = s.distance.min(2).into();
+        self.bg_mode_idx = usize::from(backdrop != "transparent");
+        self.bg_opacity = if backdrop == "opaque" { 100. } else { s.background_opacity.min(100).into() };
+        self.vert_pos_idx = s.position.min(2).into();
+        self.size_mode_idx = usize::from(s.pixels);
+        self.ignore_ass_styles = s.strip_ass;
+        self.colors = [s.outline_rgb, s.shadow_rgb, s.background_rgb];
+    }
+
+    pub(crate) fn save_style(&self, s: &mut valor_core::settings::VlcSubtitleStyle, backdrop: &mut String) {
+        s.bold = self.bold;
+        s.opacity = self.text_opacity.round().clamp(0., 100.) as u8;
+        s.outline = self.outline_idx.min(2) as u8;
+        s.shadow = self.shadow;
+        s.distance = self.shadow_dist_idx.min(2) as u8;
+        if backdrop != "opaque" || self.bg_opacity != 100. {
+            s.background_opacity = self.bg_opacity.round().clamp(0., 100.) as u8;
+        }
+        let mode = if self.bg_mode_idx == 0 { "transparent" }
+            else if self.bg_opacity == 100. { "opaque" } else { "semi" };
+        if backdrop != mode { *backdrop = mode.into(); }
+        s.position = self.vert_pos_idx.min(2) as u8;
+        s.pixels = self.size_mode_idx == 1;
+        s.strip_ass = self.ignore_ass_styles;
+        [s.outline_rgb, s.shadow_rgb, s.background_rgb] = self.colors;
+    }
+}
+
+fn subtitle_color(ui: &mut Ui, tk: &VlcThemeTokens, rgb: &mut [u8; 3]) {
+    let [r, g, b] = *rgb;
+    let mut color = Color32::from_rgb(r, g, b);
+    let response = color_hex_box_w(ui, tk, 310.0, &format!("#{r:02X}{g:02X}{b:02X}"), color);
+    egui::Popup::menu(&response).show(|ui| {
+        if egui::color_picker::color_picker_color32(ui, &mut color, egui::color_picker::Alpha::Opaque) {
+            *rgb = [color.r(), color.g(), color.b()];
+        }
+    });
 }
 
 pub fn render_subtitles_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut SubtitlesState) -> bool {
@@ -839,13 +1405,13 @@ pub fn render_subtitles_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut Subti
         compact_dropdown(ui, tk, Id::unique("sb_out"), 310.0, OUT, &mut st.outline_idx);
     });
     setting_row_spec(ui, tk, 32.0, "Outline color", None, |ui| {
-        color_hex_box_w(ui, tk, 310.0, "#000000", Color32::BLACK);
+        subtitle_color(ui, tk, &mut st.colors[0]);
     });
     setting_row_spec(ui, tk, 32.0, "Shadow", None, |ui| {
         toggle(ui, tk, &mut st.shadow);
     });
     setting_row_spec(ui, tk, 32.0, "Shadow color", None, |ui| {
-        color_hex_box_w(ui, tk, 310.0, "#000000", Color32::BLACK);
+        subtitle_color(ui, tk, &mut st.colors[1]);
     });
     setting_row_spec(ui, tk, 36.0, "Shadow distance", None, |ui| {
         compact_dropdown(ui, tk, Id::unique("sb_sd"), 310.0, SDIST, &mut st.shadow_dist_idx);
@@ -854,7 +1420,7 @@ pub fn render_subtitles_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut Subti
         compact_dropdown(ui, tk, Id::unique("sb_bg"), 310.0, BG, &mut st.bg_mode_idx);
     });
     setting_row_spec(ui, tk, 32.0, "Background color", None, |ui| {
-        color_hex_box_w(ui, tk, 310.0, "#000000", Color32::BLACK);
+        subtitle_color(ui, tk, &mut st.colors[2]);
     });
     setting_row_spec(ui, tk, 47.0, "Background opacity", None, |ui| {
         slider_with_ticks_and_labels(ui, tk, Id::unique("sb_bgop"), 310.0, &mut st.bg_opacity, 0.0..=100.0, 10, &["0%", "50%", "100%"]);
@@ -887,8 +1453,12 @@ pub fn render_subtitles_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut Subti
     ui.add_space(20.0);
     {
         ui.add_space(20.0);
-        setting_row_spec(ui, tk, 36.0, "Load subtitles from these folders", Some("Additional directories searched for matching subtitle files."), |ui| {
-            text_input(ui, tk, 310.0, 36.0, &mut st.extra_folders, "", true);
+        setting_row_spec(ui, tk, 36.0, "Load subtitles from these folders", Some("Search up to eight subfolders beside local media. Separate folder names with semicolons."), |ui| {
+            let field = text_input(ui, tk, 310.0, 36.0, &mut st.extra_folders, "Subs; Subtitles", true);
+            if valor_core::settings::PlaybackSource::subtitle_folders(&st.extra_folders).is_none() {
+                ui.painter().rect_stroke(field.rect, 2., egui::Stroke::new(1., tk.accent_main), egui::StrokeKind::Inside);
+                field.on_hover_text("Enter local subfolder names only. The last valid list is still active.");
+            }
         });
         setting_row_spec(ui, tk, 32.0, "Ignore styling in ASS and SSA subtitles", Some("Override embedded ASS/SSA fonts and colors with defaults."), |ui| {
             toggle(ui, tk, &mut st.ignore_ass_styles);
@@ -910,11 +1480,7 @@ pub fn render_subtitles_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut Subti
 // ---------- Library (`settings-library.txt`) ----------
 #[derive(Debug, Clone)]
 pub struct LibraryState {
-    pub single_window: bool,
-    pub apply_from_fm: bool,
-    pub enqueue_instead: bool,
-    pub open_folder_idx: usize,
-    pub show_hidden: bool,
+    pub open: valor_core::settings::MediaOpenSettings,
     pub fetch_art_idx: usize,
     pub use_library: bool,
     pub advanced_open: bool,
@@ -923,11 +1489,7 @@ pub struct LibraryState {
 impl Default for LibraryState {
     fn default() -> Self {
         Self {
-            single_window: false,
-            apply_from_fm: false,
-            enqueue_instead: false,
-            open_folder_idx: 0,
-            show_hidden: false,
+            open: Default::default(),
             fetch_art_idx: 0,
             use_library: true,
             advanced_open: false,
@@ -939,19 +1501,21 @@ pub fn render_library_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut Library
     const FLD: &[DropdownItem<'static>] = &[DropdownItem::text("Include subfolders"), DropdownItem::text("Current folder only")];
     section_header(ui, tk, "Opening Files");
     setting_row_spec(ui, tk, 32.0, "Only allow one VLC window", Some("Reuse the existing player window when opening files."), |ui| {
-        toggle(ui, tk, &mut st.single_window);
+        toggle(ui, tk, &mut st.open.single_window);
     });
     setting_row_spec(ui, tk, 32.0, "Apply to files opened from the file manager", Some("Apply single-window rule to OS file associations."), |ui| {
-        toggle(ui, tk, &mut st.apply_from_fm);
+        toggle(ui, tk, &mut st.open.apply_from_fm);
     });
     setting_row_spec(ui, tk, 32.0, "Add to the playlist instead of replacing it", Some("Append newly opened media to the active queue."), |ui| {
-        toggle(ui, tk, &mut st.enqueue_instead);
+        toggle(ui, tk, &mut st.open.enqueue);
     });
     setting_row_spec(ui, tk, 36.0, "When opening a folder", Some("Control recursive folder scanning."), |ui| {
-        compact_dropdown(ui, tk, Id::unique("lb_fld"), 310.0, FLD, &mut st.open_folder_idx);
+        let mut index = usize::from(st.open.current_only);
+        compact_dropdown(ui, tk, Id::unique("lb_fld"), 310.0, FLD, &mut index);
+        st.open.current_only = index == 1;
     });
     setting_row_spec(ui, tk, 32.0, "Show hidden files", Some("Include dotfiles when browsing folders."), |ui| {
-        toggle(ui, tk, &mut st.show_hidden);
+        toggle(ui, tk, &mut st.open.show_hidden);
     });
 
     ui.add_space(20.0);
@@ -1022,7 +1586,7 @@ pub fn render_network_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut Network
         text_input(ui, tk, 310.0, 36.0, &mut st.http_proxy, "System proxy", true);
     });
     setting_row_spec(ui, tk, 36.0, "HTTP proxy password", Some("Password required by the configured HTTP proxy."), |ui| {
-        text_input(ui, tk, 310.0, 36.0, &mut st.proxy_password, "", true);
+        super::components::input_field(ui, tk, 310., 36., &mut st.proxy_password, "", true, true);
     });
 
     ui.add_space(20.0);
@@ -1041,6 +1605,8 @@ pub fn render_network_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut Network
 // ---------- Performance (`settings-performance.txt`) ----------
 #[derive(Debug, Clone)]
 pub struct PerformanceState {
+    average_source: Option<u16>,
+    thread_source: Option<u8>,
     pub hwdec_idx: usize,
     pub postproc_idx: usize,
     pub h264_loop_idx: usize,
@@ -1063,6 +1629,8 @@ impl Default for PerformanceState {
             postproc_idx: 0,
             h264_loop_idx: 0,
             threads: "0".into(),
+            thread_source: None,
+            average_source: None,
             drop_frames: true,
             realtime_prio: false,
             process_prio: "0".into(),
@@ -1083,14 +1651,18 @@ pub fn render_performance_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut Per
     const DEF: &[DropdownItem<'static>] = &[DropdownItem::text("Default"), DropdownItem::text("Enabled"), DropdownItem::text("Disabled")];
 
     section_header(ui, tk, "Decoding");
-    setting_row_spec(ui, tk, 36.0, "Video post-processing", Some("Quality level of post-processing filters."), |ui| {
+    setting_row_spec(ui, tk, 36.0, "Video post-processing", Some("Reduce visible color bands. Picture controls can also enable debanding."), |ui| {
         compact_dropdown(ui, tk, Id::unique("pf_pp"), 310.0, OFF, &mut st.postproc_idx);
     });
     setting_row_spec(ui, tk, 36.0, "Skip the H.264 loop filter", Some("Skip deblocking to reduce CPU load on slower hardware."), |ui| {
         compact_dropdown(ui, tk, Id::unique("pf_lp"), 310.0, NEV, &mut st.h264_loop_idx);
     });
     setting_row_spec(ui, tk, 36.0, "Decoding threads", Some("Number of threads used for software decoding (0 = auto)."), |ui| {
-        text_input(ui, tk, 310.0, 36.0, &mut st.threads, "0", true);
+        let response = text_input(ui, tk, 310.0, 36.0, &mut st.threads, "0", true);
+        if !matches!(st.threads.trim().parse::<u8>(), Ok(0..=64)) {
+            ui.painter().rect_stroke(response.rect, 2., egui::Stroke::new(1., tk.accent_main), egui::StrokeKind::Inside);
+            response.on_hover_text("Enter 0 for automatic selection or 1–64 threads.");
+        }
     });
 
     ui.add_space(20.0);
@@ -1118,14 +1690,18 @@ pub fn render_performance_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut Per
         setting_row_spec(ui, tk, 36.0, "Decoder", Some("Preferred video/audio decoder module."), |ui| {
             compact_dropdown(ui, tk, Id::unique("pf_dec"), 310.0, AUTO, &mut st.decoder_idx);
         });
-        setting_row_spec(ui, tk, 36.0, "Clock synchronisation", Some("Synchronize audio/video playback clock to the source."), |ui| {
+        setting_row_spec(ui, tk, 36.0, "Clock synchronisation", Some("Default follows audio. Enabled smooths audio timing. Disabled lets video follow the system clock independently."), |ui| {
             compact_dropdown(ui, tk, Id::unique("pf_cs"), 310.0, DEF, &mut st.clock_sync_idx);
         });
         setting_row_spec(ui, tk, 36.0, "Clock jitter", Some("Maximum expected input clock jitter in milliseconds."), |ui| {
             text_input(ui, tk, 310.0, 36.0, &mut st.clock_jitter, "5000 ms", true);
         });
-        setting_row_spec(ui, tk, 36.0, "Clock reference averaging", Some("Window length for smoothing clock reference samples."), |ui| {
-            text_input(ui, tk, 310.0, 36.0, &mut st.clock_ref_avg, "40", true);
+        setting_row_spec(ui, tk, 36.0, "Clock reference averaging", Some("Audio timing smoothing factor when synchronisation is enabled (0–1000)."), |ui| {
+            let response = text_input(ui, tk, 310.0, 36.0, &mut st.clock_ref_avg, "40", true);
+            if !matches!(st.clock_ref_avg.trim().parse::<u16>(), Ok(0..=1000)) {
+                ui.painter().rect_stroke(response.rect, 2., egui::Stroke::new(1., tk.accent_main), egui::StrokeKind::Inside);
+                response.on_hover_text("Enter a whole number from 0 to 1000.");
+            }
         });
     }
     false
@@ -1145,6 +1721,41 @@ pub struct RecordingState {
     pub preset_idx: usize,
     pub tuning_idx: usize,
     pub advanced_open: bool,
+}
+
+#[test]
+fn vlc_cast_editor_keeps_global_limits() {
+    let mut options = valor_core::settings::CastOutput { discover: false, quality: 2, ..Default::default() };
+    let mut editor = RecordingState::default();
+    editor.seed_cast(options);
+    editor.include_video = false;
+    editor.play_locally = false;
+    editor.tuning_idx = 1;
+    editor.preset_idx = 2;
+    editor.save_cast(&mut options);
+    assert!(!options.discover && options.quality == 2);
+    let mut restored = RecordingState::default();
+    restored.seed_cast(options);
+    assert!(!restored.include_video && restored.include_audio && !restored.play_locally);
+    assert_eq!((restored.preset_idx, restored.tuning_idx), (2, 1));
+}
+
+impl RecordingState {
+    pub(crate) fn seed_cast(&mut self, output: valor_core::settings::CastOutput) {
+        self.play_locally = output.play_locally;
+        self.include_audio = output.audio;
+        self.include_video = output.video;
+        self.preset_idx = output.preset.min(2).into();
+        self.tuning_idx = output.tuning.min(2).into();
+    }
+
+    pub(crate) fn save_cast(&self, output: &mut valor_core::settings::CastOutput) {
+        output.play_locally = self.play_locally;
+        output.audio = self.include_audio;
+        output.video = self.include_video;
+        output.preset = self.preset_idx.min(2) as u8;
+        output.tuning = self.tuning_idx.min(2) as u8;
+    }
 }
 
 impl Default for RecordingState {
@@ -1171,8 +1782,7 @@ pub fn render_recording_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut Recor
 
     section_header(ui, tk, "Recording");
     setting_row_spec(ui, tk, 36.0, "Save recordings to", Some("Output folder for recorded streams and clips."), |ui| {
-        small_action_button(ui, "Browse", tk.bg_a4, tk.fg_a2, tk.bg_a2);
-        text_input(ui, tk, 210.0, 36.0, &mut st.save_folder, "~/Videos", true);
+        capture_folder(ui, tk, &mut st.save_folder, true);
     });
     setting_row_spec(ui, tk, 32.0, "Record without re-encoding when possible", None, |ui| {
         toggle(ui, tk, &mut st.remux_only);
@@ -1184,16 +1794,16 @@ pub fn render_recording_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut Recor
         toggle(ui, tk, &mut st.play_locally);
     });
     setting_row_spec(ui, tk, 32.0, "Include audio", None, |ui| {
-        toggle(ui, tk, &mut st.include_audio);
+        if toggle(ui, tk, &mut st.include_audio).clicked() && !st.include_audio { st.include_video = true; }
     });
     setting_row_spec(ui, tk, 32.0, "Include video", None, |ui| {
-        toggle(ui, tk, &mut st.include_video);
+        if toggle(ui, tk, &mut st.include_video).clicked() && !st.include_video { st.include_audio = true; }
     });
     // Preserves literal lowercase "include subtitles" from settings-recording.txt
-    setting_row_spec(ui, tk, 36.0, "Encoding preset", Some("Speed vs compression tradeoff for outbound streaming."), |ui| {
+    setting_row_spec(ui, tk, 36.0, "Encoding preset", Some("Speed and compression for software x264 casting."), |ui| {
         compact_dropdown(ui, tk, Id::unique("rc_pre"), 310.0, PRES, &mut st.preset_idx);
     });
-    setting_row_spec(ui, tk, 36.0, "Tuning", Some("Encoder tuning profile optimized for content type."), |ui| {
+    setting_row_spec(ui, tk, 36.0, "Tuning", Some("Content profile for software x264 casting."), |ui| {
         compact_dropdown(ui, tk, Id::unique("rc_tun"), 310.0, TUN, &mut st.tuning_idx);
     });
 
@@ -1237,6 +1847,22 @@ pub fn render_extensions_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut Exte
     false
 }
 
+fn ratio_field(ui: &mut Ui, tk: &VlcThemeTokens, text: &mut String) {
+    let response = text_input(ui, tk, 310., 36., text, "3:2, 1.85:1", true);
+    if valor_core::settings::FramingDefaults::choices(text).is_none() {
+        ui.painter().rect_stroke(response.rect, 2., egui::Stroke::new(1., tk.accent_main), egui::StrokeKind::Inside);
+        response.on_hover_text("Enter up to 16 ratios from 1:32 to 32:1, separated by commas.");
+    }
+}
+
+fn capture_folder(ui: &mut Ui, tk: &VlcThemeTokens, folder: &mut String, recording: bool) {
+    if small_action_button(ui, "Browse", tk.bg_a4, tk.fg_a2, tk.bg_a2).clicked() {
+        ui.data_mut(|d| d.insert_temp(Id::unique("vlc_capture_folder_request"), recording));
+        ui.ctx().request_repaint();
+    }
+    text_input(ui, tk, 210., 36., folder, "Ask each time", true);
+}
+
 pub(crate) fn startup(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut PlaybackState) {
     const CONT: &[DropdownItem<'static>] = &[DropdownItem::text("Always"), DropdownItem::text("Ask"), DropdownItem::text("Never")];
     setting_row_spec(ui, tk, 36.0, "Continue where you left off", Some("Resume playback from the last saved timestamp."), |ui| {
@@ -1251,20 +1877,39 @@ pub(crate) fn startup(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut PlaybackState) 
 
 }
 
-pub(crate) fn tracks(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut PlaybackState) {
+fn track_number(ui: &mut Ui, tk: &VlcThemeTokens, kind: &str, draft: &mut String, saved: &mut Option<i16>) {
+    let id = ui.scope_id().with(("track_number_source", kind));
+    if ui.data(|d| d.get_temp::<Option<i16>>(id)) != Some(*saved) {
+        *draft = saved.map(|v| v.to_string()).unwrap_or_default();
+    }
+    let response = text_input(ui, tk, 310., 36., draft, "Automatic", true);
+    if draft.trim().is_empty() {
+        *saved = None;
+    } else if let Ok(n @ (-1 | 1..=4096)) = draft.trim().parse::<i16>() {
+        *saved = Some(n);
+    } else {
+        ui.painter().rect_stroke(response.rect, 2., egui::Stroke::new(1., tk.accent_main), egui::StrokeKind::Inside);
+        response.on_hover_text("Enter a track number from 1 to 4096, −1, or leave blank for automatic selection.");
+    }
+    ui.data_mut(|d| d.insert_temp(id, *saved));
+}
+
+pub(crate) fn tracks(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut PlaybackState, defaults: &mut valor_core::settings::PlaybackDefaults) {
     const LANG: &[DropdownItem<'static>] = &[DropdownItem::text("English"), DropdownItem::text("System language")];
     const QUAL: &[DropdownItem<'static>] = &[DropdownItem::text("Best available"), DropdownItem::text("1080p"), DropdownItem::text("720p")];
     setting_row_spec(ui, tk, 36.0, "Preferred video quality", Some("Target resolution when multiple video streams exist."), |ui| {
+        st.video_quality_idx = defaults.quality.min(2).into();
         compact_dropdown(ui, tk, Id::unique("pb_qual"), 310.0, QUAL, &mut st.video_quality_idx);
+        defaults.quality = st.video_quality_idx.min(2) as u8;
     });
     setting_row_spec(ui, tk, 36.0, "Preferred menu language", Some("Default language for disc and stream menus."), |ui| {
         compact_dropdown(ui, tk, Id::unique("pb_mlang"), 310.0, LANG, &mut st.menu_lang_idx);
     });
     setting_row_spec(ui, tk, 36.0, "Default audio track", Some("Preferred audio track index (-1 for default)."), |ui| {
-        text_input(ui, tk, 310.0, 36.0, &mut st.default_audio_track, "1", true);
+        track_number(ui, tk, "audio", &mut st.default_audio_track, &mut defaults.audio);
     });
     setting_row_spec(ui, tk, 36.0, "Default subtitle track", Some("Preferred subtitle track index (-1 to disable)."), |ui| {
-        text_input(ui, tk, 310.0, 36.0, &mut st.default_sub_track, "1", true);
+        track_number(ui, tk, "subtitle", &mut st.default_sub_track, &mut defaults.subtitle);
     });
 
 }
@@ -1308,7 +1953,7 @@ pub(crate) fn audio_output(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut AudioState
 
 pub(crate) fn volume(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut AudioState) {
     setting_row_spec(ui, tk, 47.0, "Maximum volume", None, |ui| {
-        slider_with_ticks_and_labels(ui, tk, Id::unique("au_maxv"), 310.0, &mut st.max_volume, 100.0..=300.0, 8, &["100%", "200%", "300%"]);
+        slider_with_ticks_and_labels(ui, tk, Id::unique("au_maxv"), 310.0, &mut st.max_volume, 100.0..=valor_player::MAX_VOLUME, 8, &["100%", "150%", "200%"]);
     });
     setting_row_spec(ui, tk, 78.0, "Startup volume", Some("Remember previous volume or reset to a fixed level."), |ui| {
         values_stacked(ui, tk, Id::unique("au_stvol"), 310.0, "Remember last volume", "Always starts at:", &mut st.startup_volume, &mut st.startup_use_fixed);
@@ -1332,7 +1977,7 @@ pub(crate) fn casting(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut RecordingState)
     setting_row_spec(ui, tk, 32.0, "Discover cast devices", None, |ui| {
         toggle(ui, tk, &mut st.discover_cast);
     });
-    setting_row_spec(ui, tk, 36.0, "Cast quality", Some("Transcoding quality when casting to remote displays."), |ui| {
+    setting_row_spec(ui, tk, 36.0, "Cast quality", Some("High caps output at 1080p / 8 Mbps, Medium at 720p / 4 Mbps. Lower manual limits still apply."), |ui| {
         compact_dropdown(ui, tk, Id::unique("rc_cq"), 310.0, AUTO, &mut st.cast_quality_idx);
     });
 

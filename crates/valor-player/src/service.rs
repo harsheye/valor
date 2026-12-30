@@ -111,9 +111,17 @@ pub struct RenderBridge {
 }
 
 mod standby;
+mod playback_audio;
+mod source_options;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VideoPreferences {
+    collect_stats: bool,
+    layout: valor_core::settings::VideoLayout,
+    source: valor_core::settings::PlaybackSource,
+    sub_folders: String,
+    vlc: Option<valor_core::settings::VlcOutput>,
+    style: valor_core::settings::VlcSubtitleStyle,
     decoder: String,
     tone: String,
     font: String,
@@ -129,6 +137,12 @@ pub struct VideoPreferences {
 impl From<&valor_core::settings::Settings> for VideoPreferences {
     fn from(s: &valor_core::settings::Settings) -> Self {
         Self {
+            vlc: (s.skin_id == "vlc").then(|| s.vlc_output.normalized()),
+            collect_stats: s.skin_id == "vlc" && s.vlc_collect_stats,
+            layout: if s.skin_id == "vlc" { s.vlc_video_layout } else { Default::default() },
+            source: if s.skin_id == "vlc" { s.vlc_source.validated() } else { Default::default() },
+            sub_folders: if s.skin_id == "vlc" { s.vlc_sub_folders.clone() } else { String::new() },
+            style: if s.skin_id == "vlc" { s.vlc_sub_style } else { Default::default() },
             decoder: s.decoding_mode.clone(),
             tone: s.tone_mapping_mode.clone(),
             font: s.subtitle_font.clone(),
@@ -153,6 +167,27 @@ impl VideoPreferences {
     }
 
     fn apply(&self, mpv: &Mpv) {
+        source_options::decoder(mpv, self.source);
+        let layout = self.layout;
+        let [w, h] = layout.pixel_ratio;
+        let ratio = f64::from(w) / f64::from(h);
+        let ratio = if (0.03125..=32.).contains(&ratio) { ratio } else { 1. };
+        let align = match layout.position { 1 => -1_f64, 2 => 1., _ => 0. };
+        let deinterlace = match layout.deinterlace { 0 => "auto", 1 => "yes", _ => "no" };
+        for (property, result) in [
+            ("monitorpixelaspect", mpv.set_property("monitorpixelaspect", ratio)),
+            ("video-align-y", mpv.set_property("video-align-y", align)),
+            ("video-unscaled", mpv.set_property("video-unscaled", if layout.zoom_mode == 2 { "yes" } else { "no" })),
+            ("deinterlace", mpv.set_property("deinterlace", deinterlace)),
+        ] {
+            if let Err(error) = result {
+                tracing::warn!(property, %error, "Video layout setting rejected");
+            }
+        }
+        let output = self.vlc.unwrap_or_default();
+        if let Err(error) = mpv.set_property("stop-screensaver", output.inhibit_sleep) {
+            tracing::warn!(%error, "Could not set display sleep preference");
+        }
         let _ = mpv.set_property("hwdec", self.hwdec());
         // Keep the embedded SDR surface in Rec.709. The renderer cannot
         // advertise HDR passthrough, even on an HDR-capable display.
@@ -165,14 +200,38 @@ impl VideoPreferences {
         let font = if self.font == "Mono" { "monospace" } else { self.font.as_str() };
         let _ = mpv.set_property("sub-font", font);
         let _ = mpv.set_property("sub-scale", f64::from(self.scale.clamp(75,150)) / 100.);
-        let _ = mpv.set_property("sub-color", self.color.as_str());
-        let (style, color) = match self.backdrop.as_str() {
-            "transparent" => ("outline-and-shadow", "#00000000"),
-            "opaque" => ("background-box", "#FF000000"),
-            _ => ("background-box", "#AA000000"),
+        let s = self.style;
+        let rgba = |rgb: [u8; 3], pct: u8| {
+            let alpha = (u16::from(pct.min(100)) * 255 + 50) / 100;
+            format!("#{alpha:02X}{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2])
         };
-        let _ = mpv.set_property("sub-border-style", style);
-        let _ = mpv.set_property("sub-back-color", color);
+        let text = self.color.strip_prefix('#').filter(|v| matches!(v.len(), 6 | 8) && v.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|v| u32::from_str_radix(v, 16).ok()).unwrap_or(0xffffff).to_be_bytes();
+        let foreground = rgba([text[1], text[2], text[3]], s.opacity);
+        let outline = rgba(s.outline_rgb, 100);
+        // mpv shares sub-back-color between the shadow and the background box.
+        let boxed = self.backdrop != "transparent";
+        let back = if boxed {
+            rgba(s.background_rgb, if self.backdrop == "opaque" { 100 } else { s.background_opacity })
+        } else { rgba(s.shadow_rgb, if s.shadow { 100 } else { 0 }) };
+        macro_rules! apply_sub {
+            ($key:literal, $value:expr) => {
+                if let Err(error) = mpv.set_property($key, $value) {
+                    tracing::warn!(%error, property = $key, "Could not apply subtitle setting");
+                }
+            };
+        }
+        apply_sub!("sub-color", if self.vlc.is_some() { foreground.as_str() } else { self.color.as_str() });
+        apply_sub!("sub-bold", s.bold);
+        apply_sub!("sub-outline-color", outline.as_str());
+        apply_sub!("sub-outline-size", [0., 1.65, 3.5][usize::from(s.outline.min(2))]);
+        apply_sub!("sub-border-style", if boxed { "background-box" } else { "outline-and-shadow" });
+        apply_sub!("sub-back-color", back.as_str());
+        apply_sub!("sub-shadow-offset", if s.shadow && !boxed { f64::from(s.distance.min(2) + 1) } else { 0. });
+        apply_sub!("sub-scale-with-window", !s.pixels);
+        apply_sub!("sub-scale-by-window", !s.pixels);
+        apply_sub!("sub-ass-override", if s.strip_ass { "strip" } else { "no" });
+        apply_sub!("sub-codepage", if s.utf8 { "utf-8" } else { "auto" });
     }
 }
 
@@ -215,6 +274,7 @@ struct PlayerCore {
     preferred_audio_device: String,
     last_audio_devices: Instant,
     auto_sub_resolved_path: Option<PathBuf>,
+    subtitle_scan: Option<source_options::SubtitleScan>,
     /// Explicit user track picks for the current item, remembered across
     /// same-item restarts (quality switch, Auto-quality re-open, seek
     /// restart, retry): a restart re-runs mpv's auto-selection from
@@ -287,6 +347,13 @@ fn supports_random_seek(mpv: &Mpv) -> bool {
     // mpv also reports seekable for a sequential stream with a rolling cache.
     mpv.get_property::<bool>("seekable").unwrap_or(false)
         && !mpv.get_property::<bool>("partially-seekable").unwrap_or(true)
+}
+
+fn preferred_video(tracks: &[(i64, i64)], quality: u8) -> Option<i64> {
+    let target = match quality { 1 => 1080, 2 => 720, _ => i64::MAX };
+    tracks.iter().copied().filter(|&(id, height)| id > 0 && height > 0)
+        .min_by_key(|&(_, height)| (height > target, height.abs_diff(target)))
+        .map(|(id, _)| id)
 }
 
 impl PlayerService {
@@ -474,7 +541,7 @@ impl PlayerService {
             last_snapshot: Instant::now(),
             last_tracks: Instant::now(),
             last_meter_miss: None,
-            last_picture: (0, 0, 0, 0, 0, 0, true, 0),
+            last_picture: (0, 0, 0, 0, 0, 0, false, 0),
             last_eq_bands: [0.; 10],
             last_audio_effects: valor_core::settings::AudioEffectsSettings::default(),
             dovi_filter_applied: false,
@@ -484,6 +551,7 @@ impl PlayerService {
             preferred_audio_device: "auto".to_string(),
             last_audio_devices: Instant::now(),
             auto_sub_resolved_path: None,
+            subtitle_scan: None,
             user_audio_track_id: None,
             user_sub_track_id: None,
             user_subs_off: false,
@@ -576,12 +644,31 @@ impl PlayerService {
 
     pub fn set_video_preferences(&self, prefs: VideoPreferences) {
         let mut core = self.core.lock();
+        core.preferred_sub_pos = [100., 50., 0.][usize::from(prefs.style.position.min(2))];
         if let Some(mpv) = core.mpv.as_ref() {
             prefs.apply(mpv);
+            apply_deband(mpv, prefs.source.postprocess, core.last_picture.6, core.dovi_filter_applied);
+            let pos = subtitle_position(core.preferred_sub_pos, core.timeline_sub_pos, core.authored_sub_inset);
+            if let Err(error) = mpv.set_property("sub-pos", pos) {
+                tracing::warn!(%error, token = core.token, "Could not position subtitles");
+            }
+            let output = prefs.vlc.unwrap_or_default();
+            let limit = f64::from(output.max_volume);
+            if mpv.get_property::<f64>("volume").is_ok_and(|v| v > limit) {
+                if let Err(error) = mpv.set_property("volume", limit) {
+                    tracing::warn!(%error, token = core.token, "Could not lower playback volume");
+                }
+            }
+            if let Err(error) = mpv.set_property("volume-max", limit) {
+                tracing::warn!(%error, token = core.token, "Could not set volume limit");
+            }
         }
         core.preferred_audio_lang.clone_from(&prefs.audio);
         core.preferred_sub_lang.clone_from(&prefs.subtitles);
         core.subtitles_enabled = prefs.show_subtitles;
+        if !prefs.collect_stats {
+            core.snapshot.write().diagnostics = None;
+        }
         core.video_preferences = Some(prefs);
     }
 
@@ -1006,6 +1093,25 @@ impl PlayerService {
         self.core.lock().mpv().map(|mpv| read_tracks(mpv, true)).unwrap_or_default()
     }
 
+    pub fn preferred_video_track(&self, quality: u8) -> Option<i64> {
+        let core = self.core.lock();
+        let mpv = core.mpv.as_ref()?;
+        let count = mpv.get_property::<i64>("track-list/count").ok()?.clamp(0, 4096);
+        let mut tracks = Vec::new();
+        for i in 0..count {
+            let key = |field: &str| format!("track-list/{i}/{field}");
+            if mpv.get_property::<String>(&key("type")).as_deref().ok() != Some("video")
+                || mpv.get_property::<bool>(&key("albumart")).unwrap_or(false)
+                || mpv.get_property::<bool>(&key("image")).unwrap_or(false)
+                || mpv.get_property::<bool>(&key("external")).unwrap_or(false) { continue; }
+            if let (Ok(id), Ok(height)) = (mpv.get_property::<i64>(&key("id")), mpv.get_property::<i64>(&key("demux-h"))) {
+                tracks.push((id, height));
+            }
+        }
+        if tracks.len() < 2 { return None; }
+        preferred_video(&tracks, quality)
+    }
+
     pub fn select_video_track(&self, id: i64) -> Result<(), String> {
         self.core.lock().mpv()?.set_property("vid", id).map_err(|e| e.to_string())
     }
@@ -1141,7 +1247,11 @@ impl PlayerCore {
                         }
                     })
                     .collect();
+                let defaults = self.video_preferences.as_ref().and_then(|p| p.vlc);
+                let shuffle = defaults.map_or(self.queue.shuffle, |p| p.shuffle);
+                self.queue.set_shuffle(false);
                 self.queue.replace(queue_items, start_index);
+                self.queue.set_shuffle(shuffle);
                 if !is_remote_stream_path(&path) && !path.is_file() {
                     self.active_path = Some(path.clone());
                     self.retry_count = 0;
@@ -1209,6 +1319,7 @@ impl PlayerCore {
                     let load_result = match mpv.as_mut() {
                         Some(mpv) => load_path(
                             mpv,
+                            self.video_preferences.as_ref(),
                             active_path,
                             remote,
                             *self.network_cache.read(),
@@ -1369,13 +1480,17 @@ impl PlayerCore {
                 self.snapshot.write().speed = s;
             }
             PlayerCommand::SetVolume { token, volume } if token == active_token => {
-                let v = volume.clamp(0.0, crate::MAX_VOLUME);
+                if !volume.is_finite() { return Err("Invalid playback volume".into()); }
+                let limit = self.video_preferences.as_ref().and_then(|p| p.vlc)
+                    .map_or(crate::MAX_VOLUME, |p| f64::from(p.max_volume));
+                let v = volume.clamp(0.0, limit);
                 self.mpv()?
                     .set_property("volume", v)
                     .map_err(|e| e.to_string())?;
                 self.snapshot.write().volume = v;
             }
             PlayerCommand::SetMute { token, muted } if token == active_token => {
+                let muted = muted || self.video_preferences.as_ref().and_then(|p| p.vlc).is_some_and(|p| !p.audio);
                 self.mpv()?
                     .set_property("mute", muted)
                     .map_err(|e| e.to_string())?;
@@ -1499,6 +1614,8 @@ impl PlayerCore {
                     (0, 0, 0, 0, 0, 0, false, 0)
                 };
                 let prev = self.last_picture;
+                let post = self.video_preferences.as_ref().is_some_and(|p| p.source.postprocess);
+                let dolby_vision = self.dovi_filter_applied;
                 if let Ok(mpv) = self.mpv() {
                     if next.0 != prev.0 {
                         let _ = mpv.set_property("brightness", next.0 as i64);
@@ -1519,7 +1636,7 @@ impl PlayerCore {
                         let _ = mpv.set_property("hue", next.5 as i64);
                     }
                     if next.6 != prev.6 {
-                        let _ = mpv.set_property("deband", if next.6 { "yes" } else { "no" });
+                        apply_deband(mpv, post, next.6, dolby_vision);
                     }
                     if (next.7 > 0) != (prev.7 > 0) {
                         if next.7 > 0 {
@@ -1660,35 +1777,14 @@ impl PlayerCore {
                 self.snapshot.write().zoom_to_fill = panscan > 0.5;
             }
             PlayerCommand::SetEqualizer { token, bands_db } if token == active_token => {
+                let effects = self.last_audio_effects.clone();
+                playback_audio::apply_eq(self.mpv()?, &effects, bands_db, token)?;
                 self.last_eq_bands = bands_db;
-                let preamp_db = self.last_audio_effects.preamp_db;
-                if let Ok(mpv) = self.mpv() {
-                    let _ = mpv.command("af", &["remove", "@eq"]);
-                    let parts = crate::audio_graph::equalizer_filters_with_preamp(preamp_db, bands_db);
-                    if !parts.is_empty() {
-                        let chain = format!("@eq:lavfi=[{}]", parts.join(","));
-                        let _ = mpv.command("af", &["add", &chain]);
-                    }
-                }
             }
             PlayerCommand::SetAudioEffects { token, effects } if token == active_token => {
-                self.last_audio_effects = effects.clone();
                 let bands_db = self.last_eq_bands;
-                if let Ok(mpv) = self.mpv() {
-                    let _ = mpv.command("af", &["remove", "@eq"]);
-                    let eq_parts =
-                        crate::audio_graph::equalizer_filters_with_preamp(effects.preamp_db, bands_db);
-                    if !eq_parts.is_empty() {
-                        let chain = format!("@eq:lavfi=[{}]", eq_parts.join(","));
-                        let _ = mpv.command("af", &["add", &chain]);
-                    }
-                    let _ = mpv.command("af", &["remove", "@fx"]);
-                    let fx_parts = crate::audio_graph::audio_effects_filters(&effects);
-                    if !fx_parts.is_empty() {
-                        let chain = format!("@fx:lavfi=[{}]", fx_parts.join(","));
-                        let _ = mpv.command("af", &["add", &chain]);
-                    }
-                }
+                playback_audio::apply(self.mpv()?, &effects, bands_db, token)?;
+                self.last_audio_effects = effects;
             }
             PlayerCommand::SetVideoEffects { token, effects } if token == active_token => {
                 if let Ok(mpv) = self.mpv() {
@@ -1741,12 +1837,7 @@ impl PlayerCore {
                             let _ = mpv.set_property("panscan", 1.0_f64);
                             None
                         }
-                        "16:9" => Some(16.0_f64 / 9.0),
-                        "21:9" => Some(21.0_f64 / 9.0),
-                        "2.39:1" => Some(2.39_f64),
-                        "4:3" => Some(4.0_f64 / 3.0),
-                        "1:1" => Some(1.0_f64),
-                        _ => None,
+                        ratio => valor_core::settings::FramingDefaults::ratio(ratio),
                     };
                     if let Some(r) = target_ratio {
                         if vw > 16 && vh > 16 {
@@ -1777,9 +1868,11 @@ impl PlayerCore {
                     let ch = match mode.as_str() {
                         "stereo" => "stereo",
                         "mono" => "mono",
+                        "5.1" => "5.1",
+                        "7.1" => "7.1",
                         _ => "auto-safe",
                     };
-                    let _ = mpv.set_property("audio-channels", ch);
+                    mpv.set_property("audio-channels", ch).map_err(|e| format!("Channel layout {ch}: {e}"))?;
                 }
             }
             PlayerCommand::SetKeepAspect { token, keep } if token == active_token => {
@@ -2251,6 +2344,7 @@ impl PlayerCore {
                     Some(m) => m,
                     None => return,
                 },
+                self.video_preferences.as_ref(),
                 active_path,
                 remote,
                 *self.network_cache.read(),
@@ -2489,6 +2583,7 @@ impl PlayerCore {
             load_path(
                 mpv.as_mut()
                     .ok_or_else(|| "libmpv is unavailable".to_owned())?,
+                self.video_preferences.as_ref(),
                 active_path,
                 remote,
                 *self.network_cache.read(),
@@ -2543,6 +2638,11 @@ impl PlayerCore {
         if self.mpv.is_none() {
             return;
         }
+        if let Some(scan) = &self.subtitle_scan {
+            if scan.poll(self.token, self.active_path.as_deref(), self.mpv.as_ref().unwrap()) {
+                self.subtitle_scan = None;
+            }
+        }
         if let Some(cache) = &self.remote.disk {
             let scrubbing = self.seek_slot.0.lock().is_ok_and(|slot| slot.delay().is_some());
             cache.set_scrubbing(scrubbing);
@@ -2578,6 +2678,11 @@ impl PlayerCore {
             if self.active_path.is_none() || self.snapshot.read().state == PlaybackState::Error { continue; }
             match event {
                 Event::FileLoaded => {
+                    self.subtitle_scan = self.video_preferences.as_ref().and_then(|prefs| {
+                        prefs.vlc?;
+                        source_options::SubtitleScan::start(self.token, self.active_path.as_deref()?,
+                            prefs.source, &prefs.sub_folders)
+                    });
                     self.last_meter_miss = None;
                     // Allow a full buffer wait even after a slow handshake.
                     self.load_started_at = Instant::now();
@@ -2591,7 +2696,15 @@ impl PlayerCore {
                     self.snapshot.write().seek_in_progress = false;
                     if let Some(mpv) = self.mpv.as_mut() {
                         let _ = mpv.set_property("vo", VIDEO_OUTPUT);
-                        let _ = mpv.set_property("vid", "auto");
+                        let output = self.video_preferences.as_ref().and_then(|p| p.vlc).unwrap_or_default();
+                        if let Err(error) = mpv.set_property("vid", if output.video { "auto" } else { "no" }) {
+                            tracing::warn!(%error, token = self.token, "Could not apply video output");
+                        }
+                        if !output.audio {
+                            if let Err(error) = mpv.set_property("mute", true) {
+                                tracing::warn!(%error, token = self.token, "Could not mute disabled output");
+                            }
+                        }
                         // Re-apply explicit picks after a same-file
                         // restart (retry / queue replay): loadfile resets
                         // aid/sid to auto-selection, which made the
@@ -2754,7 +2867,8 @@ impl PlayerCore {
                             duration_secs: state.duration_secs,
                         });
                     }
-                    let next = self.queue.advance_next();
+                    let stop = self.video_preferences.as_ref().and_then(|p| p.vlc).is_some_and(|p| p.stop_after_each);
+                    let next = if stop { None } else { self.queue.advance_next() };
                     let _ = self.play_queue_path(next, self.token);
                     self.publish_queue();
                 }
@@ -2781,6 +2895,8 @@ impl PlayerCore {
                     if let Some(mpv) = self.mpv.as_mut() {
                         let _ = mpv.command("vf", &["remove", "@dovi"]);
                         let decoder = self.video_preferences.as_ref().map_or("auto-safe", VideoPreferences::hwdec);
+                        let post = self.video_preferences.as_ref().is_some_and(|p| p.source.postprocess);
+                        apply_deband(mpv, post, self.last_picture.6, false);
                         let _ = mpv.set_property("hwdec", decoder);
                     }
                     let mut snap = self.snapshot.write();
@@ -3017,6 +3133,17 @@ impl PlayerCore {
                     }
                 }
                 if self.last_tracks.elapsed().as_millis() >= 250 {
+                    if self.video_preferences.as_ref().is_some_and(|p| p.collect_stats) {
+                        let metric = |key: &str| mpv.get_property::<f64>(key).ok()
+                            .filter(|v| v.is_finite() && *v >= 0.);
+                        let stats = crate::PlaybackDiagnostics {
+                            dropped: mpv.get_property::<i64>("decoder-frame-drop-count").ok().filter(|v| *v >= 0),
+                            video_bps: metric("video-bitrate"),
+                            audio_bps: metric("audio-bitrate"),
+                            cache_secs: metric("demuxer-cache-duration"),
+                        };
+                        self.snapshot.write().diagnostics = (stats != Default::default()).then_some(stats);
+                    }
                     if let Ok(gamma) = mpv.get_property::<String>("video-params/gamma") {
                         let is_hdr = matches!(gamma.as_str(), "pq" | "hlg" | "st2084" | "smpte2084" | "arib-std-b67");
                         self.snapshot.write().is_hdr = is_hdr;
@@ -4652,6 +4779,12 @@ fn sub_pos_from_margin_y(margin_y: i64) -> f64 {
     100.0 - margin_y.clamp(0, 360) as f64 * 100.0 / 720.0
 }
 
+fn apply_deband(mpv: &Mpv, post: bool, picture: bool, dolby_vision: bool) {
+    if let Err(error) = mpv.set_property("deband", (post || picture) && !dolby_vision) {
+        tracing::warn!(%error, "Could not update video debanding");
+    }
+}
+
 fn configure_local_buffer(mpv: &Mpv) {
     let _ = mpv.set_property("demuxer-donate-buffer", "yes");
     // Local files are seekable and already benefit from the OS file cache.
@@ -4718,6 +4851,7 @@ fn configure_remote_buffer(mpv: &Mpv, config: NetworkCache, disk: bool) {
 #[allow(clippy::too_many_arguments)]
 fn load_path(
     mpv: &mut Mpv,
+    preferences: Option<&VideoPreferences>,
     active_path: &mut Option<PathBuf>,
     remote: &mut crate::remote::Remote,
     config: NetworkCache,
@@ -4757,7 +4891,13 @@ fn load_path(
     }
     let _ = mpv.set_property("vo", VIDEO_OUTPUT);
     let _ = mpv.set_property("vid", "auto");
-    let _ = mpv.set_property("sub-auto", if is_remote { "no" } else { "fuzzy" });
+    let mut source_settings = preferences.map(|p| p.source).unwrap_or_default();
+    if preferences.is_some_and(|p| p.vlc.is_some()) && matches!(source_settings.subtitle_match, 3 | 4) {
+        // Rust handles these two modes because mpv exact also accepts language suffixes.
+        source_settings.load_subtitles = false;
+    }
+    let folders = preferences.map_or("", |p| p.sub_folders.as_str());
+    source_options::prepare(mpv, source_settings, &path, remote.zip_buffer.is_some(), token, folders)?;
     apply_track_preferences_to_mpv(
         mpv,
         default_audio_lang,
@@ -4903,6 +5043,127 @@ fn native_gl_proc(_: &(), _: &str) -> *mut c_void {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn framing_defaults_resolution_selection() {
+        let tracks = [(1, 2160), (4, 720), (2, 1080), (3, 0)];
+        assert_eq!(super::preferred_video(&tracks, 0), Some(1));
+        assert_eq!(super::preferred_video(&tracks, 1), Some(2));
+        assert_eq!(super::preferred_video(&tracks, 2), Some(4));
+        assert_eq!(super::preferred_video(&[(10, 1080), (11, 1440)], 2), Some(10));
+        assert_eq!(super::preferred_video(&[], 0), None);
+    }
+
+    #[test]
+    fn capture_layout_reaches_player() {
+        use super::*;
+        let player = PlayerService::spawn(None);
+        let mut settings = valor_core::settings::Settings::default();
+        settings.skin_id = "vlc".into();
+        settings.vlc_video_layout = valor_core::settings::VideoLayout {
+            deinterlace: 1, zoom_mode: 2, pixel_ratio: [5, 4], position: 1,
+        };
+        player.set_video_preferences((&settings).into());
+        {
+            let core = player.core.lock();
+            let mpv = core.mpv.as_ref().unwrap();
+            assert_eq!(mpv.get_property::<f64>("monitorpixelaspect").unwrap(), 1.25);
+            assert_eq!(mpv.get_property::<f64>("video-align-y").unwrap(), -1.);
+            assert_eq!(mpv.get_property::<String>("video-unscaled").unwrap(), "yes");
+            assert_eq!(mpv.get_property::<String>("deinterlace").unwrap(), "yes");
+        }
+        settings.skin_id = "netflix".into();
+        player.set_video_preferences((&settings).into());
+        let core = player.core.lock();
+        let mpv = core.mpv.as_ref().unwrap();
+        assert_eq!(mpv.get_property::<f64>("monitorpixelaspect").unwrap(), 1.);
+        assert_eq!(mpv.get_property::<String>("video-unscaled").unwrap(), "no");
+    }
+
+    #[test]
+    fn vlc_subtitle_style_reaches_mpv() {
+        use super::*;
+        let player = PlayerService::spawn(None);
+        let mut s = valor_core::settings::Settings::default();
+        s.skin_id = "vlc".into();
+        s.subtitle_backdrop = "transparent".into();
+        s.vlc_sub_style.bold = true;
+        s.vlc_sub_style.position = 1;
+        s.vlc_sub_style.shadow = true;
+        s.vlc_sub_style.distance = 2;
+        s.vlc_sub_style.opacity = 50;
+        s.vlc_sub_style.outline_rgb = [0x12, 0x34, 0x56];
+        player.set_video_preferences((&s).into());
+        let core = player.core.lock();
+        let mpv = core.mpv.as_ref().unwrap();
+        assert!(mpv.get_property::<bool>("sub-bold").unwrap());
+        assert_eq!(mpv.get_property::<f64>("sub-pos").unwrap(), 50.);
+        assert_eq!(mpv.get_property::<f64>("sub-shadow-offset").unwrap(), 3.);
+        assert_eq!(mpv.get_property::<String>("sub-color").unwrap().to_uppercase(), "#80FFFFFF");
+        assert!(mpv.get_property::<String>("sub-outline-color").unwrap().ends_with("123456"));
+    }
+
+    #[test]
+    fn vlc_deband_respects_picture_and_dolby_vision() {
+        use super::*;
+        let mpv = PlayerService::create_mpv().unwrap();
+        for (post, picture, dolby, expected) in [
+            (true, false, false, true), (false, true, false, true),
+            (true, true, true, false), (false, false, false, false),
+        ] {
+            apply_deband(&mpv, post, picture, dolby);
+            assert_eq!(mpv.get_property::<bool>("deband").unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn vlc_stats_opt_out_clears_samples() {
+        use super::*;
+        let player = PlayerService::spawn(None);
+        let mut settings = valor_core::settings::Settings::default();
+        settings.skin_id = "vlc".into();
+        assert!(VideoPreferences::from(&settings).collect_stats);
+        player.snapshot().write().diagnostics = Some(crate::PlaybackDiagnostics {
+            dropped: Some(3), ..Default::default()
+        });
+        settings.vlc_collect_stats = false;
+        player.set_video_preferences((&settings).into());
+        assert!(player.snapshot().read().diagnostics.is_none());
+        assert!(!player.core.lock().video_preferences.as_ref().unwrap().collect_stats);
+        settings.skin_id = "netflix".into();
+        settings.vlc_collect_stats = true;
+        assert!(!VideoPreferences::from(&settings).collect_stats);
+    }
+
+    #[test]
+    fn vlc_output_enforces_limits_and_isolates_skins() {
+        use super::*;
+        let player = PlayerService::spawn(None);
+        let mut settings = valor_core::settings::Settings::default();
+        settings.skin_id = "vlc".into();
+        settings.vlc_output.max_volume = 125;
+        settings.vlc_output.audio = false;
+        settings.vlc_output.inhibit_sleep = false;
+        player.set_video_preferences((&settings).into());
+        {
+            let mut core = player.core.lock();
+            core.handle_command(PlayerCommand::SetVolume { token: 0, volume: 180. }).unwrap();
+            core.handle_command(PlayerCommand::SetMute { token: 0, muted: false }).unwrap();
+            assert!(core.handle_command(PlayerCommand::SetVolume { token: 0, volume: f64::NAN }).is_err());
+            let mpv = core.mpv().unwrap();
+            assert_eq!(mpv.get_property::<f64>("volume").unwrap(), 125.);
+            assert!(mpv.get_property::<bool>("mute").unwrap());
+            assert!(!mpv.get_property::<bool>("stop-screensaver").unwrap());
+        }
+        settings.skin_id = "netflix".into();
+        player.set_video_preferences((&settings).into());
+        let mut core = player.core.lock();
+        core.handle_command(PlayerCommand::SetVolume { token: 0, volume: 180. }).unwrap();
+        core.handle_command(PlayerCommand::SetMute { token: 0, muted: false }).unwrap();
+        let mpv = core.mpv().unwrap();
+        assert_eq!(mpv.get_property::<f64>("volume").unwrap(), 180.);
+        assert!(!mpv.get_property::<bool>("mute").unwrap());
+    }
+
     #[test]
     fn remote_skip_bursts_are_bounded_and_do_not_delay_other_media() {
         use super::*;

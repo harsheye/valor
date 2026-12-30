@@ -136,19 +136,10 @@ pub struct GlobalSettingsState {
     pub accent_idx: usize,
     pub show_confirm_dialogs: bool,
     pub check_updates_auto: bool,
-    pub developer_mode: bool,
-    pub save_log: bool,
-    pub log_file: String,
-    pub log_details_idx: usize,
+    pub log: valor_core::settings::DiagnosticSettings,
     pub advanced_open: bool,
-    pub show_minor_warnings: bool,
     pub extra_cli_options: String,
-    pub log_format_idx: usize,
     pub collect_stats: bool,
-    pub write_syslog: bool,
-    pub syslog_debug: bool,
-    pub syslog_identity: String,
-    pub syslog_facility_idx: usize,
 }
 
 impl Default for GlobalSettingsState {
@@ -160,19 +151,10 @@ impl Default for GlobalSettingsState {
             accent_idx: 0,
             show_confirm_dialogs: false,
             check_updates_auto: false,
-            developer_mode: false,
-            save_log: true,
-            log_file: String::new(),
-            log_details_idx: 0,
+            log: Default::default(),
             advanced_open: true,
-            show_minor_warnings: false,
             extra_cli_options: String::new(),
-            log_format_idx: 0,
             collect_stats: true,
-            write_syslog: false,
-            syslog_debug: false,
-            syslog_identity: String::new(),
-            syslog_facility_idx: 0,
         }
     }
 }
@@ -353,7 +335,7 @@ pub fn render_global_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut GlobalSe
         "Developer mode",
         Some("Enable extra diagnostic overlays and logging controls."),
         |ui| {
-            toggle(ui, tk, &mut st.developer_mode);
+            toggle(ui, tk, &mut st.log.developer_mode);
         },
     );
     setting_row_spec(
@@ -361,9 +343,9 @@ pub fn render_global_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut GlobalSe
         tk,
         32.0,
         "Save a log",
-        Some("Write player diagnostic messages to a log file on disk."),
+        Some("Save event locations and numeric playback IDs only. Each log is limited to 5 MiB."),
         |ui| {
-            toggle(ui, tk, &mut st.save_log);
+            toggle(ui, tk, &mut st.log.save_log);
         },
     );
     setting_row_spec(
@@ -371,10 +353,13 @@ pub fn render_global_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut GlobalSe
         tk,
         36.0,
         "Log file",
-        Some("Destination file path for saved diagnostic logs."),
+        Some("Choose a new absolute .log, .txt or .html path. Leave blank for the settings folder. Existing files are preserved."),
         |ui| {
-            small_action_button(ui, "Browse", tk.bg_a4, tk.fg_a2, tk.bg_a2);
-            text_input(ui, tk, 210.0, 36.0, &mut st.log_file, "", true);
+            if small_action_button(ui, "Browse", tk.bg_a4, tk.fg_a2, tk.bg_a2).clicked() {
+                ui.data_mut(|d| d.insert_temp(Id::unique("vlc_log_browse"), true));
+                ui.ctx().request_repaint();
+            }
+            text_input(ui, tk, 210.0, 36.0, &mut st.log.log_file, "Settings folder", true);
         },
     );
     setting_row_spec(
@@ -390,7 +375,7 @@ pub fn render_global_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut GlobalSe
                 Id::unique("gs_log_details"),
                 310.0,
                 LOG_DETAILS,
-                &mut st.log_details_idx,
+                &mut st.log.log_details_idx,
             );
         },
     );
@@ -406,7 +391,7 @@ pub fn render_global_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut GlobalSe
             "Show minor warnings",
             Some("Display non-fatal playback and codec warnings."),
             |ui| {
-                toggle(ui, tk, &mut st.show_minor_warnings);
+                toggle(ui, tk, &mut st.log.show_minor_warnings);
             },
         );
         setting_row_spec(
@@ -432,7 +417,7 @@ pub fn render_global_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut GlobalSe
                     Id::unique("gs_log_fmt"),
                     310.0,
                     LOG_FORMATS,
-                    &mut st.log_format_idx,
+                    &mut st.log.log_format_idx,
                 );
             },
         );
@@ -453,7 +438,10 @@ pub fn render_global_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut GlobalSe
             "Open configurations folder",
             Some("Reveal the folder where settings and cached preferences are stored."),
             |ui| {
-                small_action_button(ui, "Open", tk.bg_a4, tk.fg_a2, tk.bg_a2);
+                if small_action_button(ui, "Open", tk.bg_a4, tk.fg_a2, tk.bg_a2).clicked() {
+                    ui.data_mut(|d| d.insert_temp(Id::unique("vlc_open_config"), true));
+                    ui.ctx().request_repaint();
+                }
             },
         );
         setting_row_spec(
@@ -482,7 +470,7 @@ pub fn render_global_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut GlobalSe
             "Write to the system log",
             Some("Send log entries to the operating system logger (syslog/Console)."),
             |ui| {
-                toggle(ui, tk, &mut st.write_syslog);
+                toggle(ui, tk, &mut st.log.write_syslog);
             },
         );
         setting_row_spec(
@@ -492,7 +480,7 @@ pub fn render_global_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut GlobalSe
             "Include debug messages in the system log",
             Some("Emit verbose debug diagnostics when system logging is active."),
             |ui| {
-                toggle(ui, tk, &mut st.syslog_debug);
+                toggle(ui, tk, &mut st.log.syslog_debug);
             },
         );
         setting_row_spec(
@@ -502,7 +490,10 @@ pub fn render_global_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut GlobalSe
             "System log identity",
             Some("Application identifier tag attached to system log entries."),
             |ui| {
-                text_input(ui, tk, 310.0, 32.0, &mut st.syslog_identity, "", true);
+                let response = text_input(ui, tk, 310.0, 32.0, &mut st.log.syslog_identity, "Valor", true);
+                if !st.log.syslog_identity.trim().is_empty() && st.log.identity() != st.log.syslog_identity.trim() {
+                    response.on_hover_text("Using Valor. Enter up to 32 letters, digits, dots, underscores or hyphens.");
+                }
             },
         );
         setting_row_spec(
@@ -518,7 +509,7 @@ pub fn render_global_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut GlobalSe
                     Id::unique("gs_syslog_fac"),
                     310.0,
                     SYSLOG_FACILITIES,
-                    &mut st.syslog_facility_idx,
+                    &mut st.log.syslog_facility_idx,
                 );
             },
         );

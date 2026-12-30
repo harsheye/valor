@@ -429,7 +429,7 @@ impl ValorShellApp {
             self.lan.peers.clear();
             self.player.network_changed(None);
             self.scan_lan(ctx, true);
-            if self.state.cast_modal_open || self.state.cast_snapshot.device.is_some() {
+            if self.state.settings.discover_cast() && (self.state.cast_modal_open || self.state.cast_snapshot.device.is_some()) {
                 self.cast.rescan();
             }
         } else if now >= self.lan.next_scan && !self.state.network_scanning_lan {

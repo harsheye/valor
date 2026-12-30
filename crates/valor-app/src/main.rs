@@ -1,11 +1,32 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use eframe::egui;
-use tracing::{info, Level};
-use tracing_subscriber::FmtSubscriber;
+use tracing::info;
+use tracing_subscriber::{filter::LevelFilter, prelude::*};
 #[cfg(windows)]
 mod frameless;
 use valor_app::{ipc, shell_app::ValorShellApp};
+
+fn shared_launch(settings: &valor_core::settings::Settings, files: bool, args: &[String]) -> bool {
+    ipc::should_forward_to_existing(args) && !args.iter().any(|s| s == "--new-window")
+        && (settings.skin_id != "vlc" || (settings.vlc_open.single_window && (!files || settings.vlc_open.apply_from_fm)))
+}
+
+#[test]
+fn vlc_window_launch_policy() {
+    let mut settings = valor_core::settings::Settings::default();
+    settings.skin_id = "vlc".into();
+    assert!(shared_launch(&settings, true, &[]));
+    settings.vlc_open.apply_from_fm = false;
+    assert!(shared_launch(&settings, false, &[]));
+    assert!(!shared_launch(&settings, true, &[]));
+    settings.vlc_open.single_window = false;
+    assert!(!shared_launch(&settings, false, &[]));
+    settings.skin_id = "netflix".into();
+    assert!(shared_launch(&settings, true, &[]));
+    assert!(!shared_launch(&settings, false, &["--bench".into()]));
+    assert!(!shared_launch(&settings, true, &["--new-window".into()]));
+}
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -48,7 +69,6 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
-    valor_player::disk_cache::recover_on_startup();
     let mut win_w = 1280.0;
     let mut win_h = 720.0;
     let mut custom_scale: Option<f32> = None;
@@ -76,11 +96,13 @@ fn main() -> eframe::Result<()> {
 
     let launch_paths = ipc::extract_launch_paths(&args);
 
-    // Single-instance guard FIRST, before any heavy startup: if a Valor
-    // is already running, forward this launch (files, or a bare
-    // "activate" when there are none) and exit — never spawn a second
-    // window/process. `--bench` is exempt so benchmarks stay isolated.
-    let _single_instance_guard = match ipc::SingleInstanceGuard::try_acquire() {
+    let settings = valor_core::settings::Settings::load().unwrap_or_else(|_| {
+        eprintln!("Unable to read launch preferences. Using single-window defaults.");
+        Default::default()
+    });
+    let shared = shared_launch(&settings, !launch_paths.is_empty(), &args);
+    drop(settings);
+    let _single_instance_guard = if !shared { None } else { match ipc::SingleInstanceGuard::try_acquire() {
         Ok(Some(guard)) => Some(guard),
         Ok(None) => {
             let _ = ipc::try_forward_to_existing_instance(&args);
@@ -90,9 +112,9 @@ fn main() -> eframe::Result<()> {
             eprintln!("Single-instance mutex unavailable ({err}); continuing without it.");
             None
         }
-    };
+    }};
 
-    if let Ok(true) = ipc::try_forward_to_existing_instance(&args) {
+    if shared && matches!(ipc::try_forward_to_existing_instance(&args), Ok(true)) {
         println!("Forwarded arguments to existing Valor instance and exiting.");
         std::process::exit(0);
     }
@@ -101,11 +123,12 @@ fn main() -> eframe::Result<()> {
         eprintln!("Failed to register Windows file associations: {err}");
     }
 
-    let ipc_rx = ipc::start_single_instance_ipc_server();
+    let ipc_rx = ipc::start_instance_ipc(shared);
+    valor_player::disk_cache::recover_on_startup();
 
-    let subscriber = FmtSubscriber::builder()
-        .with_max_level(Level::INFO)
-        .finish();
+    let subscriber = tracing_subscriber::registry()
+        .with(tracing_subscriber::fmt::layer().with_filter(LevelFilter::INFO))
+        .with(valor_app::shell_app::diagnostics::SafeEvents.with_filter(LevelFilter::DEBUG));
     let _ = tracing::subscriber::set_global_default(subscriber);
 
     info!("Starting Valor desktop library");

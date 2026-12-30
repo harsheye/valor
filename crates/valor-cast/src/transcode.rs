@@ -180,6 +180,7 @@ pub fn select_video_encoder(
 
 #[derive(Debug, Clone)]
 pub struct CastPlan {
+    pub output: Option<valor_core::settings::CastOutput>,
     pub mode: CastRouteMode,
     pub ffmpeg_encoder: &'static str,
     pub encoder_label: String,
@@ -347,8 +348,9 @@ pub fn plan_cast_route(
 
     let (ffmpeg_encoder, enc_name) = select_video_encoder(prefs, avail);
 
-    let native = !needs_video_transcode && !audio_needs_transcode && container_native;
-    if native || !has_ffmpeg {
+    let filtered = prefs.output.is_some_and(|o| !o.audio || !o.video);
+    let native = !filtered && !needs_video_transcode && !audio_needs_transcode && container_native;
+    if native || (!has_ffmpeg && !filtered) {
         let (label, reason) = if native {
             ("Direct Play", format!("{container} native direct play"))
         } else {
@@ -356,6 +358,7 @@ pub fn plan_cast_route(
         };
         return CastPlan {
             mode: CastRouteMode::DirectPlay,
+            output: prefs.output,
             ffmpeg_encoder,
             encoder_label: label.into(),
             reason,
@@ -397,6 +400,7 @@ pub fn plan_cast_route(
         }
         return CastPlan {
             mode: CastRouteMode::RemuxAudio,
+            output: prefs.output,
             ffmpeg_encoder: "copy",
             encoder_label: "Stream Copy + AAC".into(),
             reason: reasons.join(" · "),
@@ -447,6 +451,7 @@ pub fn plan_cast_route(
 
     CastPlan {
         mode: CastRouteMode::HlsTranscode,
+        output: prefs.output,
         ffmpeg_encoder,
         encoder_label: enc_name.to_string(),
         reason: reasons.join(" · "),
@@ -530,187 +535,199 @@ fn hls_args(
     args.extend(["-i".into(), input_path.to_string_lossy().into_owned(),
         "-max_muxing_queue_size".into(), "1024".into()]);
 
-    args.push("-map".into());
-    args.push("0:v:0?".into());
+    let output = if cast_only { plan.output } else { None };
+    let video = output.is_none_or(|o| o.video);
+    let audio = output.is_none_or(|o| o.audio);
+    if video { args.extend(["-map".into(), "0:v:0?".into()]); }
+    else { args.push("-vn".into()); }
     // A physical receiver gets one language. Library shares keep the full menu.
-    let audio_maps = if cast_only { 1 } else { hls_audio_map_count(plan) };
+    let audio_maps = if !audio { 0 } else if cast_only { 1 } else { hls_audio_map_count(plan) };
     for ai in 0..audio_maps {
         let ai = if cast_only { plan.selected_audio_idx } else { ai };
         args.push("-map".into());
         args.push(format!("0:a:{}?", ai));
     }
     // FFmpeg rejects the entire playlist if two tracks share one WebVTT output.
-    let mux_subtitle = !plan.burn_subtitles && plan.subtitle_track_count > 0;
+    let mux_subtitle = video && !cast_only && !plan.burn_subtitles && plan.subtitle_track_count > 0;
     if mux_subtitle {
         let si = plan.selected_subtitle_idx.unwrap_or(0);
         args.push("-map".into());
         args.push(format!("0:s:{}?", si));
     }
 
-    if plan.mode == CastRouteMode::RemuxAudio {
-        args.push("-c:v".into());
-        args.push("copy".into());
-    } else {
-        args.push("-c:v".into());
-        args.push(plan.ffmpeg_encoder.to_string());
-        let cq = 23u32;
-        match plan.ffmpeg_encoder {
-            "libx264" => {
-                args.extend(crate::cpu::CpuBudget::local().output_args(plan.scale_height.unwrap_or(1080), None));
-                if !plan.capped {
-                    args.push("-crf".into());
-                    args.push(cq.to_string());
-                }
-            }
-            "h264_nvenc" => {
-                // p4/hq on modern NVENC (RTX 5080): near-x264-medium quality
-                // at a fraction of the power. Old p1+ll was a webcam preset:
-                // ~15% worse efficiency for latency VOD never sees. B-frames
-                // stay ON (default 3) for the same reason.
-                args.push("-preset".into());
-                args.push("p4".into());
-                args.push("-tune".into());
-                args.push("hq".into());
-                args.push("-rc".into());
-                args.push("vbr".into());
-                if !plan.capped {
-                    args.push("-cq".into());
-                    args.push(cq.to_string());
-                }
-            }
-            "h264_qsv" => {
-                args.push("-preset".into());
-                args.push("veryfast".into());
-                if !plan.capped {
-                    args.push("-global_quality".into());
-                    args.push(cq.to_string());
-                }
-            }
-            "h264_amf" => {
-                args.push("-quality".into());
-                args.push("balanced".into());
-                if !plan.capped {
-                    args.push("-rc".into());
-                    args.push("cqp".into());
-                    args.push("-qp_i".into());
-                    args.push("23".into());
-                    args.push("-qp_p".into());
-                    args.push("25".into());
-                } else {
-                    args.push("-rc".into());
-                    args.push("vbr_peak".into());
-                }
-            }
-            "h264_videotoolbox" => {
-                // Apple Silicon hardware encode: realtime, no B-frames for
-                // low-latency HLS segment joins. `allow_sw` off = fail loud
-                // rather than silently burning CPU in software if VT is busy.
-                args.push("-allow_sw".into());
-                args.push("0".into());
-                args.push("-realtime".into());
-                args.push("1".into());
-                if !plan.capped {
-                    // VideoToolbox uses the FFmpeg quality scale (0–100).
-                    args.extend(["-q:v".into(), "65".into()]);
-                }
-                args.push("-bf".into());
-                args.push("0".into());
-            }
-            _ => {}
-        }
-        // pix_fmt is decided AFTER the filter chain is known (HDR10 keep vs
-        // SDR8). See below — pushed here to keep arg order stable.
-        args.push("-g".into());
-        args.push(gop.to_string());
-        args.push("-keyint_min".into());
-        args.push(gop.to_string());
-        args.push("-sc_threshold".into());
-        args.push("0".into());
-        if plan.capped {
-            let target_height = plan.scale_height.unwrap_or(720);
-            let auto_cap_mbps = match target_height {
-                0..=480 => 2,
-                481..=720 => 4,
-                721..=1080 => 8,
-                _ => 12,
-            };
-            let cap_mbps = if plan.max_bitrate_mbps > 0 { plan.max_bitrate_mbps.min(20) } else { auto_cap_mbps };
-            if cast_only {
-                args.extend(["-b:v".into(), format!("{cap_mbps}M"),
-                    "-maxrate".into(), format!("{cap_mbps}M"),
-                    "-bufsize".into(), format!("{}M", cap_mbps * 2)]);
-            } else {
-                args.extend(share_rate_args(plan.ffmpeg_encoder, cap_mbps * 1000, fps_hint, None));
-            }
-        }
-
-        // Native frame rate preserved (NO fps=30 force): forcing 30fps on a
-        // 24fps film duplicated frames (+25% frames to encode) and broke
-        // 23.976 cadence. Only cap pathological >60fps sources to 60.
-        let mut vf_parts: Vec<String> = Vec::new();
-        if fps_hint > 60.0 {
-            vf_parts.push("fps=60".to_string());
-        }
-        if plan.force_sdr && !plan.tonemap_no_zimg {
-            vf_parts.push(crate::color::tonemap_scaled(plan.peak_nits, plan.scale_plan));
-        } else if let (true, crate::color::ScalePlan::Down(height)) = (cuda, plan.scale_plan) {
-            vf_parts.push(format!("scale_cuda=-2:{height}:format=nv12"));
+    if video {
+        if plan.mode == CastRouteMode::RemuxAudio {
+            args.push("-c:v".into());
+            args.push("copy".into());
         } else {
-            if let Some(f) = plan.scale_plan.ffmpeg_filter() { vf_parts.push(f); }
-            if plan.force_sdr { vf_parts.push(crate::color::hdr_to_sdr_filter_no_zimg().to_owned()); }
-        }
-        // HDR passthrough to a capable screen: keep 10-bit + BT.2020 tags so
-        // the TV tonemaps natively. Forcing yuv420p8 here was washing HDR out.
-        let keep_hdr10 = plan.source_hdr && !plan.force_sdr
-            && matches!(
-                plan.ffmpeg_encoder,
-                "h264_videotoolbox" | "h264_nvenc" | "h264_qsv" | "h264_amf" | "h264_mf"
-            );
-        if plan.burn_subtitles {
-            if let Some(ref ext) = plan.external_sub_path {
-                let escaped = escape_ffmpeg_filter_path(ext);
-                let style = if plan.burn_subtitle_background {
-                    ":force_style='BackColour=&H80000000,BorderStyle=4,Outline=0'"
-                } else {
-                    ""
-                };
-                vf_parts.push(format!("subtitles='{escaped}':si=0{style}"));
-            } else if let Some(sub_idx) = plan.selected_subtitle_idx {
-                let escaped = escape_ffmpeg_filter_path(input_path);
-                let style = if plan.burn_subtitle_background {
-                    ":force_style='BackColour=&H80000000,BorderStyle=4,Outline=0'"
-                } else {
-                    ""
-                };
-                vf_parts.push(format!("subtitles='{escaped}':si={sub_idx}{style}"));
+            args.push("-c:v".into());
+            args.push(plan.ffmpeg_encoder.to_string());
+            let cq = 23u32;
+            match plan.ffmpeg_encoder {
+                "libx264" => {
+                    let mut cpu = crate::cpu::CpuBudget::local().output_args(plan.scale_height.unwrap_or(1080), None);
+                    if let Some(o) = output {
+                        cpu[1] = match o.preset { 1 => "fast", 2 => "slow", _ => "medium" }.into();
+                        if let Some(tune) = match o.tuning { 1 => Some("film"), 2 => Some("animation"), _ => None } {
+                            args.extend(["-tune".into(), tune.into()]);
+                        }
+                    }
+                    args.extend(cpu);
+                    if !plan.capped {
+                        args.push("-crf".into());
+                        args.push(cq.to_string());
+                    }
+                }
+                "h264_nvenc" => {
+                    // p4/hq on modern NVENC (RTX 5080): near-x264-medium quality
+                    // at a fraction of the power. Old p1+ll was a webcam preset:
+                    // ~15% worse efficiency for latency VOD never sees. B-frames
+                    // stay ON (default 3) for the same reason.
+                    args.push("-preset".into());
+                    args.push("p4".into());
+                    args.push("-tune".into());
+                    args.push("hq".into());
+                    args.push("-rc".into());
+                    args.push("vbr".into());
+                    if !plan.capped {
+                        args.push("-cq".into());
+                        args.push(cq.to_string());
+                    }
+                }
+                "h264_qsv" => {
+                    args.push("-preset".into());
+                    args.push("veryfast".into());
+                    if !plan.capped {
+                        args.push("-global_quality".into());
+                        args.push(cq.to_string());
+                    }
+                }
+                "h264_amf" => {
+                    args.push("-quality".into());
+                    args.push("balanced".into());
+                    if !plan.capped {
+                        args.push("-rc".into());
+                        args.push("cqp".into());
+                        args.push("-qp_i".into());
+                        args.push("23".into());
+                        args.push("-qp_p".into());
+                        args.push("25".into());
+                    } else {
+                        args.push("-rc".into());
+                        args.push("vbr_peak".into());
+                    }
+                }
+                "h264_videotoolbox" => {
+                    // Apple Silicon hardware encode: realtime, no B-frames for
+                    // low-latency HLS segment joins. `allow_sw` off = fail loud
+                    // rather than silently burning CPU in software if VT is busy.
+                    args.push("-allow_sw".into());
+                    args.push("0".into());
+                    args.push("-realtime".into());
+                    args.push("1".into());
+                    if !plan.capped {
+                        // VideoToolbox uses the FFmpeg quality scale (0–100).
+                        args.extend(["-q:v".into(), "65".into()]);
+                    }
+                    args.push("-bf".into());
+                    args.push("0".into());
+                }
+                _ => {}
             }
-        }
-        if !vf_parts.is_empty() {
-            args.push("-vf".into());
-            args.push(vf_parts.join(","));
-        }
-        // Pixel format LAST so the filter chain's output format wins:
-        // SDR tonemap → yuv420p8 (broadcast-safe); HDR passthrough on a
-        // capable encoder → yuv420p10le with BT.2020/PQ tags preserved.
-        if keep_hdr10 {
-            args.push("-pix_fmt".into());
-            args.push("yuv420p10le".into());
-            args.push("-color_primaries".into());
-            args.push("bt2020".into());
-            args.push("-color_trc".into());
-            args.push("smpte2084".into());
-            args.push("-colorspace".into());
-            args.push("bt2020nc".into());
-        } else if !cuda {
-            args.push("-pix_fmt".into());
-            args.push("yuv420p".into());
-            if plan.force_sdr {
+            // pix_fmt is decided AFTER the filter chain is known (HDR10 keep vs
+            // SDR8). See below — pushed here to keep arg order stable.
+            args.push("-g".into());
+            args.push(gop.to_string());
+            args.push("-keyint_min".into());
+            args.push(gop.to_string());
+            args.push("-sc_threshold".into());
+            args.push("0".into());
+            if plan.capped {
+                let target_height = plan.scale_height.unwrap_or(720);
+                let auto_cap_mbps = match target_height {
+                    0..=480 => 2,
+                    481..=720 => 4,
+                    721..=1080 => 8,
+                    _ => 12,
+                };
+                let cap_mbps = if plan.max_bitrate_mbps > 0 { plan.max_bitrate_mbps.min(20) } else { auto_cap_mbps };
+                if cast_only {
+                    args.extend(["-b:v".into(), format!("{cap_mbps}M"),
+                        "-maxrate".into(), format!("{cap_mbps}M"),
+                        "-bufsize".into(), format!("{}M", cap_mbps * 2)]);
+                } else {
+                    args.extend(share_rate_args(plan.ffmpeg_encoder, cap_mbps * 1000, fps_hint, None));
+                }
+            }
+
+            // Native frame rate preserved (NO fps=30 force): forcing 30fps on a
+            // 24fps film duplicated frames (+25% frames to encode) and broke
+            // 23.976 cadence. Only cap pathological >60fps sources to 60.
+            let mut vf_parts: Vec<String> = Vec::new();
+            if fps_hint > 60.0 {
+                vf_parts.push("fps=60".to_string());
+            }
+            if plan.force_sdr && !plan.tonemap_no_zimg {
+                vf_parts.push(crate::color::tonemap_scaled(plan.peak_nits, plan.scale_plan));
+            } else if let (true, crate::color::ScalePlan::Down(height)) = (cuda, plan.scale_plan) {
+                vf_parts.push(format!("scale_cuda=-2:{height}:format=nv12"));
+            } else {
+                if let Some(f) = plan.scale_plan.ffmpeg_filter() { vf_parts.push(f); }
+                if plan.force_sdr { vf_parts.push(crate::color::hdr_to_sdr_filter_no_zimg().to_owned()); }
+            }
+            // HDR passthrough to a capable screen: keep 10-bit + BT.2020 tags so
+            // the TV tonemaps natively. Forcing yuv420p8 here was washing HDR out.
+            let keep_hdr10 = plan.source_hdr && !plan.force_sdr
+                && matches!(
+                    plan.ffmpeg_encoder,
+                    "h264_videotoolbox" | "h264_nvenc" | "h264_qsv" | "h264_amf" | "h264_mf"
+                );
+            if plan.burn_subtitles {
+                if let Some(ref ext) = plan.external_sub_path {
+                    let escaped = escape_ffmpeg_filter_path(ext);
+                    let style = if plan.burn_subtitle_background {
+                        ":force_style='BackColour=&H80000000,BorderStyle=4,Outline=0'"
+                    } else {
+                        ""
+                    };
+                    vf_parts.push(format!("subtitles='{escaped}':si=0{style}"));
+                } else if let Some(sub_idx) = plan.selected_subtitle_idx {
+                    let escaped = escape_ffmpeg_filter_path(input_path);
+                    let style = if plan.burn_subtitle_background {
+                        ":force_style='BackColour=&H80000000,BorderStyle=4,Outline=0'"
+                    } else {
+                        ""
+                    };
+                    vf_parts.push(format!("subtitles='{escaped}':si={sub_idx}{style}"));
+                }
+            }
+            if !vf_parts.is_empty() {
+                args.push("-vf".into());
+                args.push(vf_parts.join(","));
+            }
+            // Pixel format LAST so the filter chain's output format wins:
+            // SDR tonemap → yuv420p8 (broadcast-safe); HDR passthrough on a
+            // capable encoder → yuv420p10le with BT.2020/PQ tags preserved.
+            if keep_hdr10 {
+                args.push("-pix_fmt".into());
+                args.push("yuv420p10le".into());
                 args.push("-color_primaries".into());
-                args.push("bt709".into());
+                args.push("bt2020".into());
                 args.push("-color_trc".into());
-                args.push("bt709".into());
+                args.push("smpte2084".into());
                 args.push("-colorspace".into());
-                args.push("bt709".into());
+                args.push("bt2020nc".into());
+            } else if !cuda {
+                args.push("-pix_fmt".into());
+                args.push("yuv420p".into());
+                if plan.force_sdr {
+                    args.push("-color_primaries".into());
+                    args.push("bt709".into());
+                    args.push("-color_trc".into());
+                    args.push("bt709".into());
+                    args.push("-colorspace".into());
+                    args.push("bt709".into());
+                }
             }
         }
     }
@@ -719,7 +736,9 @@ fn hls_args(
     // loudnorm/stereo-downmix flags only make sense on the encode path.
     // Note: RemuxAudio plans always have audio_copy=false (see planner), so
     // that route keeps its video-copy + AAC-audio contract unchanged.
-    if plan.audio_copy && audio_maps <= 1 {
+    if !audio {
+        args.push("-an".into());
+    } else if plan.audio_copy && audio_maps <= 1 {
         args.push("-c:a".into());
         args.push("copy".into());
     } else {
@@ -746,7 +765,10 @@ fn hls_args(
     // fMP4/CMAF: init.mp4 + seg_%05d.m4s. The var-stream-map master is
     // generated by the ABR builder; the single-rung path writes one
     // media playlist directly as master.m3u8 (unchanged contract).
-    let seg_pattern = if cache.fmp4 {
+    // Short silent AAC segments can be too small for MPEG-TS autodetection.
+    // Supply the codec and timing information in a separate initialization file.
+    let fragmented = cache.fmp4 || (cast_only && !video);
+    let seg_pattern = if fragmented {
         output_dir.join("seg_%05d.m4s")
     } else {
         output_dir.join("seg_%05d.ts")
@@ -782,7 +804,7 @@ fn hls_args(
         // this only costs a line-parse, not a UI wakeup per frame.
         "pipe:1".into(),
     ]);
-    if cache.fmp4 {
+    if fragmented {
         args.push("-hls_segment_type".into());
         args.push("fmp4".into());
         args.push("-hls_fmp4_init_filename".into());
@@ -1578,8 +1600,78 @@ mod tests {
         args.windows(2).find(|w| w[0] == flag).map(|w| w[1].as_str())
     }
 
+    #[test]
+    fn vlc_cast_track_selection_and_encoding() {
+        use valor_core::settings::{Settings, CastOutput};
+        let mut settings = Settings::default();
+        settings.skin_id = "vlc".into();
+        settings.vlc_cast.discover = false;
+        settings.vlc_cast.quality = 1;
+        settings.cast.max_height = 2160;
+        let prefs = settings.cast_preferences();
+        assert_eq!((prefs.max_height, prefs.max_bitrate_mbps), (1080, 8));
+        assert!(!settings.discover_cast());
+        settings.vlc_cast.quality = 2;
+        settings.cast.max_bitrate_mbps = 2;
+        let prefs = settings.cast_preferences();
+        assert_eq!((prefs.max_height, prefs.max_bitrate_mbps), (720, 2));
+        settings.skin_id = "netflix".into();
+        assert!(settings.discover_cast());
+        assert_eq!(settings.cast_preferences(), settings.cast);
+
+        let mut plan = nvenc_1080p_plan();
+        plan.ffmpeg_encoder = "libx264";
+        plan.scale_plan = crate::color::ScalePlan::Native;
+        let build = |plan: &CastPlan| hls_args(Path::new("input.mp4"), Path::new("out"), 0., plan,
+            &HlsCacheOptions::default(), true);
+        plan.output = Some(CastOutput { audio: false, preset: 1, tuning: 2, ..Default::default() });
+        let video = build(&plan);
+        assert_eq!(arg_after(&video, "-preset"), Some("fast"));
+        assert_eq!(arg_after(&video, "-tune"), Some("animation"));
+        assert!(video.iter().any(|v| v == "-an"));
+        assert!(!video.iter().any(|v| v.starts_with("0:a:")));
+        plan.output = Some(CastOutput { video: false, ..Default::default() });
+        let audio = build(&plan);
+        assert!(audio.iter().any(|v| v == "-vn"));
+        assert!(!audio.iter().any(|v| v.starts_with("0:v:") || v == "-c:v"));
+    }
+
+    #[test]
+    fn vlc_cast_ffmpeg_streams() {
+        use std::process::Command;
+        let ffmpeg = find_binary("ffmpeg").expect("requires ffmpeg");
+        let ffprobe = find_binary("ffprobe").expect("requires ffprobe");
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("input.mp4");
+        let fixture = Command::new(&ffmpeg).args(["-nostdin", "-loglevel", "error", "-f", "lavfi",
+            "-i", "color=size=160x90:rate=24", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
+            "-t", "1", "-c:v", "libx264", "-c:a", "aac"]).arg(&input).output().unwrap();
+        assert!(fixture.status.success(), "{}", String::from_utf8_lossy(&fixture.stderr));
+        for video in [false, true] {
+            let out = dir.path().join(if video { "video" } else { "audio" });
+            std::fs::create_dir(&out).unwrap();
+            let mut plan = nvenc_1080p_plan();
+            plan.ffmpeg_encoder = "libx264";
+            plan.output = Some(valor_core::settings::CastOutput {
+                audio: !video, video, tuning: 1, preset: 1, ..Default::default()
+            });
+            let args = hls_args(&input, &out, 0., &plan, &HlsCacheOptions::default(), true);
+            let encoded = Command::new(&ffmpeg).args(args).output().unwrap();
+            assert!(encoded.status.success(), "{}", String::from_utf8_lossy(&encoded.stderr));
+            assert!(crate::manager::cast_ready(&out.join("master.m3u8")));
+            let result = Command::new(&ffprobe).args(["-v", "error", "-show_entries", "stream=codec_type",
+                "-of", "json"]).arg(out.join("master.m3u8")).output().unwrap();
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+            let json: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+            let tracks = json["streams"].as_array().unwrap();
+            assert_eq!(tracks.len(), 1);
+            assert_eq!(tracks[0]["codec_type"], if video { "video" } else { "audio" });
+        }
+    }
+
     fn nvenc_1080p_plan() -> CastPlan {
         CastPlan {
+            output: None,
             mode: CastRouteMode::HlsTranscode,
             ffmpeg_encoder: "h264_nvenc",
             encoder_label: "NVIDIA (NVENC)".into(),

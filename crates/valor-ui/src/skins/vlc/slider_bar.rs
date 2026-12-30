@@ -9,6 +9,34 @@ use super::*;
 use egui::{pos2, vec2};
 use std::time::{Duration, Instant};
 
+#[test]
+fn vlc_catalog_timeline_seek() {
+    let snap = valor_player::PlayerSnapshot { token: 7, duration_secs: 100., ..Default::default() };
+    let tokens = crate::shell_tokens::ShellTokens::from_skin_id("vlc");
+    let mut st = crate::player_ui::PlayerUiState::default();
+    let mut commands = Vec::new();
+    let mut send = |cmd| commands.push(cmd);
+    let mut c = PlayerController::new(&snap, &tokens, None, &mut st, None, &mut send);
+    for exact in [false, true] {
+        c.ui_state_mut().vlc_preferences.precise_seek = exact;
+        timeline_seek(&mut c, 15.);
+    }
+    timeline_seek(&mut c, f64::NAN);
+    use valor_player::PlayerCommand::Seek;
+    assert!(matches!(commands.as_slice(), [Seek { token: 7, exact: false, seconds: 15. },
+        Seek { token: 7, exact: true, seconds: 15. }]));
+}
+
+fn timeline_seek(c: &mut PlayerController<'_>, target: f64) {
+    if !c.can_seek() || !target.is_finite() { return; }
+    let snap = c.snapshot();
+    c.raw_command(valor_player::PlayerCommand::Seek {
+        token: snap.token,
+        seconds: snap.seek_target(target),
+        exact: c.ui_state().vlc_preferences.precise_seek || snap.effective_seek_window().is_some(),
+    });
+}
+
 const INSET: f32 = 2.0;
 const SEEK_POINTS_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -181,10 +209,10 @@ pub(super) fn show(
             let target = snap_target(&c.snapshot().chapters, max_pos, frac, track.width(), handle_w, 2.0, shift_held);
             s.seek_hold = Some((target, Instant::now()));
             s.seek_points_last_hover = Some(Instant::now());
-            c.seek(target);
+            timeline_seek(c, target);
         } else if let Some(target) = s.seek_preview.take() {
             s.seek_hold = Some((target, Instant::now()));
-            c.seek(target);
+            timeline_seek(c, target);
         }
     }
 
@@ -194,7 +222,7 @@ pub(super) fn show(
             let target = snap_target(&c.snapshot().chapters, max_pos, frac, track.width(), handle_w, 4.0, shift_held);
             s.seek_hold = Some((target, Instant::now()));
             s.seek_points_last_hover = Some(Instant::now());
-            c.seek(target);
+            timeline_seek(c, target);
         }
     }
 
@@ -210,7 +238,8 @@ pub(super) fn show(
             } else {
                 1.0
             };
-            trigger_skip(c, s, dir * step);
+            let direction = if c.ui_state().vlc_preferences.input.reverse { -dir } else { dir };
+            trigger_skip(c, s, direction * step);
         }
     }
 

@@ -31,6 +31,12 @@ registry! {
     Record,"Playback","Record","R";
     Back,"Playback","Seek backward","Left";
     Forward,"Playback","Seek forward","Right";
+    TinyBack,"Playback","Very short skip backward","Shift+Left";
+    TinyForward,"Playback","Very short skip forward","Shift+Right";
+    MediumBack,"Playback","Medium skip backward","Cmd+Left";
+    MediumForward,"Playback","Medium skip forward","Cmd+Right";
+    LongBack,"Playback","Long skip backward","Cmd+Shift+Left";
+    LongForward,"Playback","Long skip forward","Cmd+Shift+Right";
     Slower,"Playback","Decrease speed","OpenBracket";
     Faster,"Playback","Increase speed","CloseBracket";
     Crop,"Video","Cycle crop","C";
@@ -64,7 +70,7 @@ pub(super) fn dispatch(c:&mut PlayerController<'_>,s:&mut VlcState,key:Key,m:Mod
     use Action::*;
     let input=chord(key,m);
     let Some(&(action,_,_,_))=ROWS.iter().find(|(_,_,label,d)|binding(&c.ui_state().vlc_preferences.shortcuts,label,d)==input) else{return};
-    if repeat && !matches!(action,Back|Forward|Up|Down|Slower|Faster){return;}
+    if repeat && !matches!(action,Back|Forward|TinyBack|TinyForward|MediumBack|MediumForward|LongBack|LongForward|Up|Down|Slower|Faster){return;}
     match action {
         Full|FullAlt=>c.toggle_fullscreen(),
         Exit=>if s.hide_chrome{s.hide_chrome=false}
@@ -86,18 +92,26 @@ pub(super) fn dispatch(c:&mut PlayerController<'_>,s:&mut VlcState,key:Key,m:Mod
         Play=>c.toggle(), Stop=>c.exit(), Prev=>c.prev(), Next=>c.next(),
         Record=>c.action_mut().vlc_record=true,
         Back|Forward=>trigger_skip(c,s,c.ui_state().skip_secs.max(1.)*if action==Back{-1.}else{1.}),
+        TinyBack|TinyForward|MediumBack|MediumForward|LongBack|LongForward=>{
+            let jumps = c.ui_state().vlc_preferences.input.jumps;
+            let index = match action { TinyBack|TinyForward => 0, MediumBack|MediumForward => 1, _ => 2 };
+            let sign = if matches!(action, TinyBack|MediumBack|LongBack) { -1. } else { 1. };
+            trigger_skip(c, s, sign * f64::from(jumps[index]));
+        }
         Slower|Faster=>{
             let speed=(c.speed+if action==Slower{-0.25}else{0.25}).clamp(0.25,4.);
             c.set_speed(speed);s.osd_push(format!("Speed {speed:.2}x"));
         }
         Crop|Aspect=>{
-            let ratios=["auto","16:9","4:3","21:9","1:1"];
             let st=c.ui_state();
+            let framing = st.vlc_preferences.framing.clone();
+            let ratios = framing.list(action == Crop);
             let current=if action==Crop{&st.view_crop}else{&st.view_aspect};
             let ratio=ratios[(ratios.iter().position(|r|r==current).unwrap_or(0)+1)%ratios.len()];
             if action==Crop{
                 c.ui_state_mut().view_crop=ratio.into();
                 c.raw_command(valor_player::PlayerCommand::SetCrop{token:c.snapshot().token,crop:ratio.into()});
+                menus::view(c);
             }else{c.ui_state_mut().view_aspect=ratio.into();menus::view(c);}
             s.osd_push(format!("{action:?} · {ratio}"));
         }
@@ -112,7 +126,8 @@ pub(super) fn dispatch(c:&mut PlayerController<'_>,s:&mut VlcState,key:Key,m:Mod
         }
         Pip=>c.action_mut().toggle_pip=true,
         Up|Down=>{
-            let v=(c.volume+if action==Up{5.}else{-5.}).clamp(0.,valor_player::MAX_VOLUME);
+            let step = f64::from(c.ui_state().vlc_preferences.input.volume_step);
+            let v=(c.volume+if action==Up{step}else{-step}).clamp(0.,f64::from(c.ui_state().vlc_preferences.volume_limit));
             c.set_volume(v);s.osd_push(format!("Volume {v:.0}%"));
         }
         Mute=>c.set_muted(!c.muted), Subs=>cycle_subtitles(c),
@@ -131,12 +146,31 @@ pub(crate) struct Editor {
 }
 
 #[test]
+fn vlc_input_dispatch() {
+    let snap = valor_player::PlayerSnapshot { token: 51, duration_secs: 600., ..Default::default() };
+    let tokens = crate::shell_tokens::ShellTokens::from_skin_id("vlc");
+    let mut st = crate::player_ui::PlayerUiState::default();
+    st.vlc_preferences.input.jumps = [7, 35, 98];
+    let mut commands = Vec::new();
+    let mut send = |cmd| commands.push(cmd);
+    let mut c = PlayerController::new(&snap, &tokens, None, &mut st, None, &mut send);
+    for modifiers in [Modifiers::SHIFT, Modifiers::COMMAND, Modifiers::COMMAND | Modifiers::SHIFT] {
+        dispatch(&mut c, &mut VlcState::default(), Key::ArrowRight, modifiers, false, false, false, &mut false);
+    }
+    let targets: Vec<_> = commands.into_iter().filter_map(|cmd| match cmd {
+        valor_player::PlayerCommand::Skip { token: 51, seconds, .. } => Some(seconds),
+        _ => None,
+    }).collect();
+    assert_eq!(targets, [7., 35., 98.]);
+}
+
+#[test]
 fn vlc_registry_keys_are_unique_and_reachable() {
     let mut seen=std::collections::HashSet::new();
     for &(_,_,label,d) in ROWS {
         assert!(seen.insert(d),"duplicate key for {label}");
         let key=Key::from_name(d.rsplit('+').next().unwrap()).unwrap();
-        let m=Modifiers {command:d.starts_with("Cmd+"),shift:d.starts_with("Shift+"),..Default::default()};
+        let m=Modifiers {command:d.starts_with("Cmd+"),shift:d.contains("Shift+"),..Default::default()};
         assert_eq!(chord(key,m),d,"{label}");
     }
 }
@@ -160,7 +194,12 @@ fn vlc_video_shortcuts_dispatch_and_remap() {
     assert_eq!(c.ui_state().view_crop,"16:9");
     dispatch(&mut c,&mut state,Key::K,Modifiers::NONE,false,false,false,&mut false);
     assert_eq!(c.ui_state().view_crop,"4:3");
-    assert!(matches!(commands.last(),Some(valor_player::PlayerCommand::SetCrop{token:42,crop}) if crop=="4:3"));
+    assert!(c.finish().viewing_settings_dirty);
+    assert!(matches!(commands.as_slice(), [
+        ..,
+        valor_player::PlayerCommand::SetCrop { token: 42, crop },
+        valor_player::PlayerCommand::SetViewingOptions { token: 42, aspect, .. },
+    ] if crop == "4:3" && aspect == "16:9"));
 }
 impl Editor {
     pub fn new(b:&Bindings)->Self{Self{bindings:b.clone(),..Default::default()}}

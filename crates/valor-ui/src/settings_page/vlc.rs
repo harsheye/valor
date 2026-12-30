@@ -1,10 +1,77 @@
 //! Additional Valor preferences shown only in the VLC shell.
 use super::*;
+use crate::skins::vlc::catalog;
+
+fn search_matches(input: &str) -> Vec<(usize, &'static str)> {
+    let mut hits = super::search_matches(input);
+    let query = input.trim().to_lowercase();
+    if query.is_empty() { return hits; }
+    for &(tab, _, label, key) in catalog::ROWS {
+        let title = if tab == 1 { "Video" } else { SETTINGS_CATEGORIES[tab].title };
+        if catalog::matches(&query, title, label, key) && !hits.contains(&(tab, label)) {
+            hits.push((tab, label));
+        }
+    }
+    hits.sort_by_key(|(_, label)| !label.eq_ignore_ascii_case(&query));
+    hits
+}
+
+#[test]
+fn vlc_catalog_search() {
+    assert_eq!(search_matches(" Clear  HISTORY ").first(), Some(&(7, "Clear watch history")));
+    assert_eq!(search_matches("video crop").first(), Some(&(1, "Crop")));
+    assert!(search_matches("input-fast-seek").contains(&(0, "Seek precisely")));
+    assert!(search_matches("   ").is_empty());
+    for &(tab, _, label, _) in catalog::ROWS {
+        assert!(search_matches(label).contains(&(tab, label)), "{label}");
+    }
+}
 use chrome::{
     accent_button, accent_swatch_bar, advanced_options_bar, amber_segmented, dark_button,
     dark_input, dark_select, kv_row, pane_header, rect_toggle, section_title, sidebar_item,
     subtle_divider, tick_slider, vertical_eq_panel, SettingsPalette, ACCENT_SWATCHES,
 };
+#[test]
+fn vlc_catalog_history_navigation() {
+    let ctx = egui::Context::default();
+    crate::cnx_theme::install_cnx_fonts(&ctx);
+    let tokens = ShellTokens::from_skin_id("vlc");
+    let icons = IconRegistry::new();
+    let mut state = ShellState::new();
+    state.settings.skin_id = "vlc".into();
+    state.settings_reduce_motion = true;
+    state.open_settings();
+    state.settings_section = 0;
+    state.settings_search = "clear history".into();
+    let mut pos = egui::Pos2::ZERO;
+    let mut visible = false;
+    for frame in 0..12 {
+        let mut events = vec![egui::Event::PointerMoved(pos)];
+        if matches!(frame, 2 | 3) {
+            events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary,
+                pressed: frame == 2, modifiers: Default::default() });
+        }
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1040., 680.))),
+            time: Some(frame as f64 * 0.1), events, ..Default::default()
+        }, |ui| { render(ui, &mut state, &tokens, &icons); });
+        for shape in &out.shapes {
+            if let egui::Shape::Text(t) = &shape.shape {
+                let center = t.pos + t.galley.size() * 0.5;
+                if frame < 2 && t.galley.text().contains("Clear watch history") {
+                    pos = center;
+                }
+                if frame > 3 && t.galley.text() == "Clear history" && shape.clip_rect.contains(center) {
+                    visible = true;
+                }
+            }
+        }
+        out.textures_delta.clear();
+    }
+    assert_eq!(state.settings_section, 7);
+    assert!(state.settings_search.is_empty() && visible);
+}
+
 pub(super) fn appearance_with_icons(
     ui: &mut Ui,
     state: &mut ShellState,
@@ -487,6 +554,9 @@ pub(super) fn render(
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 0.0;
                 if let Some(term) = target {
+                    if catalog::ROWS.iter().any(|&(tab, _, label, _)| tab == active_idx && label == term) {
+                        catalog::jump(ui, term);
+                    } else {
                     let section = match (cat.id, term) {
                         ("playback", "Subtitle timeline" | "Waveform seekbar" | "Statistics overlay") => "Controls",
                         ("playback", t) if t.contains("cache") => "Network Media Handler",
@@ -533,6 +603,7 @@ pub(super) fn render(
                         ui.data_mut(|d| {
                             d.insert_temp(Id::unique("settings_jump"), section.to_owned())
                         });
+                    }
                     }
                 }
                 match cat.id {
@@ -584,7 +655,7 @@ pub(super) fn render(
                     }
                     _ => {}
                 }
-                player_options(ui, &tk, cat.id);
+                player_options(ui, &tk, cat.id, &mut state.settings);
             });
     });
     let editor_id=shortcuts_open_id.with("editor");
@@ -738,7 +809,16 @@ fn render_playback_tab(
         },
     );
 
-    inline_options(ui, |ui, tk, all| crate::skins::vlc::settings_pages::startup(ui, tk, &mut all.playback));
+    inline_options(ui, |ui, tk, all| {
+        let initial = settings.playback_speed.clamp(0.25, 2.);
+        all.playback.default_speed = initial;
+        all.playback.continue_idx = settings.vlc_defaults.resume_mode.min(2).into();
+        crate::skins::vlc::settings_pages::startup(ui, tk, &mut all.playback);
+        settings.vlc_defaults.resume_mode = all.playback.continue_idx.min(2) as u8;
+        if initial != all.playback.default_speed {
+            settings.playback_speed = all.playback.default_speed.clamp(0.25, 2.);
+        }
+    });
 
     ui.add_space(18.0);
     // Section 2: Automation
@@ -885,8 +965,17 @@ fn render_playback_tab(
         },
     );
 
-    inline_options(ui, |ui, tk, all| crate::skins::vlc::settings_pages::tracks(ui, tk, &mut all.playback));
-    inline_options(ui, |ui, tk, all| crate::skins::vlc::settings_pages::order(ui, tk, &mut all.playback));
+    inline_options(ui, |ui, tk, all| {
+        crate::skins::vlc::settings_pages::tracks(ui, tk, &mut all.playback, &mut settings.vlc_defaults);
+    });
+    inline_options(ui, |ui, tk, all| {
+        let output = &mut settings.vlc_output;
+        all.playback.shuffle = output.shuffle;
+        all.playback.stop_after_each = output.stop_after_each;
+        crate::skins::vlc::settings_pages::order(ui, tk, &mut all.playback);
+        output.shuffle = all.playback.shuffle;
+        output.stop_after_each = all.playback.stop_after_each;
+    });
 
     ui.add_space(18.0);
     use valor_player::queue::RepeatMode;
@@ -1182,7 +1271,16 @@ fn render_picture_tab(
         },
     );
 
-    inline_options(ui, |ui, tk, all| crate::skins::vlc::settings_pages::video_output(ui, tk, &mut all.video));
+    inline_options(ui, |ui, tk, all| {
+        let output = &mut state.settings.vlc_output;
+        all.video.enable_video = output.video;
+        all.video.start_fullscreen = output.fullscreen;
+        all.video.stop_screensaver = output.inhibit_sleep;
+        crate::skins::vlc::settings_pages::video_output(ui, tk, &mut all.video);
+        output.video = all.video.enable_video;
+        output.fullscreen = all.video.start_fullscreen;
+        output.inhibit_sleep = all.video.stop_screensaver;
+    });
 
     ui.add_space(18.0);
     if !advanced_options_bar(ui, icons, Id::unique("settings_video_advanced"), "Advanced Options", pal)
@@ -1232,6 +1330,7 @@ fn render_picture_tab(
                 video.saturation = 0.; video.gamma = 0.;
             });
             state.settings.tone_mapping_mode = "auto".to_string();
+            state.settings.player_picture = Default::default();
             state.settings.decoding_mode = "auto-safe".to_string();
             state.settings.timeline_peek = true;
             state.settings.ambiance_glow = true;
@@ -1301,11 +1400,21 @@ fn render_audio_tab(
     );
 
 
-    inline_options(ui, |ui, tk, all| crate::skins::vlc::settings_pages::audio_output(ui, tk, &mut all.audio));
+    inline_options(ui, |ui, tk, all| {
+        let layouts = ["auto", "stereo", "5.1", "7.1"];
+        let current = layouts.iter().position(|&s| s == state.settings.audio_downmix).unwrap_or(0);
+        all.audio.speaker_setup_idx = current;
+        all.audio.enable_audio = state.settings.vlc_output.audio;
+        crate::skins::vlc::settings_pages::audio_output(ui, tk, &mut all.audio);
+        state.settings.vlc_output.audio = all.audio.enable_audio;
+        if all.audio.speaker_setup_idx != current {
+            state.settings.audio_downmix = layouts[all.audio.speaker_setup_idx].into();
+        }
+    });
 
     ui.add_space(18.0);
     section_title(ui, "Volume", pal);
-    let max_vol = valor_player::MAX_VOLUME as i32;
+    let max_vol = i32::from(state.settings.vlc_output.normalized().max_volume);
     let max_lbl = format!("{max_vol}%");
     let mid_lbl = format!("{}%", max_vol / 2);
     let mut pct = (state.settings.volume * 100.0).round() as i32;
@@ -1345,7 +1454,37 @@ fn render_audio_tab(
         },
     );
 
-    inline_options(ui, |ui, tk, all| crate::skins::vlc::settings_pages::volume(ui, tk, &mut all.audio));
+    inline_options(ui, |ui, tk, all| {
+        let step = &mut state.settings.vlc_input.volume_step;
+        let output = &mut state.settings.vlc_output;
+        let key = Id::unique("vlc_startup_volume_source");
+        let previous = ui.data(|d| d.get_temp::<Option<u16>>(key));
+        if previous != Some(output.startup_volume) {
+            all.audio.startup_use_fixed = output.startup_volume.is_some();
+            all.audio.startup_volume = output.startup_volume
+                .unwrap_or((state.settings.volume * 100.).round() as u16).to_string();
+        }
+        all.audio.max_volume = f64::from(output.normalized().max_volume);
+        if !all.audio.volume_step.is_empty() {
+            all.audio.volume_step = step.to_string();
+        }
+        crate::skins::vlc::settings_pages::volume(ui, tk, &mut all.audio);
+        output.max_volume = all.audio.max_volume.round() as u16;
+        if !all.audio.startup_use_fixed {
+            output.startup_volume = None;
+        } else if let Some(value) = all.audio.startup_volume.trim().trim_end_matches('%').trim()
+            .parse::<u16>().ok().filter(|v| *v <= output.max_volume) {
+            output.startup_volume = Some(value);
+        } else {
+            ui.colored_label(tk.fg_a2, format!("Enter a volume between 0 and {}%.", output.max_volume));
+        }
+        *output = output.normalized();
+        state.settings.volume = state.settings.volume.min(f64::from(output.max_volume) / 100.);
+        ui.data_mut(|d| d.insert_temp(key, output.startup_volume));
+        if let Ok(n @ 1..=100) = all.audio.volume_step.trim().parse::<u8>() {
+            *step = n;
+        }
+    });
 
     ui.add_space(18.0);
     if !advanced_options_bar(ui, icons, Id::unique("settings_audio_advanced"), "Advanced Options", pal)
@@ -1505,7 +1644,11 @@ fn render_subtitles_tab(
     );
 
 
-    inline_options(ui, |ui, tk, all| crate::skins::vlc::settings_pages::encoding(ui, tk, &mut all.subtitles));
+    inline_options(ui, |ui, tk, all| {
+        all.subtitles.encoding_idx = usize::from(state.settings.vlc_sub_style.utf8);
+        crate::skins::vlc::settings_pages::encoding(ui, tk, &mut all.subtitles);
+        state.settings.vlc_sub_style.utf8 = all.subtitles.encoding_idx == 1;
+    });
 
     ui.add_space(18.0);
     if !advanced_options_bar(ui, icons, Id::unique("settings_subtitles_advanced"), "Advanced Options", pal)
@@ -1677,6 +1820,8 @@ fn render_subtitles_tab(
             state.settings.vlc_subtitle_gap = 16;
             state.settings.subtitle_color = "#FFFFFF".to_string();
             state.settings.subtitle_backdrop = "semi".to_string();
+            state.settings.vlc_sub_style = Default::default();
+            state.settings.vlc_sub_delay = 0.;
             state.settings.subtitles_overlay = true;
             state.settings.default_sub_lang = "eng".to_string();
         }
@@ -1801,7 +1946,13 @@ fn render_streaming_tab(
         }
     });
 
-    inline_options(ui, |ui, tk, all| crate::skins::vlc::settings_pages::casting(ui, tk, &mut all.recording));
+    inline_options(ui, |ui, tk, all| {
+        all.recording.discover_cast = state.settings.vlc_cast.discover;
+        all.recording.cast_quality_idx = state.settings.vlc_cast.quality.min(2).into();
+        crate::skins::vlc::settings_pages::casting(ui, tk, &mut all.recording);
+        state.settings.vlc_cast.discover = all.recording.discover_cast;
+        state.settings.vlc_cast.quality = all.recording.cast_quality_idx.min(2) as u8;
+    });
 
     ui.add_space(18.0);
     // Section 2: Media Server Streaming
@@ -2352,7 +2503,20 @@ fn render_general_tab(
             rect_toggle(ui, Id::unique(label), value, label, pal);
         });
     }
-    inline_options(ui, |ui, tk, all| crate::skins::vlc::settings_pages::window(ui, tk, &mut all.interface));
+    inline_options(ui, |ui, tk, all| {
+        let w = &mut settings.vlc_window;
+        let editor = &mut all.interface;
+        editor.resize_to_fit_idx = usize::from(w.fit_video);
+        editor.remember_window_geo = w.remember_geometry;
+        editor.show_decorations = w.decorations;
+        editor.fullscreen_screen_idx = usize::from(w.primary_fullscreen);
+        crate::skins::vlc::settings_pages::window(ui, tk, editor);
+        w.fit_video = editor.resize_to_fit_idx == 1;
+        w.remember_geometry = editor.remember_window_geo;
+        if !w.remember_geometry { w.geometry = None; }
+        w.decorations = editor.show_decorations;
+        w.primary_fullscreen = editor.fullscreen_screen_idx == 1;
+    });
 
     ui.add_space(18.0);
     section_title(ui, "Appearance", pal);
@@ -3141,7 +3305,7 @@ mod tests {
 
 // Keep the former player-only options in their matching section. These
 // controls use the same session state as the original player inspector.
-fn player_options(ui: &mut Ui, tk: &crate::skins::vlc::tokens::VlcThemeTokens, category: &str) {
+fn player_options(ui: &mut Ui, tk: &crate::skins::vlc::tokens::VlcThemeTokens, category: &str, s: &mut valor_core::settings::Settings) {
     use crate::skins::vlc::{settings as prefs, settings_pages::AllSettingsLocalState};
     use prefs::SettingsPage::*;
     let pages: &[prefs::SettingsPage] = match category {
@@ -3159,13 +3323,71 @@ fn player_options(ui: &mut Ui, tk: &crate::skins::vlc::tokens::VlcThemeTokens, c
     let a = Id::unique("vlc_all_settings_local_state");
     let mut global = ui.data(|d| d.get_temp::<prefs::GlobalSettingsState>(g)).unwrap_or_default();
     let mut local = ui.data(|d| d.get_temp::<AllSettingsLocalState>(a)).unwrap_or_default();
+    let source = a.with("defaults");
+    let previous = ui.data(|d| d.get_temp::<(f64, u32)>(source));
+    if previous.map(|v| v.0) != Some(s.audio_delay_secs) {
+        local.audio.audio_delay = s.audio_delay_secs.to_string();
+    }
+    if previous.map(|v| v.1) != Some(s.skip_secs) {
+        local.controls.skip_short = s.skip_secs.to_string();
+    }
+    let delay = local.audio.audio_delay.clone();
+    let skip = local.controls.skip_short.clone();
+    local.playback.seek_precisely = s.vlc_precise_seek;
+    local.seed_input(s.vlc_input);
+    local.seed_source(s.vlc_source);
+    local.seed_capture(&s.vlc_capture);
+    local.video.seed_layout(s.vlc_video_layout);
+    local.video.seed_ratios(&s.vlc_framing, &s.vlc_framing.aspect, &s.vlc_framing.crop);
+    local.subtitles.seed_folders(&s.vlc_sub_folders);
+    local.interface.seed_window(s.vlc_window);
+    local.library.open = s.vlc_open;
+    local.recording.seed_cast(s.vlc_cast);
+    local.privacy.exclude_pattern.clone_from(&s.vlc_history_exclusions);
+    global.collect_stats = s.vlc_collect_stats;
+    global.log.clone_from(&s.vlc_log);
+    local.subtitles.delay_secs = s.vlc_sub_delay;
+    local.subtitles.seed_style(s.vlc_sub_style, &s.subtitle_backdrop);
+    local.seed_effects(&s.player_audio_effects, &s.player_picture);
     for &page in pages {
         ui.add_space(12.);
         ui.push_id(("player_options", page as u8), |ui| {
             prefs::render_settings_page(ui, tk, page, &mut global, &mut local);
         });
     }
+    local.save_effects(&mut s.player_audio_effects, &mut s.player_picture);
+    local.save_input(&mut s.vlc_input);
+    local.save_source(&mut s.vlc_source);
+    local.save_capture(&mut s.vlc_capture);
+    if category == "library" { s.vlc_open = local.library.open; }
+    if category == "casting" { local.recording.save_cast(&mut s.vlc_cast); }
+    if category == "general" {
+        s.vlc_collect_stats = global.collect_stats;
+        s.vlc_log.clone_from(&global.log);
+        s.vlc_history_exclusions.clone_from(&local.privacy.exclude_pattern);
+    }
+    local.video.save_layout(&mut s.vlc_video_layout);
+    if category == "picture" { local.video.save_ratios(&mut s.vlc_framing, true); }
+    local.subtitles.save_folders(&mut s.vlc_sub_folders);
+    if category == "general" { local.interface.save_window(&mut s.vlc_window); }
+    if local.controls.reset_shortcuts { s.vlc_shortcuts.clear(); }
+    s.vlc_precise_seek = local.playback.seek_precisely;
+    s.vlc_sub_delay = local.subtitles.delay_secs.clamp(-5., 5.);
+    if category == "subtitles" {
+        local.subtitles.save_style(&mut s.vlc_sub_style, &mut s.subtitle_backdrop);
+    }
+    if delay != local.audio.audio_delay {
+        if let Some(secs) = local.audio.audio_delay.trim().parse::<f64>().ok().filter(|n| (-10. ..=10.).contains(n)) {
+            s.audio_delay_secs = secs;
+        }
+    }
+    if skip != local.controls.skip_short {
+        if let Ok(secs @ 1..=3600) = local.controls.skip_short.trim().trim_end_matches('s').trim().parse::<u32>() {
+            s.skip_secs = secs;
+        }
+    }
     ui.data_mut(|d| {
+        d.insert_temp(source, (s.audio_delay_secs, s.skip_secs));
         d.insert_temp(g, global);
         d.insert_temp(a, local);
     });

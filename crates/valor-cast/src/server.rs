@@ -109,6 +109,27 @@ fn handle_client(mut stream: TcpStream, state: Arc<RwLock<ServerSharedState>>) {
         return;
     }
 
+    if !matches!(method, "GET" | "HEAD") {
+        write_simple(&mut stream, "405 Method Not Allowed", "text/plain", b"Method not allowed");
+        return;
+    }
+    // Take the resource handles and check the session in the same lock scope.
+    let access = {
+        let current = state.read();
+        let token = match path_only.strip_prefix("/hls/") {
+            Some(rest) => rest.split_once('/').map(|(id, _)| id),
+            None => query_param(query, "gen"),
+        };
+        (!current.session_token.is_empty() && token == Some(current.session_token.as_str())).then(|| (
+            current.media_path.clone(), current.hls_dir.clone(), current.hls_session.clone(),
+            current.subtitle_source.clone(),
+        ))
+    };
+    let Some((media_path, hls_dir, hls_session, spec)) = access else {
+        write_simple(&mut stream, "403 Forbidden", "text/plain", b"Session unavailable");
+        return;
+    };
+
     let range_hdr = req_txt
         .lines()
         .find(|l| l.to_ascii_lowercase().starts_with("range:"))
@@ -116,7 +137,6 @@ fn handle_client(mut stream: TcpStream, state: Arc<RwLock<ServerSharedState>>) {
     let client_accepts_gzip = accepts_gzip(&req_txt);
 
     if path_only == "/file" {
-        let media_path = state.read().media_path.clone();
         if let Some(p) = media_path {
             serve_file_range(&mut stream, &p, method == "HEAD", range_hdr.as_deref());
         } else {
@@ -127,12 +147,15 @@ fn handle_client(mut stream: TcpStream, state: Arc<RwLock<ServerSharedState>>) {
 
     if let Some(rest) = path_only.strip_prefix("/hls/") {
         let file_part = rest.split_once('/').map(|(_, f)| f).unwrap_or(rest);
+        if !["master.m3u8", "init.mp4"].contains(&file_part)
+            && !(file_part.starts_with("seg_") && (file_part.ends_with(".ts") || file_part.ends_with(".m4s"))) {
+            write_simple(&mut stream, "403 Forbidden", "text/plain", b"Invalid asset");
+            return;
+        }
         if file_part.contains(['/', '\\', ':']) || file_part.contains("..") {
             write_simple(&mut stream, "403 Forbidden", "text/plain", b"Invalid path");
             return;
         }
-        let hls_dir = state.read().hls_dir.clone();
-        let hls_session = state.read().hls_session.clone();
         if let Some(dir) = hls_dir {
             let target = dir.join(file_part);
             // Cold transcode: first segment can lag well past 6s. Wait on the
@@ -176,7 +199,6 @@ fn handle_client(mut stream: TcpStream, state: Arc<RwLock<ServerSharedState>>) {
 
     if path_only == "/subtitle" {
         let fmt = query_param(query, "fmt").unwrap_or("vtt");
-        let spec = state.read().subtitle_source.clone();
         if let Some(sub) = spec {
             if let Some(body) = load_subtitle_payload(&sub, fmt) {
                 let mime = if fmt == "srt" {
@@ -419,6 +441,39 @@ fn write_bytes_with_cache_gz(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vlc_cast_session_limits_access() {
+        use std::net::TcpListener;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("video.mp4");
+        fs::write(&file, b"sample").unwrap();
+        fs::write(dir.path().join("master.m3u8"), b"#EXTM3U").unwrap();
+        let state = Arc::new(RwLock::new(ServerSharedState {
+            session_token: "current".into(), media_path: Some(file), ..Default::default()
+        }));
+        let request = |target: &str| {
+            let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut client = TcpStream::connect_timeout(&socket.local_addr().unwrap(), Duration::from_secs(2)).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            write!(client, "GET {target} HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+            handle_client(socket.accept().unwrap().0, state.clone());
+            let mut result = String::new();
+            client.read_to_string(&mut result).unwrap();
+            result
+        };
+        assert!(request("/file").contains("403 Forbidden"));
+        assert!(request("/file?gen=current").ends_with("sample"));
+        *state.write() = ServerSharedState {
+            session_token: "next".into(), hls_dir: Some(dir.path().into()), ..Default::default()
+        };
+        assert!(request("/file?gen=current").contains("403 Forbidden"));
+        assert!(request("/file?gen=next").contains("404 Not Found"));
+        assert!(request("/subtitle?gen=current").contains("403 Forbidden"));
+        assert!(request("/hls/current/master.m3u8").contains("403 Forbidden"));
+        assert!(request("/hls/next/video.mp4").contains("403 Forbidden"));
+        assert!(request("/hls/next/master.m3u8").ends_with("#EXTM3U"));
+    }
 
     #[test]
     fn gzip_first_coding_and_explicit_exclusion() {

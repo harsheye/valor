@@ -651,6 +651,7 @@ pub(super) fn context(
 
 /// Tapered wedge volume meter matching Figma Player.png & Page 34 (0–200%).
 fn volume_wedge(ui: &mut Ui, track: Rect, c: &mut PlayerController<'_>, pal: &VlcPalette) {
+    let limit = f64::from(c.ui_state().vlc_preferences.volume_limit);
     let hit = ui
         .interact(
             track.expand2(vec2(2., 6.)),
@@ -658,13 +659,13 @@ fn volume_wedge(ui: &mut Ui, track: Rect, c: &mut PlayerController<'_>, pal: &Vl
             Sense::click_and_drag(),
         )
         .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text(format!("Volume {:.0}% (0–200%)", c.volume));
+        .on_hover_text(format!("Volume {:.0}% (0–{limit}%)", c.volume));
     if let Some(p) = hit
         .interact_pointer_pos()
         .filter(|_| hit.dragged() || hit.clicked())
     {
         let value =
-            ((p.x - track.left()) / track.width()).clamp(0., 1.) as f64 * valor_player::MAX_VOLUME;
+            ((p.x - track.left()) / track.width()).clamp(0., 1.) as f64 * limit;
         c.set_volume(value.round());
         if c.muted {
             c.set_muted(false);
@@ -673,7 +674,7 @@ fn volume_wedge(ui: &mut Ui, track: Rect, c: &mut PlayerController<'_>, pal: &Vl
     let level = if c.muted {
         0.
     } else {
-        (c.volume / valor_player::MAX_VOLUME).clamp(0., 1.) as f32
+        (c.volume / limit).clamp(0., 1.) as f32
     };
     let cy = track.center().y;
     let h_min = 2.6_f32;

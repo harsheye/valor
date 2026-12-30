@@ -11,6 +11,7 @@ mod menus;
 mod panels;
 mod quick;
 pub(crate) mod shortcuts;
+pub(crate) mod catalog;
 pub mod settings;
 pub mod settings_pages;
 mod slider_bar;
@@ -34,6 +35,7 @@ const ORANGE: Color32 = Color32::from_rgb(211, 121, 24);
 /// `PlayerUiState`.
 #[derive(Clone, Default)]
 struct VlcState {
+    active_view: Option<(u64, Id, bool)>,
     prefs_synced: bool,
     start_compact: bool,
     seek_hold: Option<(f64, Instant)>,
@@ -41,11 +43,14 @@ struct VlcState {
     seek_preview: Option<f64>,
     seek_points_last_hover: Option<Instant>,
     last_mouse_move: Option<Instant>,
+    pending_click: Option<(u64, Instant)>,
+    wheel_delta: Vec2,
     fs_top_bar_last_hover: Option<Instant>,
     playlist_open: bool,
     right_panel_tab: u8,
     selected_bookmark: Option<String>,
     queue_sort: Option<usize>,
+    collapsed_folders: std::collections::HashSet<egui::Id>,
     quick_panel_open: bool,
     quick_panel_tab: u8,
     quick_advanced: Option<u8>,
@@ -184,6 +189,71 @@ pub(crate) fn palette(ui: &Ui) -> VlcPalette {
     palette_from_ctx(ui.ctx())
 }
 
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct FileView {
+    zoom: f64,
+    crop: String,
+    aspect: String,
+    panscan: f64,
+    rotate: i64,
+    hflip: bool,
+    vflip: bool,
+}
+
+impl FileView {
+    pub fn seed(&self, ctx: &egui::Context, path: &std::path::Path) {
+        let mut view = self.clone();
+        view.zoom = view.zoom.clamp(-1., 2.);
+        view.panscan = view.panscan.clamp(0., 1.);
+        if !matches!(view.rotate, 0 | 90 | 180 | 270) { view.rotate = 0; }
+        for ratio in [&mut view.aspect, &mut view.crop] {
+            if !matches!(ratio.as_str(), "auto" | "fill")
+                && valor_core::settings::FramingDefaults::ratio(ratio).is_none() {
+                *ratio = "auto".into();
+            }
+        }
+        ctx.data_mut(|d| d.insert_temp(Id::unique(("vlc_file_view", path)), view));
+    }
+
+    pub fn capture(p: &crate::player_ui::PlayerUiState) -> Self {
+        Self { zoom: p.view_zoom, crop: p.view_crop.clone(), aspect: p.view_aspect.clone(),
+            panscan: p.view_panscan, rotate: p.view_rotate, hflip: p.view_hflip, vflip: p.view_vflip }
+    }
+
+    fn restore(self, p: &mut crate::player_ui::PlayerUiState) {
+        p.view_zoom = self.zoom;
+        p.view_crop = self.crop;
+        p.view_aspect = self.aspect;
+        p.view_panscan = self.panscan;
+        p.view_rotate = self.rotate;
+        p.view_hflip = self.hflip;
+        p.view_vflip = self.vflip;
+    }
+}
+
+fn sync_file_view(ctx: &egui::Context, state: &mut VlcState, c: &mut PlayerController<'_>) {
+    let snap = c.snapshot();
+    let Some(path) = snap.path.as_ref() else {
+        state.active_view = None;
+        return;
+    };
+    let token = snap.token;
+    let key = Id::unique(("vlc_file_view", path));
+    let ready = snap.video_width > 16 && snap.video_height > 16
+        && matches!(snap.state, valor_player::PlaybackState::Playing | valor_player::PlaybackState::Paused);
+    if !matches!(state.active_view, Some((t, k, _)) if t == token && k == key) {
+        let view = ctx.data(|d| d.get_temp::<FileView>(key))
+            .unwrap_or_else(|| FileView::capture(&crate::player_ui::PlayerUiState::default()));
+        view.restore(c.ui_state_mut());
+        state.active_view = Some((token, key, false));
+    }
+    if ready && state.active_view == Some((token, key, false)) {
+        c.raw_command(valor_player::PlayerCommand::SetCrop { token, crop: c.ui_state().view_crop.clone() });
+        c.raw_command(c.ui_state().viewing_options_command(c.snapshot()));
+        state.active_view = Some((token, key, true));
+    }
+}
+
 fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
     let ctx = ui.ctx().clone();
     fonts::install_vlc_fonts(&ctx);
@@ -213,6 +283,8 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         .data(|d| d.get_temp::<VlcState>(Id::unique("vlc_skin_state")))
         .unwrap_or_default();
 
+    sync_file_view(&ctx, &mut state, controller);
+    let initial_view = FileView::capture(controller.ui_state());
     if let Some((_, deadline)) = state.sleep_timer {
         if let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) {
             ctx.request_repaint_after(remaining);
@@ -287,13 +359,13 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
     } else {
         Rect::from_min_max(win_rect.min + egui::vec2(0., 40.), bar_rect.right_top())
     };
-    let sidebar = if state.sidebar_open && !fullscreen && !state.hide_chrome {
+    let sidebar = if state.sidebar_open && !state.hide_chrome {
         let width = (win_rect.width() * 0.26)
             .clamp(288., 380.)
             .min(win_rect.width() * 0.58);
         let rect = Rect::from_min_max(
-            canvas.min,
-            Pos2::new(canvas.left() + width, canvas.bottom()),
+            Pos2::new(canvas.left(), win_rect.top() + 40.),
+            Pos2::new(canvas.left() + width, bar_rect.top().max(win_rect.top() + 40.)),
         );
         canvas.min.x = rect.right();
         Some(rect)
@@ -303,8 +375,51 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
 
     let video = ui.interact(canvas, Id::unique("vlc_video"), Sense::click());
     let menu_open = egui::Popup::is_any_open(&ctx) || state.dialog.is_some();
-    if video.double_clicked() && !menu_open {
-        controller.toggle_fullscreen();
+    let input = controller.ui_state().vlc_preferences.input;
+    let token = controller.snapshot().token;
+    if menu_open || options || ctx.memory(|m| m.top_modal_layer().is_some()) {
+        state.pending_click = None;
+        state.wheel_delta = Vec2::ZERO;
+    } else {
+        if video.double_clicked() {
+            state.pending_click = None;
+            if input.double_pause { controller.toggle(); } else { controller.toggle_fullscreen(); }
+        } else if video.clicked() && !input.ignore_click {
+            let delay = ctx.options(|o| o.input_options.max_double_click_delay);
+            state.pending_click = Some((token, Instant::now() + Duration::from_secs_f64(delay)));
+        }
+        if let Some((owner, deadline)) = state.pending_click {
+            if owner != token {
+                state.pending_click = None;
+            } else if let Some(wait) = deadline.checked_duration_since(Instant::now()) {
+                ctx.request_repaint_after(wait);
+            } else {
+                state.pending_click = None;
+                controller.toggle();
+            }
+        }
+        if video.hovered() && ctx.input(|i| i.pointer.hover_pos().is_some_and(|p| !bar_rect.expand(8.).contains(p))
+            && !i.modifiers.command && !i.modifiers.ctrl) {
+            let delta = ctx.input(|i| i.smooth_scroll_delta);
+            if delta != Vec2::ZERO {
+                let horizontal = delta.x.abs() > delta.y.abs();
+                let amount = if horizontal { -delta.x } else { delta.y };
+                let acc = if horizontal { &mut state.wheel_delta.x } else { &mut state.wheel_delta.y };
+                *acc += amount;
+                let steps = (*acc / 24.).trunc().clamp(-5., 5.);
+                *acc %= 24.;
+                if steps != 0. {
+                    let steps = f64::from(steps) * if input.reverse { -1. } else { 1. };
+                    if if horizontal { !input.horizontal_volume } else { input.wheel_seek } {
+                        trigger_skip(controller, &mut state, steps * controller.ui_state().skip_secs.max(1.));
+                    } else {
+                        controller.set_volume(controller.volume + steps * f64::from(input.volume_step));
+                    }
+                }
+            }
+        } else {
+            state.wheel_delta = Vec2::ZERO;
+        }
     }
     egui::Popup::context_menu(&video)
         .frame(bar::menu_frame(&pal))
@@ -365,15 +480,22 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         }
     }
 
+    let window = controller.ui_state().vlc_preferences.window;
+    let sensitivity = usize::from(window.sensitivity.min(2));
+    let threshold = if fullscreen { [4., 0.25, 0.01][sensitivity] } else { 0.25 };
     let pointer_moved =
-        ctx.input(|i| i.pointer.delta().length_sq() > 0.25 || i.pointer.any_pressed());
+        ctx.input(|i| i.pointer.delta().length_sq() > threshold || i.pointer.any_pressed());
     if pointer_moved || state.last_mouse_move.is_none() {
         state.last_mouse_move = Some(Instant::now());
     }
-    let idle = state
-        .last_mouse_move
-        .map(|t| t.elapsed() > Duration::from_secs(2))
-        .unwrap_or(false);
+    let auto_hide = input.hide_mode == 1 || (input.hide_mode == 0 && controller.fullscreen);
+    let idle = auto_hide && state.last_mouse_move.is_some_and(|t| {
+        let delay = Duration::from_millis(input.hide_ms.into());
+        if let Some(wait) = delay.checked_sub(t.elapsed()) {
+            ctx.request_repaint_after(wait);
+            false
+        } else { !pointer_moved }
+    });
     let allow_fs_controls = controller
         .ui_state()
         .vlc_preferences
@@ -382,8 +504,7 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         && (options
             || opened
             || menu_open
-            || !controller.fullscreen
-            || (allow_fs_controls
+            || ((!controller.fullscreen || allow_fs_controls)
                 && (!idle
                     || (controller.snapshot().state == valor_player::PlaybackState::Paused
                         && controller.ui_state().skip_transition.is_none())
@@ -471,14 +592,20 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
             Color32::WHITE,
         );
     }
-    if state.status && chrome_visible {
-        let stats = format!(
+    let developer = controller.ui_state().vlc_preferences.log.developer_mode;
+    if (state.status || developer) && chrome_visible {
+        let mut stats = format!(
             "{} × {}   ·   {:.2} fps   ·   {:.2}×",
             controller.snapshot().video_width,
             controller.snapshot().video_height,
             controller.snapshot().video_fps,
             controller.speed
         );
+        if developer {
+            let snap = controller.snapshot();
+            stats.push_str(&format!("   ·   #{} {:?}   ·   {}", snap.token, snap.state,
+                snap.hwdec_current.as_deref().unwrap_or("software")));
+        }
         ui.painter().text(
             canvas.left_top() + egui::vec2(16., 16.),
             Align2::LEFT_TOP,
@@ -506,12 +633,12 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
     let top_bar_rect = Rect::from_min_size(win_rect.min, Vec2::new(win_rect.width(), 40.));
     let fs_top_bar_visible = if fullscreen && !state.hide_chrome {
         let hover_pos = ctx.input(|i| i.pointer.hover_pos());
-        let at_top_edge = hover_pos.is_some_and(|p| p.y <= win_rect.top() + 12.);
+        let at_top_edge = hover_pos.is_some_and(|p| p.y <= win_rect.top() + [6., 12., 24.][sensitivity]);
         let hovering_bar = hover_pos.is_some_and(|p| top_bar_rect.expand(4.).contains(p));
         let was_visible = state
             .fs_top_bar_last_hover
             .is_some_and(|t| t.elapsed() < Duration::from_millis(1200));
-        if at_top_edge || (was_visible && (hovering_bar || menu_open)) {
+        if state.sidebar_open || at_top_edge || (was_visible && (hovering_bar || menu_open)) {
             state.fs_top_bar_last_hover = Some(Instant::now());
             true
         } else if was_visible {
@@ -524,6 +651,8 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         state.fs_top_bar_last_hover = None;
         false
     };
+    let previous_opacity = ui.opacity();
+    if fullscreen { ui.multiply_opacity(f32::from(window.controls_opacity.clamp(10, 100)) / 100.); }
     if fs_top_bar_visible {
         ctx.set_cursor_icon(CursorIcon::Default);
         bar::header(ui, top_bar_rect, controller, &mut state, &mut opened);
@@ -582,6 +711,7 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
 
         bar::controls(ui, bar_rect, controller, &mut state, cur_pos, &mut opened);
     }
+    if fullscreen { ui.set_opacity(previous_opacity); }
 
     let modal_open = state.dialog.is_some();
     if editing {
@@ -660,6 +790,21 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         osd_y += 34.;
         if !state.is_dragging_seek {
             ctx.request_repaint_after(Duration::from_millis(40));
+        }
+    }
+
+    let preview_id = Id::unique("vlc_snapshot_preview");
+    if let Some((owner, texture, until)) = ctx.data(|d| d.get_temp::<(u64, egui::TextureHandle, Instant)>(preview_id)) {
+        if owner == controller.snapshot().token && until > Instant::now() {
+            let size = texture.size_vec2();
+            let factor = (canvas.width() / 4. / size.x).min(canvas.height() / 4. / size.y).min(1.).max(0.);
+            let origin = canvas.left_top() + Vec2::splat(tk.group_gap) + Vec2::new(0., tk.bar_h);
+            let rect = Rect::from_min_size(origin, size * factor);
+            ui.painter().image(texture.id(), rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.)), Color32::WHITE);
+            ui.painter().rect_stroke(rect, 0, Stroke::new(1., pal.divider), StrokeKind::Outside);
+            ctx.request_repaint_after(until.saturating_duration_since(Instant::now()));
+        } else {
+            ctx.data_mut(|d| d.remove::<(u64, egui::TextureHandle, Instant)>(preview_id));
         }
     }
 
@@ -768,6 +913,12 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         bar::theme(ui);
         controller.show_options(ui, opened);
     });
+    if let Some((_, key, _)) = state.active_view {
+        let current = FileView::capture(controller.ui_state());
+        if current != initial_view {
+            ctx.data_mut(|d| d.insert_temp(key, current));
+        }
+    }
     ctx.data_mut(|d| d.insert_temp(Id::unique("vlc_skin_state"), state));
 }
 
@@ -793,7 +944,7 @@ fn trigger_skip(controller: &mut PlayerController<'_>, state: &mut VlcState, del
     let target = controller.snapshot().seek_target(target);
     state.seek_hold = Some((target, Instant::now()));
     controller.action_mut().skips_delta += 1;
-    controller.skip_to(target, true);
+    controller.skip_to(target, controller.ui_state().vlc_preferences.precise_seek);
     let total = state
         .skipped
         .filter(|(v, t)| t.elapsed() < Duration::from_millis(1400) && v.signum() == delta.signum())
@@ -818,6 +969,88 @@ fn cycle_subtitles(controller: &mut PlayerController<'_>) {
 }
 
 #[test]
+fn vlc_saved_framing_reaches_new_player() {
+    let mut previous = crate::player_ui::PlayerUiState::default();
+    previous.view_zoom = 1.;
+    previous.view_crop = "4:3".into();
+    previous.view_rotate = 90;
+    previous.view_hflip = true;
+    let bytes = serde_json::to_vec(&FileView::capture(&previous)).unwrap();
+    let ctx = egui::Context::default();
+    let snap = valor_player::PlayerSnapshot {
+        token: 77, path: Some("clip.mp4".into()), video_width: 1920, video_height: 1080,
+        state: valor_player::PlaybackState::Paused, ..Default::default()
+    };
+    serde_json::from_slice::<FileView>(&bytes).unwrap().seed(&ctx, snap.path.as_deref().unwrap());
+    let mut player = crate::player_ui::PlayerUiState::default();
+    let tokens = crate::shell_tokens::ShellTokens::from_skin_id("vlc");
+    let mut commands = Vec::new();
+    let mut send = |cmd| commands.push(cmd);
+    let mut controller = PlayerController::new(&snap, &tokens, None, &mut player, None, &mut send);
+    let mut state = VlcState::default();
+    sync_file_view(&ctx, &mut state, &mut controller);
+    sync_file_view(&ctx, &mut state, &mut controller);
+    assert_eq!(commands.len(), 2);
+    assert!(matches!(&commands[0], valor_player::PlayerCommand::SetCrop { token: 77, crop } if crop == "4:3"));
+    assert!(matches!(commands[1], valor_player::PlayerCommand::SetViewingOptions {
+        token: 77, rotate: 90, hflip: true, zoom: 1., .. }));
+}
+
+#[test]
+fn vlc_file_framing_roundtrip() {
+    let ctx = egui::Context::default();
+    let tokens = crate::shell_tokens::ShellTokens::from_skin_id("vlc");
+    let mut player = crate::player_ui::PlayerUiState::default();
+    for (token, file) in [(1, "one.mkv"), (2, "two.mkv"), (3, "one.mkv")] {
+        let snap = valor_player::PlayerSnapshot {
+            token, path: Some(file.into()), video_width: 1920, video_height: 1080,
+            state: valor_player::PlaybackState::Playing, ..Default::default()
+        };
+        let mut commands = Vec::new();
+        let events = [Key::C, Key::Z].into_iter().filter(|_| token == 1).map(|key| egui::Event::Key {
+            key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default(),
+        }).collect();
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 720.))),
+            events, ..Default::default()
+        }, |ui| render_vlc(ui, &mut PlayerController::new(&snap, &tokens, None, &mut player, None, &mut |cmd| commands.push(cmd))));
+        out.textures_delta.clear();
+        assert_eq!(player.view_crop, if token == 2 { "auto" } else { "16:9" });
+        assert_eq!(player.view_zoom, if token == 2 { 0. } else { 1.25_f64.log2() });
+        if token == 3 {
+            assert!(commands.iter().any(|cmd| matches!(cmd, valor_player::PlayerCommand::SetCrop { token: 3, crop } if crop == "16:9")));
+            assert!(commands.iter().any(|cmd| matches!(cmd, valor_player::PlayerCommand::SetViewingOptions { token: 3, zoom, .. } if *zoom == 1.25_f64.log2())));
+        }
+    }
+}
+
+#[test]
+fn vlc_fullscreen_sidebar_toggle() {
+    let ctx = egui::Context::default();
+    let tokens = crate::shell_tokens::ShellTokens::from_skin_id("vlc");
+    let snap = valor_player::PlayerSnapshot::default();
+    let mut state = crate::player_ui::PlayerUiState::default();
+    state.is_fullscreen = true;
+    let pos = Pos2::new(64., 10.);
+    for frame in 0..7 {
+        let mut events = vec![egui::Event::PointerMoved(pos)];
+        if matches!(frame, 1|2|4|5) {
+            events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary,
+                pressed: matches!(frame, 1|4), modifiers: Default::default() });
+        }
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 720.))),
+            events, ..Default::default()
+        }, |ui| render_vlc(ui, &mut PlayerController::new(&snap, &tokens, None, &mut state, None, &mut |_| {})));
+        out.textures_delta.clear();
+        if matches!(frame, 3|6) {
+            assert_eq!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                if t.galley.text() == "Playlists")), frame == 3);
+        }
+    }
+}
+
+#[test]
 fn vlc_remote_download_opens_and_dispatches() {
     let tokens = crate::shell_tokens::ShellTokens::from_skin_id("vlc");
     let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 720.));
@@ -827,11 +1060,15 @@ fn vlc_remote_download_opens_and_dispatches() {
             path: Some("https://example.org/video.mkv".into()),
             state: valor_player::PlaybackState::Playing,
             duration_secs: 600.,
+            diagnostics: Some(valor_player::PlaybackDiagnostics {
+                dropped: Some(4), video_bps: Some(2_500_000.), ..Default::default()
+            }),
             ..Default::default()
         };
         let mut state = crate::player_ui::PlayerUiState {
             downloading: busy, download_is_resumable: resumable, ..Default::default()
         };
+        state.vlc_preferences.collect_stats = !busy;
         let mut pos = Pos2::new(1256., 693.);
         let mut clicked = false;
         for frame in 0..9 {
@@ -849,6 +1086,9 @@ fn vlc_remote_download_opens_and_dispatches() {
             out.textures_delta.clear();
             if frame == 5 {
                 assert!(state.stats_open, "Remote timeline button did not open stats");
+                for text in ["Decoder drops", "2.5 Mb/s"] {
+                    assert_eq!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == text)), !busy, "{text}");
+                }
                 for expected in ["Stream Stats", "Network & buffer", "Download speed", "Buffer ahead"] {
                     assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == expected)), "Missing {expected}");
                 }
@@ -1166,7 +1406,21 @@ fn vlc_settings_and_playlist_send_player_commands() {
         let mut commands = Vec::new();
         let mut opened = None;
         let mut targets = std::collections::HashMap::new();
-        let toolbar = Pos2::new(w - if settings { 85. } else { 35. }, h - 28.);
+        let control = if settings { "playback_settings" } else { "right_sidebar" };
+        let index = bar::default_custom_controls().iter().position(|id| id == control).unwrap();
+        let mut warmup = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))),
+                ..Default::default()
+            },
+            |ui| {
+                let mut send = |cmd| commands.push(cmd);
+                render_vlc(ui, &mut PlayerController::new(&snap, &tokens, None, &mut st, None, &mut send));
+            },
+        );
+        warmup.textures_delta.clear();
+        let toolbar = ctx.read_response(Id::unique(("vlc_ubar", index, control)))
+            .expect("unified toolbar control missing").rect.center();
         let clicks: &[&str] = if settings {
             &[
                 "toolbar",
@@ -1220,8 +1474,18 @@ fn vlc_settings_and_playlist_send_player_commands() {
         }
         if settings {
             assert_eq!(opened, None);
-            assert!(targets.contains_key(&format!("Advanced {tab}")), "{targets:?}");
-            assert!(!targets.contains_key("Search"));
+            // The quick panel opens the matching page in the searchable player modal.
+            let expected = match tab {
+                "Playback" => "Playback Preferences",
+                "Video" => "Video Defaults",
+                "Audio" => "Audio Defaults",
+                "Subtitles" => "Subtitle Defaults",
+                _ => unreachable!(),
+            };
+            assert!(targets.contains_key(expected), "Expected {expected} in {targets:?}");
+            assert!(targets.contains_key("Search settings…"));
+            assert!(targets.contains_key("Open full settings"));
+            assert!(!targets.contains_key("Open Advanced Settings"));
         } else {
             assert!(commands.iter().any(|cmd| matches!(cmd, valor_player::PlayerCommand::JumpToQueue { index: 1, .. })));
         }

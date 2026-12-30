@@ -697,7 +697,8 @@ pub(super) fn advanced(ui: &mut Ui, t: &Theme, c: &mut PlayerController<'_>, tab
             if audio {
                 row(ui, t, &format!("Volume  {:.0}%", c.volume), 37.);
                 let mut volume = c.volume;
-                if components::slider(ui, t, ui.scope_id().with("volume"), ui.available_width(), &mut volume, 0. ..=valor_player::MAX_VOLUME, 10) {
+                let limit = f64::from(c.ui_state().vlc_preferences.volume_limit);
+                if components::slider(ui, t, ui.scope_id().with("volume"), ui.available_width(), &mut volume, 0. ..=limit, 10) {
                     c.set_volume(volume.round());
                 }
                 self::audio(ui, t, c, o);

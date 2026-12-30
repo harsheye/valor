@@ -786,6 +786,7 @@ impl Music {
         t: &ShellTokens,
         netflix: bool,
         show_lyrics: bool,
+        show_cover: bool,
     ) -> bool {
         if self.queue.is_empty() {
             return false;
@@ -890,7 +891,7 @@ impl Music {
                     self.eq_open = true;
                 }
                 let left = r.left() + 16.;
-                if !compact {
+                if !compact && show_cover {
                     cover(
                         ui,
                         icons,
@@ -902,7 +903,7 @@ impl Music {
                         accent,
                     );
                 }
-                let name_x = left + if compact { 0. } else { 68. };
+                let name_x = left + if compact || !show_cover { 0. } else { 68. };
                 let title = if self.error.is_empty() {
                     &self.info.title
                 } else {
@@ -1449,8 +1450,10 @@ impl Music {
             let paint = ui.painter().clone();
             paint.rect_filled(card, 16, panel);
             let art = Rect::from_min_size(card.min + vec2(12., 12.), vec2(80., 80.));
-            cover(ui, icons, &self.info, art, accent);
-            let x = art.right() + 16.;
+            let x = if !vlc || state.settings.vlc_window.show_cover {
+                cover(ui, icons, &self.info, art, accent);
+                art.right() + 16.
+            } else { art.left() };
             let cy = card.center().y;
             let wide = card.width() > 760.;
             let limit = if wide {
@@ -2142,7 +2145,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    music.transport(ui, &icons, &tokens, true, true);
+                    music.transport(ui, &icons, &tokens, true, true, true);
                 },
             );
             out.textures_delta.clear();

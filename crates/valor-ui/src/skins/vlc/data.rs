@@ -35,6 +35,7 @@ pub struct Preferences {
     pub show_file_in_title: bool,
     pub show_controls_in_fullscreen: bool,
     pub history: bool,
+    pub history_exclusions: String,
     pub progress: bool,
     pub top: bool,
     pub updates: bool,
@@ -68,6 +69,19 @@ pub struct Preferences {
     pub audio_downmix: String,
     pub waveform_seekbar: bool,
     pub precise_seek: bool,
+    pub input: valor_core::settings::VlcInput,
+    pub window: valor_core::settings::VlcWindow,
+    pub media_open: valor_core::settings::MediaOpenSettings,
+    pub collect_stats: bool,
+    pub cast_output: valor_core::settings::CastOutput,
+    pub log: valor_core::settings::DiagnosticSettings,
+    pub source: valor_core::settings::PlaybackSource,
+    pub capture: valor_core::settings::CaptureSettings,
+    pub framing: valor_core::settings::FramingDefaults,
+    pub video_layout: valor_core::settings::VideoLayout,
+    pub sub_folders: String,
+    pub volume_limit: u16,
+    pub sub_style: valor_core::settings::VlcSubtitleStyle,
     pub subtitle_timeline: bool,
 }
 
@@ -92,6 +106,7 @@ impl Preferences {
             show_file_in_title: s.vlc_show_file_in_title,
             show_controls_in_fullscreen: s.vlc_show_controls_in_fullscreen,
             history: s.keep_watch_history,
+            history_exclusions: s.vlc_history_exclusions.clone(),
             progress: s.save_playback_progress,
             top: s.always_on_top,
             updates: s.auto_update_enabled,
@@ -125,12 +140,37 @@ impl Preferences {
             audio_downmix: s.audio_downmix.clone(),
             waveform_seekbar: s.vlc_waveform_seekbar,
             precise_seek: s.vlc_precise_seek,
+            input: s.vlc_input.validated(),
+            window: s.vlc_window,
+            media_open: s.vlc_open,
+            collect_stats: s.vlc_collect_stats,
+            cast_output: s.vlc_cast,
+            log: s.vlc_log.clone(),
+            source: s.vlc_source.validated(),
+            capture: s.vlc_capture.clone(),
+            framing: s.vlc_framing.clone(),
+            video_layout: s.vlc_video_layout,
+            sub_folders: s.vlc_sub_folders.clone(),
+            volume_limit: s.vlc_output.normalized().max_volume,
+            sub_style: s.vlc_sub_style,
             subtitle_timeline: s.vlc_subtitle_timeline,
         }
     }
 
     pub fn apply(&self, s: &mut Settings) {
         s.vlc_precise_seek = self.precise_seek;
+        s.vlc_input = self.input.validated();
+        s.vlc_window = self.window;
+        s.vlc_open = self.media_open;
+        s.vlc_collect_stats = self.collect_stats;
+        s.vlc_cast = self.cast_output;
+        s.vlc_log.clone_from(&self.log);
+        s.vlc_source = self.source.validated();
+        s.vlc_capture.clone_from(&self.capture);
+        s.vlc_framing.clone_from(&self.framing);
+        s.vlc_video_layout = self.video_layout;
+        s.vlc_sub_folders.clone_from(&self.sub_folders);
+        s.vlc_sub_style = self.sub_style;
         s.vlc_player_accent = self.accent;
         s.vlc_appearance = self.appearance.clone();
         s.vlc_custom_controls = self.custom_controls.clone();
@@ -139,6 +179,7 @@ impl Preferences {
         s.vlc_show_file_in_title = self.show_file_in_title;
         s.vlc_show_controls_in_fullscreen = self.show_controls_in_fullscreen;
         s.keep_watch_history = self.history;
+        s.vlc_history_exclusions.clone_from(&self.history_exclusions);
         s.save_playback_progress = self.progress;
         s.always_on_top = self.top;
         s.auto_update_enabled = self.updates;
@@ -173,4 +214,22 @@ impl Preferences {
         s.vlc_waveform_seekbar = self.waveform_seekbar;
         s.vlc_subtitle_timeline = self.subtitle_timeline;
     }
+}
+
+#[test]
+fn vlc_diagnostic_preferences_roundtrip() {
+    let mut s = Settings::default();
+    let mut prefs = Preferences::read(&s);
+    assert!(!prefs.log.save_log && !prefs.log.write_syslog);
+    prefs.log.log_details_idx = 3;
+    prefs.log.log_format_idx = 1;
+    prefs.log.developer_mode = true;
+    prefs.log.syslog_identity = "Valor-Player".into();
+    prefs.history_exclusions = "Private; *.demo".into();
+    prefs.apply(&mut s);
+    let restored = Preferences::read(&s);
+    assert_eq!(restored.log, prefs.log);
+    assert_eq!(restored.history_exclusions, prefs.history_exclusions);
+    assert_eq!(restored.log.identity(), "Valor-Player");
+    assert_eq!(restored.stats_overlay, Settings::default().stats_overlay);
 }

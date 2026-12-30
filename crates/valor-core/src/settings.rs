@@ -88,9 +88,52 @@ impl Default for VideoEffectsSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlaybackAudio {
+    pub normalize: bool,
+    pub target_db: f32,
+    pub night: bool,
+    pub replay_gain: u8,
+    pub replay_preamp: f32,
+    pub equalizer: bool,
+    pub two_pass: bool,
+    pub surround: bool,
+    pub pitch: f32,
+    pub chorus: bool,
+    pub karaoke: bool,
+    pub resampling: u8,
+    pub passthrough: bool,
+}
+
+impl Default for PlaybackAudio {
+    fn default() -> Self {
+        Self {
+            normalize: false, target_db: -18., night: false, replay_gain: 0,
+            replay_preamp: 0., equalizer: true, two_pass: false, surround: false,
+            pitch: 0., chorus: false, karaoke: false, resampling: 0, passthrough: false,
+        }
+    }
+}
+
+impl PlaybackAudio {
+    pub fn validated(mut self) -> Self {
+        let finite = |value: f32, low, high, fallback| {
+            if value.is_finite() { value.clamp(low, high) } else { fallback }
+        };
+        self.target_db = finite(self.target_db, -40., -6., -18.);
+        self.pitch = finite(self.pitch, -12., 12., 0.);
+        self.replay_preamp = finite(self.replay_preamp, -15., 15., 0.);
+        if self.replay_gain > 2 { self.replay_gain = 0; }
+        if self.resampling > 2 { self.resampling = 0; }
+        self
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AudioEffectsSettings {
+    pub playback: PlaybackAudio,
     pub preamp_db: f32,
     pub compressor_enabled: bool,
     pub compressor_rms: bool,
@@ -116,6 +159,7 @@ pub struct AudioEffectsSettings {
 impl Default for AudioEffectsSettings {
     fn default() -> Self {
         Self {
+            playback: PlaybackAudio::default(),
             preamp_db: 0.0,
             compressor_enabled: false,
             compressor_rms: true,
@@ -171,6 +215,8 @@ fn default_library_view_mode() -> String {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CastPreferences {
+    #[serde(skip)]
+    pub output: Option<CastOutput>,
     pub max_height: u32,
     /// Optional explicit upscale target (0 = never upscale server-side;
     /// receiver/TV scaling is preferred). Capped at 2× source in planner.
@@ -188,9 +234,28 @@ pub struct CastPreferences {
     pub start_subtitle: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CastOutput {
+    pub discover: bool,
+    pub quality: u8,
+    pub play_locally: bool,
+    pub audio: bool,
+    pub video: bool,
+    pub preset: u8,
+    pub tuning: u8,
+}
+
+impl Default for CastOutput {
+    fn default() -> Self {
+        Self { discover: true, quality: 0, play_locally: true, audio: true, video: true, preset: 0, tuning: 0 }
+    }
+}
+
 impl Default for CastPreferences {
     fn default() -> Self {
         Self {
+            output: None,
             max_height: 720,
             upscale_height: 0,
             max_bitrate_mbps: 0,
@@ -563,9 +628,370 @@ pub struct PictureSettings {
     pub hdr_boost: i32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VlcInput {
+    pub jumps: [u32; 3],
+    pub ignore_click: bool,
+    pub double_pause: bool,
+    pub wheel_seek: bool,
+    pub horizontal_volume: bool,
+    pub reverse: bool,
+    pub volume_step: u8,
+    pub hide_mode: u8,
+    pub hide_ms: u16,
+}
+
+impl Default for VlcInput {
+    fn default() -> Self {
+        Self {
+            jumps: [3, 60, 300], ignore_click: false, double_pause: false,
+            wheel_seek: false, horizontal_volume: false, reverse: false,
+            volume_step: 5, hide_mode: 0, hide_ms: 2000,
+        }
+    }
+}
+
+impl VlcInput {
+    pub fn validated(mut self) -> Self {
+        self.jumps = self.jumps.map(|n| n.clamp(1, 3600));
+        self.volume_step = self.volume_step.clamp(1, 100);
+        self.hide_mode = self.hide_mode.min(2);
+        self.hide_ms = self.hide_ms.min(10000);
+        self
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VlcOutput {
+    pub shuffle: bool,
+    pub stop_after_each: bool,
+    pub fullscreen: bool,
+    pub inhibit_sleep: bool,
+    pub audio: bool,
+    pub video: bool,
+    pub max_volume: u16,
+    pub startup_volume: Option<u16>,
+}
+
+impl Default for VlcOutput {
+    fn default() -> Self {
+        Self {
+            shuffle: false, stop_after_each: false, fullscreen: false,
+            inhibit_sleep: true, audio: true, video: true,
+            max_volume: 200, startup_volume: None,
+        }
+    }
+}
+
+impl VlcOutput {
+    pub fn normalized(mut self) -> Self {
+        self.max_volume = self.max_volume.clamp(100, 200);
+        self.startup_volume = self.startup_volume.map(|v| v.min(self.max_volume));
+        self
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VlcSubtitleStyle {
+    pub bold: bool,
+    pub opacity: u8,
+    pub outline: u8,
+    pub outline_rgb: [u8; 3],
+    pub shadow: bool,
+    pub shadow_rgb: [u8; 3],
+    pub distance: u8,
+    pub background_rgb: [u8; 3],
+    pub background_opacity: u8,
+    pub position: u8,
+    pub pixels: bool,
+    pub strip_ass: bool,
+    pub utf8: bool,
+}
+
+impl Default for VlcSubtitleStyle {
+    fn default() -> Self {
+        Self {
+            bold: false, opacity: 100, outline: 1, outline_rgb: [0; 3],
+            shadow: false, shadow_rgb: [0; 3], distance: 0,
+            background_rgb: [0; 3], background_opacity: 67,
+            position: 0, pixels: false, strip_ass: true, utf8: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VlcWindow {
+    pub playlist_tree: bool,
+    pub show_cover: bool,
+    pub opacity: u8,
+    pub primary_fullscreen: bool,
+    pub fit_video: bool,
+    pub remember_geometry: bool,
+    pub geometry: Option<[i32; 4]>,
+    pub decorations: bool,
+    pub tray: bool,
+    pub start_in_tray: bool,
+    pub pause_minimized: bool,
+    pub focus_mode: u8,
+    pub controls_opacity: u8,
+    pub sensitivity: u8,
+}
+
+impl Default for VlcWindow {
+    fn default() -> Self {
+        Self { fit_video: false, remember_geometry: true, geometry: None,
+            opacity: 100, primary_fullscreen: false,
+            playlist_tree: false, show_cover: true,
+            decorations: cfg!(target_os = "macos"),
+            tray: false, start_in_tray: false, pause_minimized: false,
+            focus_mode: 2, controls_opacity: 100, sensitivity: 1 }
+    }
+}
+
+#[test]
+fn window_geometry_preferences_roundtrip() {
+    let mut prefs: VlcWindow = toml::from_str("tray = true").unwrap();
+    assert!(prefs.remember_geometry && prefs.tray && !prefs.fit_video);
+    assert_eq!(prefs.geometry, None);
+    prefs.geometry = Some([55, 80, 1024, 720]);
+    prefs.fit_video = true;
+    prefs.decorations = !prefs.decorations;
+    assert_eq!(toml::from_str::<VlcWindow>(&toml::to_string(&prefs).unwrap()).unwrap(), prefs);
+}
+
+/// Media-open defaults. Read-ahead percentages scale time, never the RAM budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlaybackSource {
+    pub linked_mkv: bool,
+    pub postprocess: bool,
+    pub clock_sync: u8,
+    pub clock_average: u16,
+    pub threads: u8,
+    pub skip_loop: u8,
+    pub drop_frames: bool,
+    pub buffering: u8,
+    pub read_ahead: [u8; 4],
+    pub load_subtitles: bool,
+    pub subtitle_match: u8,
+}
+
+impl Default for PlaybackSource {
+    fn default() -> Self {
+        Self {
+            linked_mkv: true, postprocess: false, clock_sync: 0, clock_average: 40,
+            threads: 0, skip_loop: 0, drop_frames: true, buffering: 0,
+            read_ahead: [30, 30, 50, 30], load_subtitles: true, subtitle_match: 3,
+        }
+    }
+}
+
+impl PlaybackSource {
+    /// Accept up to eight sibling directories, separated by semicolons.
+    /// Never interpret media metadata as a path or expand shell syntax.
+    pub fn subtitle_folders(input: &str) -> Option<Vec<&str>> {
+        if input.len() > 2048 { return None; }
+        let mut folders = Vec::new();
+        for name in input.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+            if name.len() > 255 || name.starts_with('.') || name.contains(['/', '\\', ':', ',', '~'])
+                || name.chars().any(char::is_control) || folders.len() >= 8 {
+                return None;
+            }
+            if !folders.contains(&name) { folders.push(name); }
+        }
+        Some(folders)
+    }
+
+    pub fn validated(mut self) -> Self {
+        self.threads = self.threads.min(64);
+        if self.clock_sync > 2 { self.clock_sync = 0; }
+        self.clock_average = self.clock_average.min(1000);
+        self.read_ahead = self.read_ahead.map(|v| v.min(100));
+        if self.skip_loop > 2 { self.skip_loop = 0; }
+        if self.buffering > 2 { self.buffering = 0; }
+        if self.subtitle_match > 4 { self.subtitle_match = 0; }
+        self
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VideoLayout {
+    pub deinterlace: u8,
+    pub position: u8,
+    pub zoom_mode: u8,
+    pub pixel_ratio: [u16; 2],
+}
+
+impl Default for VideoLayout {
+    fn default() -> Self {
+        Self { deinterlace: 2, position: 0, zoom_mode: 0, pixel_ratio: [1, 1] }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MediaOpenSettings {
+    pub single_window: bool,
+    pub apply_from_fm: bool,
+    pub current_only: bool,
+    pub show_hidden: bool,
+    pub enqueue: bool,
+}
+
+impl Default for MediaOpenSettings {
+    fn default() -> Self {
+        Self { single_window: true, apply_from_fm: true, current_only: false, show_hidden: false, enqueue: false }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiagnosticSettings {
+    pub developer_mode: bool,
+    pub save_log: bool,
+    pub log_file: String,
+    pub log_details_idx: usize,
+    pub show_minor_warnings: bool,
+    pub log_format_idx: usize,
+    pub write_syslog: bool,
+    pub syslog_debug: bool,
+    pub syslog_identity: String,
+    pub syslog_facility_idx: usize,
+}
+
+impl DiagnosticSettings {
+    pub fn identity(&self) -> &str {
+        let tag = self.syslog_identity.trim();
+        if !tag.is_empty() && tag.len() <= 32 && tag.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b)) {
+            tag
+        } else {
+            "Valor"
+        }
+    }
+}
+
+impl VideoLayout {
+    pub fn parse_ratio(text: &str) -> Option<[u16; 2]> {
+        let (w, h) = text.trim().split_once(':')?;
+        let pair = [w.trim().parse::<u16>().ok()?, h.trim().parse::<u16>().ok()?];
+        let ratio = f64::from(pair[0]) / f64::from(pair[1]);
+        (0.03125..=32.).contains(&ratio).then_some(pair)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlaybackDefaults {
+    pub resume_mode: u8,
+    pub quality: u8,
+    pub audio: Option<i16>,
+    pub subtitle: Option<i16>,
+}
+
+impl PlaybackDefaults {
+    pub fn resume(self, seconds: f64, ask: impl FnOnce() -> bool) -> f64 {
+        if !seconds.is_finite() || seconds <= 0. { return 0.; }
+        match self.resume_mode {
+            0 => seconds,
+            1 if ask() => seconds,
+            _ => 0.,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FramingDefaults {
+    pub custom_aspect: String,
+    pub custom_crop: String,
+    pub aspect: String,
+    pub crop: String,
+}
+
+impl FramingDefaults {
+    pub const STANDARD: [&'static str; 6] = ["auto", "16:9", "4:3", "21:9", "1:1", "2.39:1"];
+
+    pub fn ratio(value: &str) -> Option<f64> {
+        if value.len() > 24 { return None; }
+        let (left, right) = value.split_once(':')?;
+        let part = |s: &str| {
+            if !s.bytes().all(|b| b.is_ascii_digit() || b == b'.') { return None; }
+            s.parse::<f64>().ok().filter(|v| *v > 0. && *v <= 65535.)
+        };
+        let result = part(left)? / part(right)?;
+        (0.03125..=32.).contains(&result).then_some(result)
+    }
+
+    pub fn choices(custom: &str) -> Option<Vec<&str>> {
+        if custom.len() > 512 { return None; }
+        let mut items = Self::STANDARD.to_vec();
+        for ratio in custom.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            Self::ratio(ratio)?;
+            if !items.contains(&ratio) { items.push(ratio); }
+            if items.len() > Self::STANDARD.len() + 16 { return None; }
+        }
+        Some(items)
+    }
+
+    pub fn list(&self, crop: bool) -> Vec<&str> {
+        Self::choices(if crop { &self.custom_crop } else { &self.custom_aspect })
+            .unwrap_or_else(|| Self::STANDARD.to_vec())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CaptureSettings {
+    pub folder: String,
+    pub recording_folder: String,
+    pub prefix: String,
+    pub format: u8,
+    pub original: bool,
+    pub sequential: bool,
+    pub preview: bool,
+}
+
+impl Default for CaptureSettings {
+    fn default() -> Self {
+        Self {
+            folder: String::new(), recording_folder: String::new(),
+            prefix: "Snapshot".into(), format: 0, original: true,
+            sequential: true, preview: true,
+        }
+    }
+}
+
+impl CaptureSettings {
+    pub fn valid_prefix(&self) -> bool {
+        let prefix = self.prefix.trim();
+        !prefix.is_empty() && prefix.len() <= 120 && !prefix.starts_with('.')
+            && !prefix.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
+            && !prefix.chars().any(char::is_control)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub vlc_defaults: PlaybackDefaults,
+    pub vlc_cast: CastOutput,
+    pub vlc_framing: FramingDefaults,
+    pub vlc_video_layout: VideoLayout,
+    pub vlc_capture: CaptureSettings,
+    pub vlc_sub_folders: String,
+    pub vlc_source: PlaybackSource,
+    pub vlc_window: VlcWindow,
+    pub vlc_open: MediaOpenSettings,
+    pub vlc_collect_stats: bool,
+    pub vlc_log: DiagnosticSettings,
+    pub vlc_sub_style: VlcSubtitleStyle,
+    pub vlc_output: VlcOutput,
+    pub vlc_input: VlcInput,
     pub player_picture: PictureSettings,
     pub playback_speed: f64,
     pub network_cache: NetworkCache,
@@ -614,6 +1040,7 @@ pub struct Settings {
     pub glass_blur_enabled: bool,
     pub pause_info_card: bool,
     pub keep_watch_history: bool,
+    pub vlc_history_exclusions: String,
     pub save_playback_progress: bool,
     pub subtitles_overlay: bool,
     pub stats_overlay: bool,
@@ -738,6 +1165,20 @@ impl Default for Settings {
             player_video_effects: VideoEffectsSettings::default(),
             vlc_waveform_seekbar: true,
             vlc_precise_seek: true,
+            vlc_input: VlcInput::default(),
+            vlc_output: VlcOutput::default(),
+            vlc_source: PlaybackSource::default(),
+            vlc_capture: CaptureSettings::default(),
+            vlc_framing: FramingDefaults::default(),
+            vlc_defaults: PlaybackDefaults::default(),
+            vlc_cast: Default::default(),
+            vlc_video_layout: VideoLayout::default(),
+            vlc_sub_folders: String::new(),
+            vlc_window: VlcWindow::default(),
+            vlc_open: Default::default(),
+            vlc_collect_stats: true,
+            vlc_log: Default::default(),
+            vlc_sub_style: VlcSubtitleStyle::default(),
             vlc_sub_delay: 0.,
             vlc_sidebar_collapsed: false,
             vlc_subtitle_timeline: true,
@@ -761,6 +1202,7 @@ impl Default for Settings {
             glass_blur_enabled: true,
             pause_info_card: true,
             keep_watch_history: true,
+            vlc_history_exclusions: String::new(),
             save_playback_progress: true,
             subtitles_overlay: true,
             stats_overlay: false,
@@ -831,6 +1273,23 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub fn discover_cast(&self) -> bool {
+        self.skin_id != "vlc" || self.vlc_cast.discover
+    }
+
+    pub fn cast_preferences(&self) -> CastPreferences {
+        let mut prefs = self.cast.clone();
+        if self.skin_id == "vlc" {
+            prefs.output = Some(self.vlc_cast);
+            let ceiling = match self.vlc_cast.quality { 1 => 1080, 2 => 720, _ => return prefs };
+            prefs.max_height = if prefs.max_height == 0 { ceiling } else { prefs.max_height.min(ceiling) };
+            prefs.upscale_height = prefs.upscale_height.min(prefs.max_height);
+            let rate = if ceiling == 1080 { 8 } else { 4 };
+            prefs.max_bitrate_mbps = if prefs.max_bitrate_mbps == 0 { rate } else { prefs.max_bitrate_mbps.min(rate) };
+        }
+        prefs
+    }
+
     pub fn config_path() -> Result<PathBuf, SettingsError> {
         let proj = ProjectDirs::from("com", "valor", "Valor").ok_or(SettingsError::NoConfigDir)?;
         let config_dir = proj.config_dir();

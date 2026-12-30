@@ -607,7 +607,7 @@ const SEARCH_TERMS: [&str; 9] = [
     "Cast to device and media server|Resolution height|Bitrate|Encoder transcoding|HDR conversion|Force stereo|Normalize volume|Stream or burn subtitles",
     "Watched folders add remove open|Folder Scans rescan|Exclude folders restore exclusions",
     "TMDB|OMDb|Trakt scrobble ratings|Discord|OpenSubtitles hash auto download|IntroDB|TheIntroDB|Player lyrics|Check connections",
-    "Start in compact mode|Show the file name in the title bar|Show controls in fullscreen|Reduce motion|Appearance theme skin import reset|Accent color colour picker|Text size|Watch history privacy|Playback progress|About Valor version updates|What’s new release notes|Replay tour|Quit Valor|Default apps",
+    "Start in compact mode|Show the file name in the title bar|Show controls in fullscreen|Reduce motion|Appearance theme skin import reset|Accent color colour picker|Text size|Clear watch history|Keep watch history privacy|Playback progress|About Valor version updates|What’s new release notes|Replay tour|Quit Valor|Default apps",
     "Local network discovery firewall|Scan devices casting|Launch at login startup sign in|Run in background|Files watched folders removable drives",
 ];
 

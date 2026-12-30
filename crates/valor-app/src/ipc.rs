@@ -77,6 +77,13 @@ pub fn validate_and_canonicalize_path<P: AsRef<Path>>(raw_path: P) -> Result<Pat
 }
 
 fn decode_file_uri_arg(arg: &str) -> String {
+    #[cfg(unix)]
+    if let Some(rest) = arg.strip_prefix("file:///") {
+        if rest.as_bytes().get(1) != Some(&b':') {
+            return url::Url::parse(arg).ok().and_then(|url| url.to_file_path().ok())
+                .map(|path| path.to_string_lossy().into_owned()).unwrap_or_default();
+        }
+    }
     let raw = if let Some(rest) = arg.strip_prefix("file:///") {
         rest
     } else if let Some(rest) = arg.strip_prefix("file://") {
@@ -301,7 +308,7 @@ pub enum IpcMessage {
 
 pub fn dispatch_ipc_payload(text: &str, tx: &Sender<IpcMessage>) {
     let Some(raw_paths) = decode_ipc_payload(text) else {
-        warn!("IPC received undecodable payload: {:?}", &text[..text.len().min(120)]);
+        warn!(bytes = text.len(), "IPC received undecodable payload");
         return;
     };
     if raw_paths.is_empty() {
@@ -312,10 +319,9 @@ pub fn dispatch_ipc_payload(text: &str, tx: &Sender<IpcMessage>) {
     for raw in raw_paths {
         match validate_and_canonicalize_path(&raw) {
             Ok(canon) => {
-                info!("IPC received valid path: {:?}", canon);
                 opened.push(canon);
             }
-            Err(e) => warn!("IPC rejected invalid path {:?}: {}", raw, e),
+            Err(_) => warn!("IPC rejected invalid media path"),
         }
     }
     // Even if every path was rejected, the user double-clicked something:
@@ -361,10 +367,12 @@ fn install_finder_open(sender: Sender<IpcMessage>) {
     }
 }
 
-pub fn start_single_instance_ipc_server() -> Receiver<IpcMessage> {
+pub fn start_instance_ipc(shared: bool) -> Receiver<IpcMessage> {
     let (tx, rx) = channel();
     #[cfg(target_os = "macos")]
     install_finder_open(tx.clone());
+    // Independent windows must never unlink or replace the primary socket.
+    if !shared { return rx; }
 
     #[cfg(windows)]
     {
@@ -861,6 +869,8 @@ mod tests {
 
     #[test]
     fn test_decode_file_uri_arg_decodes_spaces_and_symbols() {
+        #[cfg(unix)]
+        assert_eq!(decode_file_uri_arg("file:///tmp/My%20Movie.mkv"), "/tmp/My Movie.mkv");
         assert_eq!(
             decode_file_uri_arg("file:///C:/Movies/My%20Video%20%5B4K%5D.mkv"),
             "C:/Movies/My Video [4K].mkv"
@@ -869,6 +879,13 @@ mod tests {
             decode_file_uri_arg("D:\\Videos\\clip.mp4"),
             "D:\\Videos\\clip.mp4"
         );
+    }
+
+    #[test]
+    fn vlc_invalid_ipc_unicode_is_rejected() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        dispatch_ipc_payload(&format!("{}é", "x".repeat(119)), &tx);
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

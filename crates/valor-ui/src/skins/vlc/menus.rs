@@ -623,7 +623,8 @@ pub(super) fn menu(
             for kind in ["Aspect ratio", "Crop"] {
                 components::submenu(ui, kind, |ui| {
                     ui.set_min_width(120.);
-                    for ratio in ["auto", "16:9", "4:3", "21:9", "1:1"] {
+                    let framing = c.ui_state().vlc_preferences.framing.clone();
+                    for ratio in framing.list(kind == "Crop") {
                         if item(ui, ratio) {
                             if kind == "Crop" {
                                 c.ui_state_mut().view_crop = ratio.into();
@@ -631,6 +632,7 @@ pub(super) fn menu(
                                     token,
                                     crop: ratio.into(),
                                 });
+                                view(c);
                             } else {
                                 c.ui_state_mut().view_aspect = ratio.into();
                                 view(c);
@@ -761,13 +763,17 @@ fn media_information(ui: &mut Ui, c: &mut PlayerController<'_>, pal: &VlcPalette
         ui.label(RichText::new(title).font(fonts::inter_medium(15.)).color(pal.text_primary));
     };
     let row = |ui: &mut Ui, key: &str, value: &str| {
-        ui.horizontal_top(|ui| {
-            ui.add_sized([ui.available_width().min(144.), 20.],
-                egui::Label::new(RichText::new(key).color(pal.text_muted)).halign(egui::Align::Min));
-            ui.add(egui::Label::new(RichText::new(value).color(pal.text_primary)).wrap());
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() * 0.4).min(144.);
+            ui.allocate_ui_with_layout(vec2(width, 20.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(egui::Label::new(RichText::new(key).font(fonts::inter_regular(14.)).color(pal.text_secondary)).truncate());
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add(egui::Label::new(RichText::new(value).font(fonts::inter_regular(14.)).color(pal.text_primary)).wrap());
+            });
         });
     };
-    heading(ui, if remote { "Stream Stats" } else { "Media information" });
+    ui.label(RichText::new(if remote { "Stream Stats" } else { "Media information" }).font(fonts::inter_medium(20.)).color(pal.text_primary));
     ui.separator();
     let mut download = false;
     egui::ScrollArea::vertical().id_salt(("vlc_media_info",snap.token))
@@ -819,6 +825,14 @@ fn media_information(ui: &mut Ui, c: &mut PlayerController<'_>, pal: &VlcPalette
                 if !player.download_message.is_empty() { ui.label(&player.download_message); }
             }
             ui.add_space(6.);
+            if let Some(stats) = snap.diagnostics.filter(|_| player.vlc_preferences.collect_stats) {
+                heading(ui, "Playback statistics");
+                if let Some(n) = stats.dropped { row(ui, "Decoder drops", &n.to_string()); }
+                if let Some(n) = stats.video_bps { row(ui, "Video bitrate", &format!("{:.1} Mb/s", n / 1e6)); }
+                if let Some(n) = stats.audio_bps { row(ui, "Audio bitrate", &format!("{:.0} kb/s", n / 1e3)); }
+                if let Some(n) = stats.cache_secs { row(ui, "Decoder buffer", &format!("{n:.1}s")); }
+                ui.add_space(6.);
+            }
             heading(ui, "Media tracks");
             if snap.video_width > 0 {
                 row(ui, "Video", &format!("{} × {} · {:.2} fps", snap.video_width, snap.video_height, snap.video_fps));
@@ -884,7 +898,7 @@ pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut V
         Dialog::Customize => 1048_f32,
         Dialog::Help | Dialog::Welcome => 760_f32,
         Dialog::Network | Dialog::NewPlaylist => 640_f32,
-        Dialog::Info => 520_f32,
+        Dialog::Info => 420_f32,
         _ => 420_f32,
     }
     .min(ctx.content_rect().width() - 40.);
@@ -904,7 +918,11 @@ pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut V
             .inner_margin(20)
             .corner_radius(12)
     });
-    let modal = if dialog == Dialog::Customize {
+    let modal = if dialog == Dialog::Info {
+        modal.area(egui::Area::new(Id::unique("vlc_stats_window")).kind(egui::UiKind::Modal)
+            .order(Order::Foreground).pivot(Align2::CENTER_CENTER).default_pos(ctx.content_rect().center())
+            .movable(true).constrain(true).fade_in(false))
+    } else if dialog == Dialog::Customize {
         modal.area(egui::Modal::default_area(Id::unique("vlc_dialog"))
             .anchor(Align2::CENTER_CENTER, vec2(0., -23.)))
     } else {
@@ -950,7 +968,7 @@ pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut V
                 };
                 global.show_confirm_dialogs = prefs.confirm;
                 global.check_updates_auto = prefs.updates;
-                global.developer_mode = prefs.stats_overlay;
+
                 // Interface
                 all.interface.always_on_top = prefs.top;
                 all.interface.show_file_in_title = prefs.show_file_in_title;
@@ -960,19 +978,19 @@ pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut V
                 all.privacy.save_recent = prefs.history;
                 all.privacy.remember_pos = prefs.progress;
                 all.privacy.fetch_metadata = prefs.metadata;
-                all.privacy.submit_lastfm = prefs.trakt;
                 // Controls
                 all.controls.skip_short = prefs.skip.to_string();
                 // Playback
                 all.playback.autoplay_on_open = prefs.autoplay;
                 all.playback.show_thumb_scrub = prefs.preview;
-                all.playback.default_audio_track = prefs.language.clone();
-                all.playback.default_sub_track = prefs.sub_language.clone();
+                all.audio.audio_delay = c.ui_state().audio_delay_secs.to_string();
                 // Subtitles
                 all.subtitles.enable_subs = prefs.subtitles;
                 all.subtitles.font = prefs.sub_font.clone();
                 ctx.data_mut(|d| d.insert_temp(synced_id, true));
             }
+            global.collect_stats = c.ui_state().vlc_preferences.collect_stats;
+            global.log.clone_from(&c.ui_state().vlc_preferences.log);
             let query = global.search.trim().to_lowercase();
             // Header band (matching SettingsDialog.qml bgB2 header)
             let (hdr, _) = ui.allocate_exact_size(vec2(width, 60.), Sense::hover());
@@ -1010,7 +1028,30 @@ pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut V
 
             let total_h = (ctx.content_rect().height() - 168.).clamp(420., 620.);
             let body_h = total_h;
-            let mut changed_global = false;
+            let st = c.ui_state();
+            let mut picture = valor_core::settings::PictureSettings {
+                lighting: st.picture_lighting, contrast: st.picture_contrast,
+                shadows: st.picture_shadows,
+                hue: st.picture_hue, vibrance: st.picture_vibrance, ..Default::default()
+            };
+            let mut effects = st.audio_effects.clone();
+            all.seed_effects(&effects, &picture);
+            all.playback.seek_precisely = st.vlc_preferences.precise_seek;
+            all.seed_input(st.vlc_preferences.input);
+            all.seed_source(st.vlc_preferences.source);
+            all.seed_capture(&st.vlc_preferences.capture);
+            all.video.seed_layout(st.vlc_preferences.video_layout);
+            all.subtitles.seed_folders(&st.vlc_preferences.sub_folders);
+            all.interface.seed_window(st.vlc_preferences.window);
+            all.library.open = st.vlc_preferences.media_open;
+            all.recording.seed_cast(st.vlc_preferences.cast_output);
+            all.privacy.exclude_pattern.clone_from(&st.vlc_preferences.history_exclusions);
+            all.subtitles.delay_secs = st.sub_delay_secs;
+            all.subtitles.seed_style(st.vlc_preferences.sub_style, &st.vlc_preferences.sub_backdrop);
+            all.video.seed_ratios(&st.vlc_preferences.framing, &st.view_aspect, &st.view_crop);
+            let (crop, aspect) = (all.video.crop_idx, all.video.aspect_idx);
+            let delay = all.audio.audio_delay.clone();
+            let skip = all.controls.skip_short.clone();
             ui.allocate_ui_with_layout(
                 vec2(width, body_h),
                 egui::Layout::left_to_right(egui::Align::Min),
@@ -1089,8 +1130,20 @@ pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut V
                                                         || p.title().to_lowercase().contains(&query)
                                                 })
                                                 .collect();
-                                            if matches.is_empty() {
-                                                ui.label(RichText::new("No matching settings pages.").color(tk.fg_a3));
+                                            let rows: Vec<_> = super::catalog::ROWS.iter().filter_map(|&( _, page, label, key)| {
+                                                let p = page?;
+                                                super::catalog::matches(&query, p.title(), label, key).then_some((p, label))
+                                            }).collect();
+                                            if matches.is_empty() && rows.is_empty() {
+                                                ui.label(RichText::new("No matching settings.").color(tk.fg_a3));
+                                            }
+                                            for (p, label) in rows {
+                                                if components::button(ui, &tk, ui.available_width().min(360.), Some(p.icon()), label, false).clicked() {
+                                                    active = p;
+                                                    super::catalog::jump(ui, label);
+                                                    global.search.clear();
+                                                }
+                                                ui.add_space(6.);
                                             }
                                             for p in matches {
                                                 if components::button(ui, &tk, ui.available_width().min(360.), Some(p.icon()), p.title(), false).clicked() {
@@ -1100,7 +1153,7 @@ pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut V
                                                 ui.add_space(6.);
                                             }
                                         } else {
-                                            changed_global = settings::render_settings_page(
+                                            settings::render_settings_page(
                                                 ui,
                                                 &tk,
                                                 active,
@@ -1115,47 +1168,76 @@ pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut V
                     },
                 );
             });
-            // Persist real Global + Player preferences whenever any mapped control changes
-            if changed_global {
-                let mut prefs = c.ui_state().vlc_preferences.clone();
-                // General
-                prefs.appearance = match global.theme_idx {
-                    1 => "light",
-                    2 => "system",
-                    _ => "dark",
+            let token = c.snapshot().token;
+            all.save_effects(&mut effects, &mut picture);
+            if effects != c.ui_state().audio_effects {
+                c.ui_state_mut().audio_effects = effects.clone();
+                c.raw_command(Cmd::SetAudioEffects { token, effects });
+            }
+            if picture.enabled {
+                let st = c.ui_state_mut();
+                st.picture_enabled = true;
+                st.picture_lighting = picture.lighting;
+                st.picture_shadows = picture.shadows;
+                st.picture_contrast = picture.contrast;
+                st.picture_hue = picture.hue;
+                st.picture_vibrance = picture.vibrance;
+                c.raw_command(c.ui_state().picture_controls_command(c.snapshot(), true));
+            }
+            if crop != all.video.crop_idx {
+                let crop = all.video.ratio(true);
+                c.ui_state_mut().view_crop = crop.clone();
+                c.raw_command(Cmd::SetCrop { token, crop });
+                view(c);
+            }
+            if aspect != all.video.aspect_idx {
+                c.ui_state_mut().view_aspect = all.video.ratio(false);
+                view(c);
+            }
+            if all.subtitles.delay_secs != c.ui_state().sub_delay_secs {
+                let secs = all.subtitles.delay_secs.clamp(-5., 5.);
+                c.ui_state_mut().sub_delay_secs = secs;
+                c.raw_command(Cmd::SetSubDelay { token, secs });
+            }
+            let mut prefs = c.ui_state().vlc_preferences.clone();
+            if delay != all.audio.audio_delay {
+                if let Some(secs) = all.audio.audio_delay.trim().parse::<f64>().ok().filter(|n| (-10. ..=10.).contains(n)) {
+                    prefs.audio_delay = secs;
+                    c.ui_state_mut().audio_delay_secs = secs;
+                    c.raw_command(Cmd::SetAudioDelay { token, secs });
                 }
-                .into();
-                prefs.confirm = global.show_confirm_dialogs;
-                prefs.updates = global.check_updates_auto;
-                prefs.stats_overlay = global.developer_mode;
-                // Interface
-                prefs.top = all.interface.always_on_top;
-                prefs.show_file_in_title = all.interface.show_file_in_title;
-                prefs.start_compact = all.interface.start_compact;
-                prefs.show_controls_in_fullscreen = all.interface.show_controls_fullscreen;
-                // Privacy
-                prefs.history = all.privacy.save_recent;
-                prefs.progress = all.privacy.remember_pos;
-                prefs.metadata = all.privacy.fetch_metadata;
-                prefs.trakt = all.privacy.submit_lastfm;
-                // Controls
-                if let Ok(secs) = all.controls.skip_short.trim().parse::<u32>() {
-                    if secs > 0 {
-                        prefs.skip = secs;
-                    }
+            }
+            prefs.precise_seek = all.playback.seek_precisely;
+            if active == settings::SettingsPage::Subtitles {
+                all.subtitles.save_style(&mut prefs.sub_style, &mut prefs.sub_backdrop);
+            }
+            all.save_input(&mut prefs.input);
+            all.save_source(&mut prefs.source);
+            all.save_capture(&mut prefs.capture);
+            all.video.save_ratios(&mut prefs.framing, false);
+            let old_zoom = prefs.video_layout.zoom_mode;
+            all.video.save_layout(&mut prefs.video_layout);
+            if old_zoom != prefs.video_layout.zoom_mode {
+                c.ui_state_mut().view_zoom = 0.;
+                c.ui_state_mut().view_panscan = if prefs.video_layout.zoom_mode == 1 { 1. } else { 0. };
+                view(c);
+            }
+            all.subtitles.save_folders(&mut prefs.sub_folders);
+            all.interface.save_window(&mut prefs.window);
+            prefs.media_open = all.library.open;
+            all.recording.save_cast(&mut prefs.cast_output);
+            prefs.history_exclusions.clone_from(&all.privacy.exclude_pattern);
+            prefs.collect_stats = global.collect_stats;
+            prefs.log.clone_from(&global.log);
+            if all.controls.reset_shortcuts { prefs.shortcuts.clear(); }
+            if skip != all.controls.skip_short {
+                if let Ok(secs @ 1..=3600) = all.controls.skip_short.trim().trim_end_matches('s').trim().parse::<u32>() {
+                    prefs.skip = secs;
                 }
-                // Playback
-                prefs.autoplay = all.playback.autoplay_on_open;
-                prefs.preview = all.playback.show_thumb_scrub;
-                prefs.language = all.playback.default_audio_track.clone();
-                prefs.sub_language = all.playback.default_sub_track.clone();
-                // Subtitles
-                prefs.subtitles = all.subtitles.enable_subs;
-                prefs.sub_font = all.subtitles.font.clone();
-                if prefs != c.ui_state().vlc_preferences {
-                    c.ui_state_mut().vlc_preferences = prefs.clone();
-                    c.action_mut().vlc_settings = Some(prefs);
-                }
+            }
+            if prefs != c.ui_state().vlc_preferences {
+                c.ui_state_mut().vlc_preferences = prefs.clone();
+                c.action_mut().vlc_settings = Some(prefs);
             }
             // Footer bar
             let (ftr, _) = ui.allocate_exact_size(vec2(width, 52.), Sense::hover());

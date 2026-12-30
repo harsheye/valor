@@ -588,7 +588,19 @@ impl CastRuntime {
         }
 
         self.generation += 1;
-        let session_id = format!("s{}", self.generation);
+        let session_id = uuid::Uuid::new_v4().simple().to_string();
+        let output = self.active_prefs.output.unwrap_or_default();
+        if let Some(st) = &self.server_state {
+            *st.write() = Default::default();
+        }
+        if !output.audio && !output.video {
+            self.set_error("Choose audio or video before casting.");
+            return;
+        }
+        if !output.video && probe.audio_tracks.is_empty() {
+            self.set_error("This source has no audio to cast.");
+            return;
+        }
         let caps = crate::transcode::encoders_for(&self.active_prefs);
         let mut plan = plan_cast_route(
             &probe,
@@ -608,7 +620,7 @@ impl CastRuntime {
             plan.reason = "Relaying stream via HLS".into();
         }
 
-        let sub_spec = if !plan.burn_subtitles {
+        let sub_spec = if output.video && !plan.burn_subtitles {
             self.active_sub_idx
                 .and_then(|idx| probe.subtitle_tracks.get(idx))
                 .map(|sub| {
@@ -631,7 +643,7 @@ impl CastRuntime {
             } else {
                 "vtt"
             };
-            format!("http://{lan_ip}:{}/subtitle?gen={}&fmt={fmt}", self.server_port, self.generation)
+            format!("http://{lan_ip}:{}/subtitle?gen={session_id}&fmt={fmt}", self.server_port)
         });
 
         // NOTE: self.hls is NOT cleared up-front any more — the HLS branch
@@ -644,6 +656,7 @@ impl CastRuntime {
             CastRouteMode::DirectPlay => {
                 if let Some(ref st) = self.server_state {
                     let mut g = st.write();
+                    g.session_token.clone_from(&session_id);
                     g.media_path = Some(probe.path.clone());
                     g.hls_dir = None;
                     g.hls_session = None;
@@ -651,7 +664,7 @@ impl CastRuntime {
                 }
                 self.hls = None;
                 self.hls_prev = None;
-                let url = format!("http://{lan_ip}:{}/file?gen={}", self.server_port, self.generation);
+                let url = format!("http://{lan_ip}:{}/file?gen={session_id}", self.server_port);
                 let mime = match probe.container.as_str() {
                     "mkv" => "video/x-matroska",
                     "webm" => "video/webm",
@@ -698,6 +711,8 @@ impl CastRuntime {
                     }
                     if let Some(ref st) = self.server_state {
                         let mut g = st.write();
+                        g.session_token.clone_from(&session_id);
+                        g.subtitle_source = sub_spec;
                         g.hls_dir = Some(prev.output_dir.clone());
                         g.hls_session = Some(Arc::clone(&prev));
                     }
@@ -707,7 +722,7 @@ impl CastRuntime {
                     );
                     (url, "application/vnd.apple.mpegurl".to_string())
                 } else {
-                if plan.ffmpeg_encoder == "libx264" && !caps.x264 {
+                if output.video && plan.ffmpeg_encoder == "libx264" && !caps.x264 {
                     self.set_error("CPU encoding requires FFmpeg with libx264.");
                     return;
                 }
@@ -752,7 +767,7 @@ impl CastRuntime {
                         self.hls = Some(Arc::clone(&hls));
                         if let Some(ref st) = self.server_state {
                             let mut g = st.write();
-                            g.media_path = Some(probe.path.clone());
+                            g.session_token.clone_from(&session_id);
                             g.hls_dir = Some(hls_dir);
                             g.hls_session = Some(Arc::clone(&hls));
                             g.subtitle_source = sub_spec;
@@ -781,7 +796,7 @@ impl CastRuntime {
         {
             let mut snap = self.snapshot.write();
             snap.stage = CastPrepStage::Connecting;
-            snap.stream_url = Some(stream_url.clone());
+            snap.stream_url = None; // Keep receiver access tokens out of UI snapshots.
             snap.route_mode = plan.mode;
             snap.encoder_label = plan.encoder_label.clone();
             snap.duration_secs = probe.duration_secs;
@@ -987,6 +1002,7 @@ impl CastRuntime {
     fn stop_active_transport(&mut self) {
         if let Some(ref st) = self.server_state {
             let mut g = st.write();
+            g.session_token.clear();
             g.subtitle_source = None;
             g.media_path = None;
             g.hls_dir = None;
@@ -1038,7 +1054,7 @@ fn pick_track_index(tracks: &[CastTrackInfo], pref_lang: &str) -> Option<usize> 
         .or(Some(0))
 }
 
-fn cast_ready(master: &std::path::Path) -> bool {
+pub(crate) fn cast_ready(master: &std::path::Path) -> bool {
     let Ok(list) = fs::read_to_string(master) else {
         return false;
     };
@@ -1049,7 +1065,9 @@ fn cast_ready(master: &std::path::Path) -> bool {
         return false;
     };
     segment.starts_with("seg_")
-        && segment.ends_with(".ts")
+        && (segment.ends_with(".ts") || (segment.ends_with(".m4s")
+            && list.contains("#EXT-X-MAP:URI=\"init.mp4\"")
+            && master.with_file_name("init.mp4").metadata().is_ok_and(|m| m.len() > 0)))
         && !segment.contains(['/', '\\'])
         && master
             .with_file_name(segment)

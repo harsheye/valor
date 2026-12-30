@@ -77,6 +77,8 @@ pub struct PlayerSnapshot {
     pub video_width: i64,
     pub video_height: i64,
     pub video_fps: f64,
+    #[serde(skip)]
+    pub diagnostics: Option<PlaybackDiagnostics>,
     pub file_size_bytes: u64,
     pub audio_devices: Vec<PlayerAudioDevice>,
     pub audio_device: String,
@@ -148,6 +150,14 @@ pub struct PlayerSnapshot {
     pub seek_in_progress: bool,
     #[serde(skip)]
     pub video_transition: Option<VideoTransition>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PlaybackDiagnostics {
+    pub dropped: Option<i64>,
+    pub video_bps: Option<f64>,
+    pub audio_bps: Option<f64>,
+    pub cache_secs: Option<f64>,
 }
 
 impl PlayerSnapshot {
