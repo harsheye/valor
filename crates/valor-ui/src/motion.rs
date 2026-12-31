@@ -240,6 +240,54 @@ pub fn reveal(ui: &Ui, r: Rect) -> Rect {
     r.shrink2(r.size() * 0.04 * f).translate(vec2(0., 12. * f))
 }
 
+/// Clipped slide-up + fade reveal for text galleys during sidebar page switches.
+/// Respects Reduce Motion and is a no-op once the transition settles (`t >= 1.0`).
+pub fn paint_text_reveal(
+    ui: &Ui,
+    galley: std::sync::Arc<Galley>,
+    pos: Pos2,
+    color: Color32,
+    delay: f32,
+) {
+    let t = ui
+        .ctx()
+        .data(|d| d.get_temp::<f32>(Id::unique("page_reveal")))
+        .unwrap_or(1.);
+    if t >= 1. || reduced(ui.ctx()) {
+        ui.painter().galley(pos, galley, color);
+        return;
+    }
+    let delay = delay.clamp(0., 0.65);
+    let local = ease(((t - delay) / (1. - delay).max(0.01)).clamp(0., 1.));
+    if local <= 0.001 {
+        return;
+    }
+    let line_rect = Rect::from_min_size(pos, galley.size());
+    let clip = ui.painter().clip_rect().intersect(line_rect.expand2(vec2(2., 2.)));
+    let slide_y = (1. - local) * (galley.size().y.min(36.) * 0.85 + 4.);
+    ui.painter()
+        .with_clip_rect(clip)
+        .galley_with_override_text_color(pos + vec2(0., slide_y), galley, color.gamma_multiply(local));
+}
+
+/// Draw a single-line heading with the shared clipped text-reveal animation.
+pub fn text_reveal(
+    ui: &mut Ui,
+    text: impl Into<WidgetText>,
+    font: FontId,
+    color: Color32,
+    delay: f32,
+) -> Response {
+    let galley = text
+        .into()
+        .into_galley(ui, Some(TextWrapMode::Truncate), ui.available_width().max(1.), font);
+    let (rect, resp) = ui.allocate_exact_size(galley.size(), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        paint_text_reveal(ui, galley, rect.min, color, delay);
+    }
+    resp
+}
+
 pub fn popup(ui: &Ui, id: Id, reduced: bool) -> f32 {
     if reduced {
         return 1.;
@@ -276,6 +324,39 @@ pub fn dropdown(ui: &mut Ui, size: Vec2, t: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn text_reveal_slides_inside_clip_and_respects_reduced_motion() {
+        let ctx = Context::default();
+        let pos = pos2(24., 40.);
+        let color = Color32::WHITE;
+        let sample = |progress: f32, is_reduced: bool| {
+            let mut out = ctx.run_ui(RawInput::default(), |ui| {
+                page(ui.ctx(), progress, is_reduced);
+                let galley = ui
+                    .painter()
+                    .layout_no_wrap("Library".into(), FontId::proportional(24.), color);
+                paint_text_reveal(ui, galley, pos, color, 0.);
+            });
+            out.textures_delta.clear();
+            out.shapes.into_iter().find_map(|s| match s.shape {
+                Shape::Text(t) => Some((t.pos, t.override_text_color, s.clip_rect)),
+                _ => None,
+            })
+        };
+        // Hidden at start of transition.
+        assert!(sample(0., false).is_none());
+        // Mid-transition: shifted down inside a tight line clip rect with reduced alpha.
+        let (mid_pos, mid_col, mid_clip) = sample(0.4, false).expect("mid frame text");
+        assert!(mid_pos.y > pos.y, "expected downward slide, got {mid_pos:?}");
+        assert!(mid_clip.top() <= pos.y && mid_clip.bottom() >= pos.y);
+        assert!(mid_col.unwrap_or(color).a() < 255);
+        // Settled and reduced-motion render at exact target position.
+        let (done_pos, _, _) = sample(1., false).expect("settled text");
+        assert_eq!(done_pos, pos);
+        let (red_pos, _, _) = sample(0.2, true).expect("reduced text");
+        assert_eq!(red_pos, pos);
+    }
+
     #[test]
     fn shimmer_tilts_twenty_degrees_and_reduced_motion_is_static() {
         let ctx = Context::default();

@@ -1017,7 +1017,9 @@ pub fn shelf_heading(
         (width - pad * 2.).max(1.),
     );
     let pos = pos2(rect.left() + pad, rect.center().y - galley.size().y * 0.5);
-    ui.painter().galley(pos, galley, color);
+    let screen = ui.ctx().content_rect();
+    let delay = ((rect.top() - screen.top()) / screen.height().max(1.) * 0.25).clamp(0., 0.35);
+    crate::motion::paint_text_reveal(ui, galley, pos, color, delay);
 }
 
 /// Shared shelf row allocator with horizontal culling, padding, and column positioning.
