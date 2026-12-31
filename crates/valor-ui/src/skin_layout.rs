@@ -7,6 +7,7 @@ use std::{fs, io::Read, path::Path};
 const BASE: &str = include_str!("../../../assets/skins/base/global.json");
 const DEFAULT: &str = include_str!("../../../assets/skins/default/global.json");
 const CLASSIC: &str = include_str!("../../../assets/skins/vlc/global.json");
+const TISSUEPAPER: &str = include_str!("../../../assets/skins/tissuepaper/global.json");
 const NETFLIX: &str = include_str!("../../../assets/skins/netflix/global.json");
 const YOUTUBE: &str = include_str!("../../../assets/skins/youtube/global.json");
 const CINEMA: &str = include_str!("../../../assets/skins/cinema/global.json");
@@ -559,6 +560,8 @@ fn read_override(path: &Path, builtin: &str) -> Result<Layout, String> {
 
 static AMBER: LazyLock<RwLock<Layout>> = LazyLock::new(|| RwLock::new(load("default", DEFAULT)));
 static VLC: LazyLock<RwLock<Layout>> = LazyLock::new(|| RwLock::new(load("vlc", CLASSIC)));
+static TISSUEPAPER_LAYOUT: LazyLock<RwLock<Layout>> =
+    LazyLock::new(|| RwLock::new(load("tissuepaper", TISSUEPAPER)));
 static NETFLIX_LAYOUT: LazyLock<RwLock<Layout>> =
     LazyLock::new(|| RwLock::new(load("netflix", NETFLIX)));
 static YOUTUBE_LAYOUT: LazyLock<RwLock<Layout>> =
@@ -594,16 +597,19 @@ pub fn reload_skin_layouts() -> bool {
     let root = dirs.config_dir().join("skin-overrides");
     let amber = refresh(&root, "default", DEFAULT, &AMBER);
     let classic = refresh(&root, "vlc", CLASSIC, &VLC);
+    let tissuepaper = refresh(&root, "tissuepaper", TISSUEPAPER, &TISSUEPAPER_LAYOUT);
     let netflix = refresh(&root, "netflix", NETFLIX, &NETFLIX_LAYOUT);
     let youtube = refresh(&root, "youtube", YOUTUBE, &YOUTUBE_LAYOUT);
     let cinema = refresh(&root, "cinema", CINEMA, &CINEMA_LAYOUT);
     let oled = refresh(&root, "oled-black", OLED_BLACK, &OLED_BLACK_LAYOUT);
-    amber && classic && netflix && youtube && cinema && oled
+    amber && classic && tissuepaper && netflix && youtube && cinema && oled
 }
 
 pub(crate) fn for_skin(id: &str) -> Layout {
     if id.eq_ignore_ascii_case("vlc") {
         *VLC.read()
+    } else if id.eq_ignore_ascii_case("tissuepaper") {
+        *TISSUEPAPER_LAYOUT.read()
     } else if id.eq_ignore_ascii_case("netflix") {
         *NETFLIX_LAYOUT.read()
     } else if id.eq_ignore_ascii_case("youtube") {
@@ -624,6 +630,8 @@ pub(crate) fn for_skin(id: &str) -> Layout {
 pub(crate) fn global_sheet_json(id: &str) -> String {
     let key = if id.eq_ignore_ascii_case("vlc") {
         Some(("vlc", CLASSIC))
+    } else if id.eq_ignore_ascii_case("tissuepaper") {
+        Some(("tissuepaper", TISSUEPAPER))
     } else if id.eq_ignore_ascii_case("netflix") {
         Some(("netflix", NETFLIX))
     } else if id.eq_ignore_ascii_case("youtube") {
@@ -747,6 +755,8 @@ mod tests {
             }
         );
         assert_eq!(for_skin("VLC"), resolve(CLASSIC).unwrap());
+        assert_eq!(for_skin("tissuepaper"), resolve(TISSUEPAPER).unwrap());
+        assert_eq!(for_skin("Tissuepaper"), for_skin("tissuepaper"));
         assert_eq!(
             for_skin("netflix"),
             Layout {

@@ -220,6 +220,7 @@ impl Default for ValorSkin {
 }
 
 pub const VLC_SKIN_JSON: &str = include_str!("../../../assets/skins/vlc.json");
+pub const TISSUEPAPER_SKIN_JSON: &str = include_str!("../../../assets/skins/tissuepaper.json");
 pub const NETFLIX_SKIN_JSON: &str = include_str!("../../../assets/skins/netflix.json");
 pub const YOUTUBE_SKIN_JSON: &str = include_str!("../../../assets/skins/youtube.json");
 
@@ -307,6 +308,7 @@ impl ValorSkin {
     pub fn builtin(id: &str) -> Option<Self> {
         match id {
             "vlc" => Self::from_json_str(VLC_SKIN_JSON).ok(),
+            "tissuepaper" => Self::from_json_str(TISSUEPAPER_SKIN_JSON).ok(),
             "netflix" => Self::from_json_str(NETFLIX_SKIN_JSON).ok(),
             "youtube" => Self::from_json_str(YOUTUBE_SKIN_JSON).ok(),
             _ => None,

@@ -136,6 +136,12 @@ pub const SETTINGS_THEMES: &[ThemeOption] = &[
         accent: Color32::from_rgb(255, 136, 0),
     },
     ThemeOption {
+        id: "tissuepaper",
+        name: "Tissuepaper",
+        bg: Color32::from_rgb(27, 27, 27),
+        accent: Color32::from_rgb(211, 121, 24),
+    },
+    ThemeOption {
         id: "amber-dark",
         name: "Custom",
         bg: Color32::from_rgb(24, 26, 32),
