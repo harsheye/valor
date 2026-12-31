@@ -2688,7 +2688,16 @@ impl PlayerCore {
                 let mut ended = self.snapshot.write();
                 ended.state = PlaybackState::Finished;
                 ended.token = token;
-                ended.position_secs = ended.duration_secs;
+                // Only snap to EOF when playback genuinely reached the end.
+                // A premature HTTP EOF/disconnect must not overwrite the real
+                // position with duration_secs (which marks Trakt watched and
+                // wipes the resume checkpoint).
+                if ended.duration_secs > 0.0
+                    && (ended.position_secs / ended.duration_secs >= 0.95
+                        || ended.duration_secs - ended.position_secs <= 5.0)
+                {
+                    ended.position_secs = ended.duration_secs;
+                }
             }
             let _ = self.event_tx.send(PlayerEvent::EndOfQueue { token });
         }
