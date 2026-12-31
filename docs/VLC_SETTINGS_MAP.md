@@ -4,7 +4,7 @@ This inventory covers the 182 added rows rendered through `setting_row_spec`. Ex
 
 The [search index](../crates/valor-ui/src/skins/vlc/catalog.rs) links each added label to a global category and, where rendered, a player page. The VLC column lists related options inspected in [VideoLAN’s core configuration](https://github.com/videolan/vlc/blob/master/src/libvlc-module.c) and [image adjustment filter](https://github.com/videolan/vlc/blob/master/modules/video_filter/adjust.c). These are reference points. Units and available modes differ in libmpv. A dash means no verified upstream match. For example, time-shift granularity controls chunk size and cannot directly limit total storage.
 
-**170 rows have bindings in this change.** Certificate verification is fixed on and additional command line options are skipped. Pending means no playback or persistence binding established here for this row, even if a similar function exists elsewhere. File indicates the player modal only. Global indicates defaults. Short skip is shared. The HTTPS remote is off by default.
+**171 rows have bindings in this change.** Certificate verification is fixed on and additional command line options are skipped. Pending means no playback or persistence binding established here for this row, even if a similar function exists elsewhere. File indicates the player modal only. Global indicates defaults. Short skip is shared. The HTTPS remote is off by default.
 
 ## Last.fm setup on macOS
 
@@ -307,7 +307,7 @@ The [search index](../crates/valor-ui/src/skins/vlc/catalog.rs) links each added
 
 | Control | Related VLC option | Valor binding |
 | --- | --- | --- |
-| Play video inside main window | `embedded-video` | Pending |
+| Play video inside main window | `embedded-video` | Global. Embedded by default. Turn off for a separate native window sharing the player and queue. Closing that window leaves the library open. Hosts without native viewports keep embedded playback. |
 | Resize window to fit video | — | Fit once per playback token using display scale and monitor bounds |
 | Remember window size and position | — | Save normal window geometry and clamp to startup screen on restore |
 | Show window decorations | `video-deco` | Request native decorations through the egui viewport |

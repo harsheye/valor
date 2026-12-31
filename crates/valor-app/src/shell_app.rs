@@ -19,6 +19,7 @@ mod updates;
 mod episode_mapping;
 mod music;
 mod track_popup;
+mod detached;
 mod remote;
 #[cfg(target_os = "macos")]
 mod lastfm;
@@ -1461,7 +1462,7 @@ impl ValorShellApp {
         self.tray_show_id = None;
         self.tray_quit_id = None;
         self.state.persist_settings();
-        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
         ctx.request_repaint();
     }
 
@@ -1475,6 +1476,11 @@ impl ValorShellApp {
     }
 
     fn set_window_pinned(&mut self, _ctx: &egui::Context, pinned: bool) {
+        if _ctx.viewport_id() == detached::id() {
+            let level = if pinned { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal };
+            _ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(level));
+            return;
+        }
         if self.window_pinned != pinned {
             self.window_pinned = pinned;
             #[cfg(target_os = "macos")]
@@ -3025,6 +3031,7 @@ impl ValorShellApp {
     }
 
     fn handle_window_events(&mut self, ctx: &egui::Context) {
+        let separate = detached::enabled(ctx, &self.state.settings);
         let vlc = self.state.settings.skin_id == "vlc";
         let window = self.state.settings.vlc_window;
         let first = std::mem::take(&mut self.first_window_frame);
@@ -3055,7 +3062,7 @@ impl ValorShellApp {
                         }
                     }
                 }
-                if normal && window.fit_video {
+                if normal && window.fit_video && !separate {
                     let snapshot = self.player.snapshot();
                     let snap = snapshot.read();
                     if self.fitted_video != Some(snap.token) && matches!(snap.state, PlaybackState::Playing | PlaybackState::Paused) {
@@ -3107,7 +3114,7 @@ impl ValorShellApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
         let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
-        if vlc && !self.is_pip {
+        if vlc && !self.is_pip && !separate {
             let (token, playing, video) = {
                 let snapshot = self.player.snapshot();
                 let snap = snapshot.read();
@@ -4013,7 +4020,7 @@ impl eframe::App for ValorShellApp {
         if is_focused && !self.was_focused {
             ctx.request_repaint();
         }
-        if self.is_fullscreen && !self.was_focused && is_focused {
+        if self.is_fullscreen && !self.was_focused && is_focused && !detached::enabled(&ctx, &self.state.settings) {
             let viewport_is_fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
             if !viewport_is_fullscreen {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
@@ -4823,6 +4830,7 @@ impl eframe::App for ValorShellApp {
         // Keep the library behind the moving picture until expansion completes.
         let mini_video_active = available && (mini_requested || mini_t > 0.);
         let in_player = snapshot.state != PlaybackState::Idle && !mini_video_active;
+        let separate = in_player && detached::enabled(&ctx, &self.state.settings);
         #[cfg(target_os = "macos")]
         {
             use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -4842,12 +4850,34 @@ impl eframe::App for ValorShellApp {
                         (24., 36.)
                     };
                     // eframe owns the view for this UI pass on AppKit's main thread.
-                    unsafe { valor_position_window_buttons(handle.ns_view.as_ptr(), x, y, in_player) };
+                    unsafe { valor_position_window_buttons(handle.ns_view.as_ptr(), x, y, in_player && !separate) };
                 }
             }
         }
         let player_settings = in_player && self.state.in_settings() && self.state.settings.skin_id == "vlc";
-        if in_player && !player_settings {
+        if in_player && (!player_settings || separate) {
+            if separate {
+                self.set_window_pinned(&ctx, false);
+            }
+            let decorations = self.state.settings.vlc_window.decorations;
+            detached::show(ui, separate, decorations, |ui| {
+            let ctx = ui.ctx().clone();
+            if separate {
+                self.is_fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+                self.player_ui.is_fullscreen = self.is_fullscreen;
+                if ctx.input(|i| i.viewport().close_requested()) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    if self.needs_sequential_leave_warning(&snapshot) {
+                        self.pending_leave_confirm = Some(PendingLeave::Back);
+                    } else {
+                        self.leave_video(&ctx, &snapshot);
+                        return;
+                    }
+                }
+                if !self.is_pip {
+                    detached::window_events(&ctx, &self.state.settings.vlc_window, &snapshot, &self.player);
+                }
+            }
             let fullscreen = self.is_fullscreen || ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
             let pinned = pin_video_window(self.is_pip || self.state.settings.always_on_top, fullscreen);
             self.set_window_pinned(&ctx, pinned);
@@ -6116,6 +6146,10 @@ impl eframe::App for ValorShellApp {
                 server_started,
                 });
             }
+            if separate && action.close_window {
+                action.close_window = false;
+                action.leave = true;
+            }
             if action.close_window {
                 if let Some(path) = snapshot.path.as_deref() {
                     self.save_playback_session(
@@ -6156,7 +6190,7 @@ impl eframe::App for ValorShellApp {
                 if fullscreen {
                     self.set_window_pinned(&ctx, false);
                     #[cfg(target_os = "macos")]
-                    mac_window::prepare_fullscreen(_frame, &self.state.settings);
+                    if !separate { mac_window::prepare_fullscreen(_frame, &self.state.settings); }
                     ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
                 } else {
@@ -6410,14 +6444,15 @@ impl eframe::App for ValorShellApp {
                     }
                 }
             }
-            return;
+            });
+            if !separate { return; }
         }
 
         // Ensure PiP / always-on-top / mini player are exited whenever playback returns to Idle
         if snapshot.state == PlaybackState::Idle {
             self.player_ui.mini_player = false;
         }
-        if !mini_video_active {
+        if !mini_video_active && !separate {
             self.exit_pip(&ctx);
         }
         // Keep repainting while a magnet resolves so the spinner +
@@ -6563,7 +6598,7 @@ impl eframe::App for ValorShellApp {
             }
         }
 
-        if ctx.input(|i| i.key_pressed(egui::Key::F11)) {
+        if !separate && ctx.input(|i| i.key_pressed(egui::Key::F11)) {
             let current = ctx.input(|i| i.viewport().fullscreen.unwrap_or(self.is_fullscreen));
             self.is_fullscreen = !current;
             self.player_ui.is_fullscreen = self.is_fullscreen;
@@ -6762,12 +6797,12 @@ impl eframe::App for ValorShellApp {
                     &self.sessions,
                     &self.positions,
                     &mut self.textures,
-                    (!mini_video_active && !self.network.busy()).then_some(&mut hero_source as &mut dyn valor_ui::hero_preview::HeroPreviewSource),
+                    (!separate && !mini_video_active && !self.network.busy()).then_some(&mut hero_source as &mut dyn valor_ui::hero_preview::HeroPreviewSource),
                     |ui, state| self.music.library(ui, &self.items, state, &self.icons, &self.tokens, netflix),
                 );
                 let library_overlay = valor_ui::hero_preview::take_overlay(ui.ctx());
                 let overlay = archive_overlay.or_else(|| library_overlay.filter(|_| !self.network.busy()));
-                if let Some(request) = overlay.filter(|_| !mini_video_active) {
+                if let Some(request) = overlay.filter(|_| !mini_video_active && !separate) {
                     let Some(path) = self.network.preview_path(&request.path, self.state.settings.network_cache, ui.ctx()) else {
                         return result;
                     };

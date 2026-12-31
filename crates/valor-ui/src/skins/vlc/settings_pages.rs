@@ -432,7 +432,6 @@ fn vlc_catalog_effects() {
 #[derive(Debug, Clone)]
 pub struct InterfaceState {
     pub skin: valor_core::settings::VlcSkin,
-    pub play_inside_main: bool,
     pub resize_to_fit_idx: usize,
     pub remember_window_geo: bool,
     pub always_on_top: bool,
@@ -463,7 +462,6 @@ impl Default for InterfaceState {
     fn default() -> Self {
         Self {
             skin: Default::default(),
-            play_inside_main: true,
             resize_to_fit_idx: 0,
             remember_window_geo: true,
             always_on_top: false,
@@ -524,6 +522,33 @@ impl InterfaceState {
         w.focus_mode = self.bring_to_front_idx.min(2) as u8;
         w.controls_opacity = self.fs_controls_opacity.round().clamp(10., 100.) as u8;
         w.sensitivity = self.fs_controls_sensitivity.round().clamp(0., 2.) as u8;
+    }
+}
+
+#[test]
+fn vlc_detached_window_roundtrip() {
+    let mut prefs: valor_core::settings::VlcWindow = serde_json::from_str("{}").unwrap();
+    assert!(!prefs.detached_video);
+    for expected in [true, false] {
+        let ctx = egui::Context::default();
+        let mut editor = InterfaceState::default();
+        let pos = egui::pos2(926., 22.);
+        for pressed in [None, Some(true), Some(false)] {
+            let mut input = egui::RawInput::default();
+            input.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960., 600.)));
+            input.events.push(egui::Event::PointerMoved(pos));
+            if let Some(pressed) = pressed {
+                input.events.push(egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+                });
+            }
+            let mut output = ctx.run_ui(input, |ui| {
+                window(ui, &crate::skins::vlc::palette(ui).tokens, &mut editor, &mut prefs);
+            });
+            output.textures_delta.clear();
+        }
+        prefs = serde_json::from_str(&serde_json::to_string(&prefs).unwrap()).unwrap();
+        assert_eq!(prefs.detached_video, expected);
     }
 }
 
@@ -2512,11 +2537,14 @@ pub(crate) fn casting(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut RecordingState)
 
 }
 
-pub(crate) fn window(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut InterfaceState) {
+pub(crate) fn window(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut InterfaceState, prefs: &mut valor_core::settings::VlcWindow) {
     const SCREEN: &[DropdownItem<'static>] = &[DropdownItem::text("Current screen"), DropdownItem::text("Primary screen")];
     const RESIZE: &[DropdownItem<'static>] = &[DropdownItem::text("Never"), DropdownItem::text("Always")];
-    setting_row_spec(ui, tk, 32.0, "Play video inside main window", Some("Embed video playback within the main application window."), |ui| {
-        toggle(ui, tk, &mut st.play_inside_main).clicked();
+    setting_row_spec(ui, tk, 32.0, "Play video inside main window", Some("Turn off to keep the library open beside a separate player window. Closing the player stops playback."), |ui| {
+        let mut embedded = !prefs.detached_video;
+        if toggle(ui, tk, &mut embedded).changed() {
+            prefs.detached_video = !embedded;
+        }
     });
     setting_row_spec(ui, tk, 36.0, "Resize window to fit video", Some("Automatically adjust window dimensions to match video resolution."), |ui| {
         compact_dropdown(ui, tk, Id::unique("if_resize"), 310.0, RESIZE, &mut st.resize_to_fit_idx);

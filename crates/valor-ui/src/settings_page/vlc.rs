@@ -2514,7 +2514,7 @@ fn render_general_tab(
         editor.remember_window_geo = w.remember_geometry;
         editor.show_decorations = w.decorations;
         editor.fullscreen_screen_idx = usize::from(w.primary_fullscreen);
-        crate::skins::vlc::settings_pages::window(ui, tk, editor);
+        crate::skins::vlc::settings_pages::window(ui, tk, editor, w);
         w.fit_video = editor.resize_to_fit_idx == 1;
         w.remember_geometry = editor.remember_window_geo;
         if !w.remember_geometry { w.geometry = None; }
