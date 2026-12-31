@@ -75,6 +75,14 @@ struct Info {
 
 #[derive(Default)]
 pub(super) struct Music {
+    #[cfg(target_os = "macos")]
+    lastfm_listen: super::lastfm::Listen,
+    #[cfg(target_os = "macos")]
+    lastfm_tags: Option<(String, String)>,
+    #[cfg(target_os = "macos")]
+    lastfm_enabled: bool,
+    #[cfg(target_os = "macos")]
+    pub(super) lastfm_ready: Option<super::lastfm::Track>,
     mixer_role: Option<u8>,
     visualizer: visualizer::Analyzer,
     lists: std::collections::BTreeMap<String, Vec<String>>,
@@ -524,6 +532,18 @@ impl Music {
             }
         }
     }
+    #[cfg(target_os = "macos")]
+    pub(super) fn configure_lastfm(&mut self, enabled: bool, rules: &str) {
+        let active = enabled && self.queue.get(self.index).is_some_and(|song| {
+            rules.trim().is_empty() || !super::history_policy::excluded(std::path::Path::new(&song.path), rules.trim())
+        });
+        if active != self.lastfm_enabled {
+            self.lastfm_listen.clear_progress();
+            self.lastfm_ready = None;
+            self.lastfm_enabled = active;
+        }
+    }
+
     fn observe(&mut self, now: Instant, pos: f64) {
         let Some((before, old)) = self.last_sample.replace((now, pos)) else {
             return;
@@ -531,8 +551,12 @@ impl Music {
         let delta = pos - old;
         let real = now.duration_since(before).as_secs_f64();
         // A jump is a seek, and a stationary timeline is a pause or stall.
-        if delta <= 0.0 || delta > real + 0.35 {
+        if !delta.is_finite() || delta <= 0.0 || delta > real + 0.35 {
             return;
+        }
+        #[cfg(target_os = "macos")]
+        if self.lastfm_enabled && self.lastfm_ready.is_none() {
+            self.lastfm_ready = self.lastfm_listen.advance(delta.min(real), self.duration, self.lastfm_tags.as_ref());
         }
         let stat = self
             .stats
@@ -608,6 +632,12 @@ impl Music {
         self.start_track(i);
     }
     fn start_track(&mut self, i: usize) {
+        #[cfg(target_os = "macos")]
+        {
+            self.lastfm_listen = Default::default();
+            self.lastfm_tags = None;
+            self.lastfm_enabled = false;
+        }
         self.visualizer.reset();
         let Some(song) = self.queue.get(i) else {
             return;
@@ -712,6 +742,10 @@ impl Music {
         if !self.tags_loaded {
             if let Some(song) = self.queue.get(self.index) {
                 if let Some(tags) = self.tags.request(song, ctx) {
+                    #[cfg(target_os = "macos")]
+                    if !tags.artist.is_empty() && !tags.title.is_empty() {
+                        self.lastfm_tags = Some((tags.artist.clone(), tags.title.clone()));
+                    }
                     self.tags_loaded = true;
                     for (field, value) in [
                         (&mut self.info.artist, &tags.artist),
@@ -763,6 +797,15 @@ impl Music {
             self.duration = m.get_property("duration").unwrap_or_default();
             if !self.loaded {
                 self.loaded = true;
+                #[cfg(target_os = "macos")]
+                if let (Ok(artist), Ok(title)) = (
+                    m.get_property::<String>("metadata/by-key/artist"),
+                    m.get_property::<String>("metadata/by-key/title"),
+                ) {
+                    if !artist.is_empty() && !title.is_empty() {
+                        self.lastfm_tags = Some((artist, title));
+                    }
+                }
                 if self.info.lyrics.empty() {
                     if let Ok(text) = m.get_property::<String>("metadata/by-key/lyrics") {
                         self.info.lyrics = local::Lyrics::parse(&text);
@@ -1002,6 +1045,7 @@ impl Music {
                         self.last_sample = None;
                         self.elapsed =
                             self.duration * ((pos.x - r.left()) / r.width()).clamp(0., 1.) as f64;
+                        self.last_sample = None;
                         let _ = m.command("seek", &[&self.elapsed.to_string(), "absolute"]);
                     }
                 }
@@ -2218,6 +2262,30 @@ mod tests {
         }
         let restored = Music::new(db);
         assert_eq!(restored.lists["Mix"], ["file:b.wav", "file:a.wav"]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn lastfm_music_ignores_seeks_stalls_and_excluded_tracks() {
+        let mut player = Music::default();
+        player.queue.push(Song::local(std::path::Path::new("/Private/track.flac")));
+        player.duration = 100.;
+        player.lastfm_tags = Some(("Artist".into(), "Track".into()));
+        let now = Instant::now();
+        player.configure_lastfm(true, "Private");
+        player.observe(now, 0.);
+        player.observe(now + Duration::from_secs(55), 55.);
+        assert!(player.lastfm_ready.is_none());
+        player.configure_lastfm(true, "");
+        player.observe(now + Duration::from_secs(56), 0.);
+        player.observe(now + Duration::from_secs(57), 40.);
+        player.observe(now + Duration::from_secs(67), 40.);
+        player.observe(now + Duration::from_secs(116), 89.);
+        assert!(player.lastfm_ready.is_none());
+        player.observe(now + Duration::from_secs(117), 90.);
+        assert!(player.lastfm_ready.take().is_some());
+        player.observe(now + Duration::from_secs(118), 91.);
+        assert!(player.lastfm_ready.is_none());
     }
 
     #[test]

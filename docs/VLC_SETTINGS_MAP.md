@@ -4,7 +4,15 @@ This inventory covers the 182 added rows rendered through `setting_row_spec`. Ex
 
 The [search index](../crates/valor-ui/src/skins/vlc/catalog.rs) links each added label to a global category and, where rendered, a player page. The VLC column lists related options inspected in [VideoLAN’s core configuration](https://github.com/videolan/vlc/blob/master/src/libvlc-module.c) and [image adjustment filter](https://github.com/videolan/vlc/blob/master/modules/video_filter/adjust.c). These are reference points. Units and available modes differ in libmpv. A dash means no verified upstream match. For example, time-shift granularity controls chunk size and cannot directly limit total storage.
 
-**164 rows have bindings in this change.** Pending means no playback or persistence binding established here for this row, even if a similar function exists elsewhere. File indicates the player modal only. Global indicates defaults. Short skip is shared. The HTTPS remote is off by default.
+**168 rows have bindings in this change.** Pending means no playback or persistence binding established here for this row, even if a similar function exists elsewhere. File indicates the player modal only. Global indicates defaults. Short skip is shared. The HTTPS remote is off by default.
+
+## Last.fm setup on macOS
+
+1. [Register a Last.fm API account](https://www.last.fm/api/account/create) for Valor with the callback URL `http://127.0.0.1:47653/lastfm/`. Valor uses [Web Auth](https://www.last.fm/api/webauth) and adds a random state parameter for each sign-in. The callback listens only on this computer for up to five minutes.
+2. In Keychain Access, create two password items in the login keychain. Set the item name to `Valor Last.fm` for both. Use account `api-key` with the API key as its password and account `shared-secret` with the application secret as its password. Keep the credentials out of source code, shell history and Valor settings.
+3. In VLC settings, search for **Last.fm browser authorization**. Choose **Connect**, approve Valor in the browser and verify the displayed username. Turn on **Submit played tracks to Last.fm** separately. Valor stores the returned session under the Keychain account `session`.
+4. The music player sends tagged artist, title and start time over HTTPS once the [listening threshold](https://www.last.fm/api/scrobbling) is reached. Tracks must be longer than 30 seconds. Listen for half the duration or four minutes, whichever comes first. Excluded paths, missing tags and seeks do not count. Failed submissions are reported in settings and are not stored for offline replay.
+5. **Disconnect** stops submissions and removes the local session. To revoke authorization at Last.fm, use [Connected applications](https://www.last.fm/settings/applications). The two application credentials remain in Keychain Access until you remove them.
 
 ## How changes reach playback
 
@@ -60,10 +68,10 @@ The [search index](../crates/valor-ui/src/skins/vlc/catalog.rs) links each added
 | Control | Related VLC option | Valor binding |
 | --- | --- | --- |
 | Never remember items matching | — | Exclude path fragments or * patterns from new local watch sessions, play counts, watch time and skips. Separate rules with semicolons. Resume data, library indexing, saved links, per-file preferences and Trakt remain independent. |
-| Submit played tracks to last.fm | — | Pending |
-| Last.fm username | — | Pending |
-| Last.fm password | — | Pending |
-| Last.fm submission URL | — | Pending |
+| Submit played tracks to Last.fm | — | Global, opt-in scrobbling in the music player on macOS |
+| Last.fm username | — | Read-only account name from the authorized session |
+| Last.fm browser authorization | — | Replaces the password field with Connect, Cancel and Disconnect |
+| Last.fm submission URL | — | Read-only official HTTPS endpoint, redirects disabled |
 
 ## [render_controls_content](../crates/valor-ui/src/skins/vlc/settings_pages.rs)
 

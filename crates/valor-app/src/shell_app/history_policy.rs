@@ -32,7 +32,7 @@ impl Policy {
 
 // Match ordered literal fragments without interpreting user input as a regex.
 // URL queries and credentials are not part of the media path.
-fn excluded(path: &Path, rules: &str) -> bool {
+pub(super) fn excluded(path: &Path, rules: &str) -> bool {
     if rules.len() > 2048 { return true; }
     let raw = path.to_string_lossy();
     let target = if raw.contains("://") {

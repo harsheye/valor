@@ -1,5 +1,14 @@
 #import <AppKit/AppKit.h>
 
+bool valor_open_lastfm(const char *address) {
+    @autoreleasepool {
+        NSURL *url = [NSURL URLWithString:[NSString stringWithUTF8String:address]];
+        if (![url.scheme isEqualToString:@"https"] || ![url.host isEqualToString:@"www.last.fm"]
+            || ![url.path isEqualToString:@"/api/auth"]) return false;
+        return [NSWorkspace.sharedWorkspace openURL:url];
+    }
+}
+
 void valor_playback_badge(unsigned char state) {
     NSApp.dockTile.badgeLabel = state == 1 ? @"▶" : (state == 2 ? @"Ⅱ" : nil);
 }

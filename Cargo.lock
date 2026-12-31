@@ -3838,6 +3838,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "md5"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7ebb8d8732c6a6df3d8f032a82911cfc747e00efb95cc46e8d0acd5b5b88570c"
+
+[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7130,6 +7136,7 @@ dependencies = [
  "libc",
  "libmpv2",
  "lofty",
+ "md5",
  "nom-exif",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -7141,6 +7148,7 @@ dependencies = [
  "rfd",
  "ring",
  "rustls",
+ "security-framework",
  "serde",
  "serde_json",
  "strsim",
@@ -7159,6 +7167,7 @@ dependencies = [
  "valor-ui",
  "windows 0.58.0",
  "windows-sys 0.59.0",
+ "zeroize",
 ]
 
 [[package]]

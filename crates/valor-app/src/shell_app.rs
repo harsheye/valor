@@ -21,6 +21,8 @@ mod music;
 mod track_popup;
 mod remote;
 #[cfg(target_os = "macos")]
+mod lastfm;
+#[cfg(target_os = "macos")]
 mod audio_focus;
 
 /// Used by the native screenshot example without opening the user's database.
@@ -255,6 +257,8 @@ pub struct ValorShellApp {
     tray_retry_at: Option<std::time::Instant>,
     window_minimized: bool,
     remote: remote::Remote,
+    #[cfg(target_os = "macos")]
+    lastfm: lastfm::Client,
     #[cfg(target_os = "macos")]
     audio_focus: audio_focus::Monitor,
     focused_playback: Option<u64>,
@@ -1127,6 +1131,8 @@ impl ValorShellApp {
             tray_retry_at: None,
             window_minimized: false,
             remote: Default::default(),
+            #[cfg(target_os = "macos")]
+            lastfm: Default::default(),
             #[cfg(target_os = "macos")]
             audio_focus: Default::default(),
             focused_playback: None,
@@ -3663,6 +3669,8 @@ impl eframe::App for ValorShellApp {
         #[cfg(target_os = "macos")]
         mac_window::opacity(_frame, &self.state.settings, self.is_pip);
         self.handle_window_events(ctx);
+        #[cfg(target_os = "macos")]
+        self.update_lastfm(ctx);
         if let Some(key) = self.remote.poll(self.state.settings.vlc_remote, ctx) {
             let (token, state) = {
                 let snapshot = self.player.snapshot();
@@ -4692,6 +4700,10 @@ impl eframe::App for ValorShellApp {
             matches!(snapshot.state, PlaybackState::Playing | PlaybackState::Paused),
             self.state.settings_reduce_motion);
         self.music.tick(&ctx, snapshot.state != PlaybackState::Idle || self.opening_media.is_some());
+        #[cfg(target_os = "macos")]
+        if let Some(track) = self.music.lastfm_ready.take() {
+            self.lastfm.submit(track, &ctx);
+        }
         self.update_playback_power(snapshot.state);
         // Do not append remote_zip::Stream::buffered (linear byte->time estimate) into
         // snapshot.ram_ranges: mpv's demuxer-cache-state.seekable-ranges already provides

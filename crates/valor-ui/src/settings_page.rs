@@ -4948,6 +4948,12 @@ fn render_confirmation_dialog(
                                     });
                                 }
                                 ConfirmDialogKind::ResetDefaults => {
+                                    #[cfg(target_os = "macos")]
+                                    if state.settings.lastfm_linked {
+                                        crate::skins::vlc::settings_pages::LastFmAction::Disconnect.request(ui.ctx());
+                                    } else {
+                                        crate::skins::vlc::settings_pages::LastFmAction::Cancel.request(ui.ctx());
+                                    }
                                     state.settings = valor_core::settings::Settings::default();
                                 }
                             }

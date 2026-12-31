@@ -655,10 +655,6 @@ pub struct PrivacyState {
     pub remember_pos: bool,
     pub exclude_pattern: String,
     pub fetch_metadata: bool,
-    pub submit_lastfm: bool,
-    pub lastfm_user: String,
-    pub lastfm_password: String,
-    pub lastfm_url: String,
     pub clear_requested: bool,
 }
 
@@ -669,13 +665,63 @@ impl Default for PrivacyState {
             remember_pos: true,
             exclude_pattern: String::new(),
             fetch_metadata: false,
-            submit_lastfm: false,
-            lastfm_user: String::new(),
-            lastfm_password: String::new(),
-            lastfm_url: String::new(),
             clear_requested: false,
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LastFmAction { Connect, Disconnect, Cancel, Enable(bool) }
+
+#[derive(Clone, Default)]
+pub struct LastFmStatus {
+    pub name: Option<String>,
+    pub enabled: bool,
+    pub busy: bool,
+    pub connecting: bool,
+    pub message: &'static str,
+}
+
+impl LastFmAction {
+    pub(crate) fn request(self, ctx: &egui::Context) {
+        ctx.data_mut(|d| d.insert_temp(Id::unique("valor_lastfm_action"), self));
+        ctx.request_repaint();
+    }
+
+    pub fn take(ctx: &egui::Context) -> Option<Self> {
+        ctx.data_mut(|data| {
+            let id = Id::unique("valor_lastfm_action");
+            let action = data.get_temp::<Self>(id)?;
+            data.remove::<Self>(id);
+            Some(action)
+        })
+    }
+}
+
+impl LastFmStatus {
+    pub fn publish(&self, ctx: &egui::Context) {
+        ctx.data_mut(|d| d.insert_temp(Id::unique("valor_lastfm_status"), self.clone()));
+    }
+}
+
+#[test]
+fn lastfm_controls_share_account_state_without_saving_credentials() {
+    let ctx = egui::Context::default();
+    LastFmStatus { name: Some("fixture_user".into()), ..Default::default() }.publish(&ctx);
+    let current = ctx.data(|d| d.get_temp::<LastFmStatus>(Id::unique("valor_lastfm_status"))).unwrap();
+    assert_eq!(current.name.as_deref(), Some("fixture_user"));
+    assert!(!current.enabled);
+    LastFmAction::Disconnect.request(&ctx);
+    assert!(matches!(LastFmAction::take(&ctx), Some(LastFmAction::Disconnect)));
+    assert!(LastFmAction::take(&ctx).is_none());
+    let mut settings: valor_core::settings::Settings = serde_json::from_str("{}").unwrap();
+    assert!(!settings.lastfm_linked && !settings.lastfm_scrobble);
+    settings.lastfm_linked = true;
+    settings.lastfm_scrobble = true;
+    let saved = serde_json::to_value(&settings).unwrap();
+    let fields: Vec<_> = saved.as_object().unwrap().iter().filter(|(k, _)| k.contains("lastfm")).collect();
+    assert_eq!(fields.len(), 2);
+    assert!(fields.iter().all(|(_, v)| v.as_bool() == Some(true)));
 }
 
 pub fn render_privacy_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut PrivacyState) -> bool {
@@ -683,6 +729,7 @@ pub fn render_privacy_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut Privacy
     section_header(ui, tk, "History");
     setting_row_spec(ui, tk, 36.0, "Never remember items matching", Some("Exclude paths from local watch history and play counts. Separate fragments with ; and use * for wildcards. Resume and Trakt are separate."), |ui| {
         let response = text_input(ui, tk, 310.0, 36.0, &mut st.exclude_pattern, "Private; *.sample.mkv", true);
+        changed |= response.changed();
         if st.exclude_pattern.len() > 2048 {
             ui.painter().rect_stroke(response.rect, 2., egui::Stroke::new(1., tk.accent_main), egui::StrokeKind::Inside);
             response.on_hover_text("History paused until exclusions fit within 2048 bytes.");
@@ -690,19 +737,35 @@ pub fn render_privacy_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut Privacy
     });
 
     ui.add_space(20.0);
-    section_header(ui, tk, "Network");
-    setting_row_spec(ui, tk, 32.0, "Submit played tracks to last.fm", Some("Scrobble audio tracks to your Last.fm profile."), |ui| {
-        changed |= toggle(ui, tk, &mut st.submit_lastfm).clicked();
+    section_header(ui, tk, "Last.fm");
+    let status = ui.data(|d| d.get_temp::<LastFmStatus>(Id::unique("valor_lastfm_status"))).unwrap_or_default();
+    let connected = status.name.is_some();
+    setting_row_spec(ui, tk, 32.0, "Submit played tracks to Last.fm", Some("Share artist, title and start time for eligible music. History exclusions apply."), |ui| {
+        ui.add_enabled_ui(connected, |ui| {
+            let mut enabled = status.enabled;
+            if toggle(ui, tk, &mut enabled).clicked() {
+                LastFmAction::Enable(enabled).request(ui.ctx());
+            }
+        });
     });
-    setting_row_spec(ui, tk, 36.0, "Last.fm username", Some("Your Last.fm account username."), |ui| {
-        text_input(ui, tk, 310.0, 36.0, &mut st.lastfm_user, "", true);
+    setting_row_spec(ui, tk, 36.0, "Last.fm username", None, |ui| {
+        ui.label(status.name.as_deref().unwrap_or("Not connected"));
     });
-    setting_row_spec(ui, tk, 36.0, "Last.fm password", None, |ui| {
-        ui.add(egui::TextEdit::singleline(&mut st.lastfm_password).password(true));
+    setting_row_spec(ui, tk, 36.0, "Last.fm browser authorization", Some("Sign in on Last.fm. Valor saves the session in macOS Keychain."), |ui| {
+        use LastFmAction::*;
+        let (label, action) = if status.connecting { ("Cancel", Cancel) }
+            else if connected { ("Disconnect", Disconnect) } else { ("Connect", Connect) };
+        ui.add_enabled_ui(cfg!(target_os = "macos") && (!status.busy || status.connecting || connected), |ui| {
+            if small_action_button_w(ui, 116., label, tk.bg_a4, tk.fg_1, tk.bg_a2).clicked() {
+                action.request(ui.ctx());
+            }
+        });
     });
-    setting_row_spec(ui, tk, 36.0, "Last.fm submission URL", Some("Endpoint URL used for scrobbling submissions."), |ui| {
-        text_input(ui, tk, 310.0, 36.0, &mut st.lastfm_url, "", true);
+    setting_row_spec(ui, tk, 36.0, "Last.fm submission URL", Some("Only the official HTTPS endpoint is allowed."), |ui| {
+        ui.label("https://ws.audioscrobbler.com/2.0/");
     });
+    if !cfg!(target_os = "macos") { ui.weak("Last.fm requires macOS Keychain."); }
+    else if !status.message.is_empty() { ui.add(egui::Label::new(status.message).wrap()); }
     changed
 }
 
