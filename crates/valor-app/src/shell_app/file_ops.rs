@@ -350,7 +350,7 @@ impl ValorShellApp {
             match rx.try_recv() {
                 Ok(report) => {
                     if !report.done.is_empty() {
-                        if self.scanning.contains(folder) {
+                        if self.scanning.contains_key(folder) {
                             if let Some(root) = self.folders.iter().find(|r| folder.starts_with(r))
                             {
                                 self.pending_scans.insert(root.clone());

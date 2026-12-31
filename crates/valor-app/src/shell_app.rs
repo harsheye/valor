@@ -232,7 +232,7 @@ pub struct ValorShellApp {
     player_render_error: std::sync::Arc<parking_lot::Mutex<Option<String>>>,
     scan_tx: Sender<ScanUiEvent>,
     scan_rx: Receiver<ScanUiEvent>,
-    scanning: HashSet<PathBuf>,
+    scanning: HashMap<PathBuf, Arc<AtomicBool>>,
     watches: HashMap<PathBuf, Result<valor_library::watcher::RootWatch, std::time::Instant>>,
     pending_scans: HashSet<PathBuf>,
     textures: valor_ui::LruTextureCache,
@@ -1101,7 +1101,7 @@ impl ValorShellApp {
             player_render_error: std::sync::Arc::new(parking_lot::Mutex::new(None)),
             scan_tx,
             scan_rx,
-            scanning: HashSet::new(),
+            scanning: HashMap::new(),
             watches: HashMap::new(),
             pending_scans: HashSet::new(),
             textures: valor_ui::LruTextureCache::new(),
@@ -1940,12 +1940,23 @@ impl ValorShellApp {
     }
 
     fn choose_folder(&mut self) {
+        if !self.library_indexing_enabled() { return; }
         if let Some(path) = rfd::FileDialog::new().pick_folder() {
             self.register_media_folder(path);
         }
     }
 
+    fn library_indexing_enabled(&mut self) -> bool {
+        if self.state.settings.vlc_open.use_library { return true; }
+        self.state.status_toast = Some((
+            "Enable “Use the media library” in Library settings to index folders.".into(),
+            std::time::Instant::now(),
+        ));
+        false
+    }
+
     fn register_media_folder(&mut self,path: PathBuf) {
+        if !self.library_indexing_enabled() { return; }
         if path.is_dir() {
             if self.folders.contains(&path) {
                 self.start_scan(path);
@@ -2756,7 +2767,7 @@ impl ValorShellApp {
     }
 
     fn start_scan(&mut self, path: PathBuf) {
-        if !self.scanning.insert(path.clone()) {
+        if !self.library_indexing_enabled() || self.scanning.contains_key(&path) {
             return;
         }
         self.state
@@ -2767,6 +2778,7 @@ impl ValorShellApp {
         let worker_path = path.clone();
         let progress_path = path.clone();
         let cancel = Arc::new(AtomicBool::new(false));
+        self.scanning.insert(path.clone(), cancel.clone());
         let pause = Arc::new(AtomicBool::new(false));
         let spawn = std::thread::Builder::new()
             .name("valor-scan-worker".into())
@@ -3153,7 +3165,10 @@ impl ValorShellApp {
     }
 
     fn process_library_scans(&mut self, ctx: &egui::Context) {
-        for root in &self.folders {
+        let enabled = self.state.settings.vlc_open.use_library;
+        let roots = folder_open::index_roots(enabled, &self.folders, &mut self.watches,
+            &mut self.pending_scans, &self.scanning);
+        for root in roots {
             if self.state.mount_sources.contains_key(root) { continue; }
             match self.watches.get(root) {
                 Some(Ok(_)) => continue,
@@ -3181,7 +3196,7 @@ impl ValorShellApp {
             match event {
                 ScanUiEvent::Mounted(path, source, result) => self.accept_mount(path, source, result),
                 ScanUiEvent::Changed(path) => {
-                    self.pending_scans.insert(path);
+                    if enabled { self.pending_scans.insert(path); }
                 }
                 ScanUiEvent::Progress(path, progress) => {
                     self.state.scan_status.insert(
@@ -3199,7 +3214,14 @@ impl ValorShellApp {
                     }
                 }
                 ScanUiEvent::Finished(path, result) => {
-                    self.scanning.remove(&path);
+                    let cancelled = self.scanning.remove(&path)
+                        .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed));
+                    if cancelled && result.is_ok() {
+                        self.state.scan_status.insert(path, "Scan stopped".into());
+                        self.refresh_library_data();
+                        ctx.request_repaint();
+                        continue;
+                    }
                     if let Some(root)=self.state.root_folders.iter_mut().find(|r| r.path==path) {
                         root.is_missing = result.is_err();
                     }
@@ -3237,7 +3259,7 @@ impl ValorShellApp {
         }
         for path in std::mem::take(&mut self.pending_scans) {
             if !self.folders.contains(&path) { continue; }
-            if self.scanning.contains(&path) {
+            if self.scanning.contains_key(&path) {
                 self.pending_scans.insert(path);
             } else {
                 self.start_scan(path);
@@ -6480,7 +6502,7 @@ impl eframe::App for ValorShellApp {
                 } else if ctx.input(|i| i.key_pressed(egui::Key::O)) {
                     self.open_single_file();
                 } else if ctx.input(|i| i.key_pressed(egui::Key::F)) {
-                    self.choose_folder();
+                    self.apply_shell_action(ShellAction::OpenFolderPicker, &ctx);
                 } else if ctx.input(|i| i.key_pressed(egui::Key::D)) {
                     self.file_dialog = Some((FileDialogKind::Disc, self.state.settings.disc_dialog_path()));
                 } else if ctx.input(|i| i.key_pressed(egui::Key::N)) {
@@ -7562,7 +7584,12 @@ impl ValorShellApp {
             ShellAction::RescanFolder(path) => self.start_scan(path),
             ShellAction::OpenFilePicker => self.open_single_file(),
             ShellAction::OpenMultipleFilesPicker => self.open_multiple_files(),
-            ShellAction::OpenFolderPicker => self.choose_folder(),
+            ShellAction::OpenFolderPicker if self.state.settings.vlc_open.use_library => self.choose_folder(),
+            ShellAction::OpenFolderPicker => {
+                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                    self.begin_folder_open(dir, ctx.clone());
+                }
+            }
             ShellAction::OpenDiscDialog => {
                 self.file_dialog = Some((FileDialogKind::Disc, self.state.settings.disc_dialog_path()));
             }

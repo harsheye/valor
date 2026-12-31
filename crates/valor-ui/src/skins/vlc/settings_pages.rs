@@ -1674,7 +1674,6 @@ pub fn render_subtitles_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut Subti
 pub struct LibraryState {
     pub open: valor_core::settings::MediaOpenSettings,
     pub fetch_art_idx: usize,
-    pub use_library: bool,
     pub advanced_open: bool,
 }
 
@@ -1683,7 +1682,6 @@ impl Default for LibraryState {
         Self {
             open: Default::default(),
             fetch_art_idx: 0,
-            use_library: true,
             advanced_open: false,
         }
     }
@@ -1712,8 +1710,8 @@ pub fn render_library_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut Library
 
     ui.add_space(20.0);
     section_header(ui, tk, "Metadata & Artwork");
-    setting_row_spec(ui, tk, 32.0, "Use the media library", Some("Persist indexed folders and collections in the library database."), |ui| {
-        toggle(ui, tk, &mut st.use_library);
+    setting_row_spec(ui, tk, 32.0, "Use the media library", Some("Index local folders and watch for changes. Turning this off keeps existing entries and playback history."), |ui| {
+        toggle(ui, tk, &mut st.open.use_library);
     });
 
     ui.add_space(20.0);

@@ -1,6 +1,42 @@
 use super::{PlaybackState, ValorShellApp};
 use std::{io, path::PathBuf, sync::mpsc};
 use valor_core::settings::MediaOpenSettings;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+
+pub(super) fn index_roots<'a, W>(
+    enabled: bool,
+    roots: &'a [PathBuf],
+    watches: &mut HashMap<PathBuf, W>,
+    pending: &mut HashSet<PathBuf>,
+    scanning: &HashMap<PathBuf, Arc<AtomicBool>>,
+) -> &'a [PathBuf] {
+    if enabled { return roots; }
+    if !watches.is_empty() || !pending.is_empty() {
+        tracing::debug!(watchers = watches.len(), scans = scanning.len(), "Stopping library indexing");
+    }
+    watches.clear();
+    pending.clear();
+    for cancel in scanning.values() {
+        cancel.store(true, Ordering::Relaxed);
+    }
+    &[]
+}
+
+#[test]
+fn vlc_library_disables_indexing_without_forgetting_roots() {
+    let roots = vec![PathBuf::from("Movies")];
+    let mut watches = HashMap::from([(roots[0].clone(), ())]);
+    let mut pending = HashSet::from([roots[0].clone()]);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let scanning = HashMap::from([(roots[0].clone(), cancel.clone())]);
+    assert_eq!(index_roots(true, &roots, &mut watches, &mut pending, &scanning), roots);
+    assert!(!cancel.load(Ordering::Relaxed) && watches.len() == 1 && pending.len() == 1);
+    assert!(index_roots(false, &roots, &mut watches, &mut pending, &scanning).is_empty());
+    assert!(cancel.load(Ordering::Relaxed) && watches.is_empty() && pending.is_empty());
+    assert_eq!(index_roots(true, &roots, &mut watches, &mut pending, &scanning), roots);
+    assert!(cancel.load(Ordering::Relaxed));
+}
 
 pub(super) struct Pending {
     token: u64,
@@ -116,7 +152,8 @@ fn vlc_folder_open_choices() {
     std::os::unix::fs::symlink(root, root.join("loop")).unwrap();
     let mut settings: valor_core::settings::Settings = serde_json::from_str("{}").unwrap();
     assert_eq!(collect(root.into(), settings.vlc_open).unwrap(), [root.join("a.mp4"), root.join("nested/b.MKV")]);
-    settings.vlc_open = MediaOpenSettings { current_only: true, show_hidden: true, enqueue: true, ..Default::default() };
+    assert!(settings.vlc_open.use_library);
+    settings.vlc_open = MediaOpenSettings { use_library: false, current_only: true, show_hidden: true, enqueue: true, ..Default::default() };
     let saved = serde_json::to_string(&settings).unwrap();
     let restored: valor_core::settings::Settings = serde_json::from_str(&saved).unwrap();
     assert_eq!(restored.vlc_open, settings.vlc_open);

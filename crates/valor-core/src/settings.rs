@@ -882,6 +882,7 @@ impl Default for VideoLayout {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MediaOpenSettings {
+    pub use_library: bool,
     pub single_window: bool,
     pub apply_from_fm: bool,
     pub current_only: bool,
@@ -891,7 +892,7 @@ pub struct MediaOpenSettings {
 
 impl Default for MediaOpenSettings {
     fn default() -> Self {
-        Self { single_window: true, apply_from_fm: true, current_only: false, show_hidden: false, enqueue: false }
+        Self { use_library: true, single_window: true, apply_from_fm: true, current_only: false, show_hidden: false, enqueue: false }
     }
 }
 
