@@ -6,7 +6,7 @@ In the directory containing Valor's `config.toml`, create one of these files.
 
 - `skin-overrides/default/global.json` for Default or Custom (`amber-dark`)
 - `skin-overrides/vlc/global.json` for VLC Classic
-- `skin-overrides/tissuepaper/global.json` for Tissuepaper (legacy classic VLC look)
+- `skin-overrides/tissuepaper/global.json` for Tissuepaper (black and mint library with VLC Classic playback)
 - `skin-overrides/netflix/global.json` for Netflix
 - `skin-overrides/youtube/global.json` for YouTube Player
 - `skin-overrides/cinema/global.json` for Cinema
