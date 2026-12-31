@@ -1492,6 +1492,11 @@ impl Session {
         !s.ranges && s.size > 0 && !s.failed
     }
 
+    pub fn supports_ranges(&self) -> bool {
+        let s = self.shared.state.lock();
+        s.ranges && s.size > 0 && !s.failed
+    }
+
     pub fn sequential_window(&self, duration: f64) -> Option<(f64, f64)> {
         let s = self.shared.state.lock();
         if s.ranges || s.failed || s.size == 0 || duration <= 0. || !duration.is_finite() {

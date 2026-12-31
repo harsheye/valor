@@ -404,6 +404,22 @@ fn supports_random_seek(mpv: &Mpv) -> bool {
         && !mpv.get_property::<bool>("partially-seekable").unwrap_or(true)
 }
 
+fn remote_seek_blocked(
+    is_remote: bool,
+    server_started: bool,
+    zip_stream: bool,
+    cache_ranges: bool,
+    cached_resume: bool,
+    mpv_random_seek: bool,
+) -> bool {
+    is_remote
+        && !server_started
+        && !zip_stream
+        && !cache_ranges
+        && !cached_resume
+        && !mpv_random_seek
+}
+
 fn preferred_video(tracks: &[(i64, i64)], quality: u8) -> Option<i64> {
     let target = match quality { 1 => 1080, 2 => 720, _ => i64::MAX };
     tracks.iter().copied().filter(|&(id, height)| id > 0 && height > 0)
@@ -2832,11 +2848,19 @@ impl PlayerCore {
                             || self.remote.disk.as_ref().is_some_and(|cache| {
                                 cache.cached_span_at(duration, self.pending_seek_secs).is_some()
                             }));
-                    let seek_blocked = self.active_path.as_deref().is_some_and(is_remote_stream_path)
-                        && !self.server_started_stream
-                        && !zip_stream
-                        && !cached_resume
-                        && !self.mpv.as_ref().is_some_and(supports_random_seek);
+                    let cache_ranges = self
+                        .remote
+                        .disk
+                        .as_ref()
+                        .is_some_and(crate::disk_cache::Session::supports_ranges);
+                    let seek_blocked = remote_seek_blocked(
+                        self.active_path.as_deref().is_some_and(is_remote_stream_path),
+                        self.server_started_stream,
+                        zip_stream,
+                        cache_ranges,
+                        cached_resume,
+                        self.mpv.as_ref().is_some_and(supports_random_seek),
+                    );
                     // Sequential sources expose their packet window after FileLoaded.
                     // Keep the checkpoint until the target becomes seekable, unless
                     // the disk cache or local ZIP proxy already holds the resume position.
@@ -3113,6 +3137,11 @@ impl PlayerCore {
                     }
                 }
                 let duration = self.snapshot.read().duration_secs;
+                let cache_ranges = self
+                    .remote
+                    .disk
+                    .as_ref()
+                    .is_some_and(crate::disk_cache::Session::supports_ranges);
                 let disk_window = self.remote.disk.as_ref().and_then(|cache| {
                     cache.sequential_window(duration).or_else(|| {
                         // Only clamp seeking to a warm disk-cached span when random
@@ -3121,7 +3150,7 @@ impl PlayerCore {
                         if !limited && self.pending_seek_secs <= 0. {
                             return None;
                         }
-                        if supports_random_seek(mpv) {
+                        if cache_ranges || supports_random_seek(mpv) {
                             return None;
                         }
                         let probe = if self.pending_seek_secs > 0. {
@@ -3148,7 +3177,7 @@ impl PlayerCore {
                         snap.seek_blocked = window.is_none();
                     }
                 } else if limited && !skip_running {
-                    let random = supports_random_seek(mpv);
+                    let random = cache_ranges || supports_random_seek(mpv);
                     let window = if random { None } else { crate::remote::buffered_seek(mpv, position) };
                     let mut snap = self.snapshot.write();
                     if snap.token == self.token && snap.state != PlaybackState::Loading {
@@ -5372,6 +5401,21 @@ mod tests {
         assert!(slot.dispatch_at.is_none());
         slot.schedule_skip(2, false, start + Duration::from_millis(800));
         assert!(slot.dispatch_at.is_none());
+    }
+
+    #[test]
+    fn range_capable_cache_prevents_seek_clamping() {
+        // Confirmed byte-range cache overrides stale/errored mpv partially-seekable.
+        assert!(!super::remote_seek_blocked(true, false, false, true, false, false));
+        // Unconfirmed remote stream without random seek remains blocked.
+        assert!(super::remote_seek_blocked(true, false, false, false, false, false));
+        // Other seek-capable sources stay unblocked.
+        assert!(!super::remote_seek_blocked(true, true, false, false, false, false));
+        assert!(!super::remote_seek_blocked(true, false, true, false, false, false));
+        assert!(!super::remote_seek_blocked(true, false, false, false, true, false));
+        assert!(!super::remote_seek_blocked(true, false, false, false, false, true));
+        // Local files are never seek-blocked.
+        assert!(!super::remote_seek_blocked(false, false, false, false, false, false));
     }
 
     #[test]
