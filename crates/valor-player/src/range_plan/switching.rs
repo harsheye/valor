@@ -15,7 +15,7 @@ impl Alternate for Policy {
     fn other(self) -> Self {
         match self {
             Self::Adaptive => Self::Conservative,
-            Self::Conservative => Self::Adaptive,
+            Self::Conservative | Self::YtDlp => Self::Adaptive,
         }
     }
 }
@@ -23,6 +23,8 @@ impl Alternate for Policy {
 #[derive(Default)]
 pub(crate) struct Selector {
     chosen: Policy,
+    try_third: bool,
+    unavailable: bool,
     preference: (Policy, bool),
     sample: Option<(Instant, u64, u64)>,
     capacity: Option<(Instant, f64)>,
@@ -49,6 +51,25 @@ impl Selector {
         }
     }
 
+    pub fn transport_failed(&mut self) {
+        if !self.preference.1 {
+            self.unavailable = true;
+            if self.policy() == Policy::YtDlp {
+                self.interrupt();
+                self.chosen = Policy::Adaptive;
+            }
+        }
+    }
+
+    fn candidate(&self) -> Policy {
+        if self.try_third && !self.unavailable {
+            match self.chosen {
+                Policy::YtDlp => Policy::Conservative,
+                _ => Policy::YtDlp,
+            }
+        } else { self.chosen.other() }
+    }
+
     /// A seek or enforced wait invalidates the comparison, not the confirmed policy.
     pub fn interrupt(&mut self) {
         self.sample = None;
@@ -59,7 +80,7 @@ impl Selector {
 
     pub fn policy(&self) -> Policy {
         if self.trial.is_some() {
-            self.chosen.other()
+            self.candidate()
         } else {
             self.chosen
         }
@@ -99,7 +120,10 @@ impl Selector {
             if trial.count == 3 {
                 let improved = trial.sum / 3. >= trial.baseline * 1.25;
                 if improved {
-                    self.chosen = self.chosen.other();
+                    self.chosen = self.candidate();
+                    self.try_third = false;
+                } else {
+                    self.try_third = !self.try_third;
                 }
                 self.trial = None;
                 self.hold_until = Some(now + HOLD);
@@ -179,10 +203,22 @@ mod tests {
         }
     }
     #[test]
+    fn ytdlp_fallback_respects_lock_and_is_per_source() {
+        let mut selector = Selector::default();
+        selector.configure(YtDlp, false);
+        assert_eq!(selector.policy(), YtDlp);
+        selector.transport_failed();
+        assert_eq!(selector.policy(), Adaptive);
+        selector.configure(YtDlp, true);
+        selector.transport_failed();
+        assert_eq!(selector.policy(), YtDlp);
+    }
+
+    #[test]
     fn locked_downloader_resets_trials_and_ignores_slow_samples() {
         let mut selector = Selector::default();
         let now = Instant::now();
-        for policy in [Policy::Conservative, Policy::Adaptive] {
+        for policy in [Policy::Conservative, Policy::Adaptive, Policy::YtDlp] {
             selector.configure(policy, true);
             for i in 0..20 {
                 let speed = if i < 3 { 1000 } else { 10 };

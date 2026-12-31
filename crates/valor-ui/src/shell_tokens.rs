@@ -3,7 +3,7 @@ use egui::Color32;
 pub mod dimensions {
     pub const TITLEBAR_HEIGHT: f32 = 42.0;
     pub const WINDOW_BUTTON_WIDTH: f32 = 42.0;
-    pub const WINDOW_BUTTON_HEIGHT: f32 = 52.0;
+    pub const WINDOW_BUTTON_HEIGHT: f32 = TITLEBAR_HEIGHT;
     pub const TITLEBAR_SETTINGS_WIDTH: f32 = 40.0;
     pub const TOOLBAR_BUTTON_SIZE: f32 = crate::layout::TOOLBAR_BTN_H;
     pub const ICON_SIZE_TITLEBAR: f32 = 16.0;

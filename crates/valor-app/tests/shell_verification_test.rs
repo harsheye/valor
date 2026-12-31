@@ -196,8 +196,7 @@ fn test_shell_state_popups_mutual_exclusion() {
 }
 
 #[test]
-fn titlebar_labels_are_visible_and_separate_at_each_scale() {
-    let ctx = egui::Context::default();
+fn titlebar_and_history_labels_are_visible_and_separate_at_each_scale() {
     let tokens = ShellTokens::default();
     let icons = IconRegistry::new();
     let renderer = ShellRenderer::new(&tokens, &icons);
@@ -207,15 +206,17 @@ fn titlebar_labels_are_visible_and_separate_at_each_scale() {
         (1920.0, 1080.0, 1.25),
         (2560.0, 1440.0, 1.5),
     ] {
-        ctx.set_pixels_per_point(scale);
+        let ctx = egui::Context::default();
         let mut state = ShellState::new();
         state.selected_nav = valor_ui::shell_state::NavItem::History;
+        state.is_nav_collapsed = false;
         state.settings.skin_id = "amber-dark".into();
 
-        let raw_input = egui::RawInput {
+        let mut raw_input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(w / scale, h / scale))),
             ..Default::default()
         };
+        raw_input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
 
         let mut output = ctx.run_ui(raw_input, |ui| {
             let action = renderer.show(ui, &mut state, 1547, 12205);
@@ -225,7 +226,7 @@ fn titlebar_labels_are_visible_and_separate_at_each_scale() {
         output.textures_delta.clear();
         let titlebar =
             Rect::from_min_size(Pos2::ZERO, vec2(w / scale, dimensions::TITLEBAR_HEIGHT));
-        let label = |name: &str| {
+        let label = |name: &str, region: Rect| {
             output
                 .shapes
                 .iter()
@@ -235,14 +236,16 @@ fn titlebar_labels_are_visible_and_separate_at_each_scale() {
                     };
                     let bounds = Rect::from_min_size(text.pos, text.galley.size());
                     (text.galley.text() == name
-                        && titlebar.intersect(shape.clip_rect).contains_rect(bounds))
+                        && region.intersect(shape.clip_rect).contains_rect(bounds))
                     .then_some(bounds)
                 })
                 .unwrap_or_else(|| panic!("missing or clipped {name} at scale {scale}"))
         };
-        let file = label("File");
-        let page = label("History");
-        assert!(file.right() < page.left());
-        assert!(page.right() < titlebar.right() - dimensions::WINDOW_BUTTON_WIDTH * 3.);
+        let file = label("File", titlebar);
+        assert!(file.right() < titlebar.right() - dimensions::WINDOW_BUTTON_WIDTH * 3.);
+        // History appears in the navigation/content area below the title bar.
+        let body = Rect::from_min_max(titlebar.left_bottom(), Pos2::new(w / scale, h / scale));
+        let history = label("History", body);
+        assert!(file.bottom() < history.top());
     }
 }

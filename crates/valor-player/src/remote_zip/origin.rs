@@ -286,13 +286,42 @@ impl Archive {
                 };
             at >= start && at <= end && n >= super::PAGE
         });
+        let worker = media.and_then(|m| {
+            let cfg = *m.config.lock();
+            let policy = m.meter.ranges(0).downloader.unwrap_or(cfg.downloader);
+            (policy == crate::range_plan::Policy::YtDlp &&
+                (cfg.lock_downloader || !m.meter.3.load(std::sync::atomic::Ordering::Acquire)))
+                .then(|| (self.url.clone(), self.tag.clone().unwrap_or_default(), self.len, cfg.lock_downloader))
+        });
         let stop = request.stopped.clone();
         let (tx, rx) = crossbeam_channel::bounded(1);
         runtime()?.spawn(async move {
             let result = tokio::select! {
                 biased;
                 _ = stop.cancelled() => Err(CANCELLED),
-                result = download_stream(req, expected, n as usize, meter, access, landing, on_chunk) => result,
+                result = async {
+                    let mut on_chunk = on_chunk;
+                    if let (Some((url, tag, len, locked)), Some(m)) = (worker, meter.as_ref()) {
+                        let _active = m.begin();
+                        match crate::ytdlp::download(&url, &tag, start, end, len, |chunk| {
+                            m.record(chunk.len());
+                            on_chunk(chunk)
+                        }).await {
+                            Ok(result) => return result,
+                            Err(error) => {
+                                eprintln!("yt-dlp ZIP range {start}-{end} failed: {error}, locked={locked}");
+                                // The worker does not expose Retry-After. Apply the native
+                                // minimum backoff before another request reaches this origin.
+                                m.defer_until(std::time::Instant::now() + Duration::from_secs(1));
+                                if locked { return Err(RANGE); }
+                                m.3.store(true, std::sync::atomic::Ordering::Release);
+                                // Let the caller's retry budget and cooldown govern fallback.
+                                return Err(RANGE);
+                            }
+                        }
+                    }
+                    download_stream(req, expected, n as usize, meter, access, landing, on_chunk).await
+                } => result,
             };
             // select drops the losing future, including the response body or
             // pending header exchange, before the permit becomes available.

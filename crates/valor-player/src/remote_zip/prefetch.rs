@@ -483,8 +483,9 @@ impl Media {
         let eligible = !small && state.retry.is_empty();
         let previous = state.selector.policy();
         state.selector.configure(config.downloader, config.lock_downloader);
+        if self.meter.3.load(Ordering::Acquire) { state.selector.transport_failed(); }
         let policy = state.selector.observe(now, bytes, first, window.rate, eligible);
-        self.meter.scheduling((!small).then_some(policy), window.rate);
+        self.meter.scheduling((!small || policy == crate::range_plan::Policy::YtDlp).then_some(policy), window.rate);
         if policy != previous {
             state.sample = None;
             state.prev_bps = 0;

@@ -6,6 +6,7 @@ mod auto_quality;
 mod remote;
 mod range_plan;
 mod transfer;
+mod ytdlp;
 pub use transfer::{RangeStats, TransferStats};
 pub mod disk_cache;
 pub mod downloader_test;

@@ -1394,7 +1394,7 @@ fn vlc_transport_and_feedback() {
 }
 
 #[test]
-fn vlc_fullscreen_floats_without_header() {
+fn vlc_fullscreen_docks_controls_without_header() {
     let tokens = crate::shell_tokens::ShellTokens::from_skin_id("vlc");
     let snap = valor_player::PlayerSnapshot::default();
     for width in [760., 1280., 3440.] {
@@ -1426,8 +1426,8 @@ fn vlc_fullscreen_floats_without_header() {
                 ),
                 egui::Shape::Rect(r) if r.fill == expected_surface => {
                     assert_eq!(r.rect.center().x, rect.center().x);
-                    assert_eq!(r.rect.width(), (width - 24.).min(900.));
-                    assert_eq!(r.rect.bottom(), rect.bottom() - 32.);
+                    assert_eq!(r.rect.width(), width);
+                    assert_eq!(r.rect.bottom(), rect.bottom());
                     found = true;
                 }
                 _ => {}

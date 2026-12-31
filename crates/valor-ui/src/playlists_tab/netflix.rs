@@ -547,6 +547,7 @@ mod tests {
         let ctx = egui::Context::default();
         let tokens = ShellTokens::from_skin_id("netflix");
         let mut state = ShellState::new();
+        state.settings.skin_id = "netflix".into();
         state.playlists.push(Collection {
             id: "test".into(),
             name: "Weekend".into(),

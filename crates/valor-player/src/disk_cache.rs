@@ -2666,8 +2666,9 @@ impl RangePool {
                 && self.retry_after.get(&first_block).is_none_or(|(until, _)| now >= *until);
             let previous = self.selector.policy();
             self.selector.configure(limits.downloader, limits.locked);
+            if shared.meter.3.load(Ordering::Acquire) { self.selector.transport_failed(); }
             let policy = self.selector.observe(now, stats.bytes, first_missing, rate, eligible);
-            shared.meter.scheduling(large.then_some(policy), rate);
+            shared.meter.scheduling((large || policy == crate::range_plan::Policy::YtDlp).then_some(policy), rate);
             if previous != policy {
                 self.parallel.sample = None;
                 self.parallel.baseline = None;
@@ -2735,12 +2736,12 @@ impl RangePool {
                     });
                     self.active.insert(req_id, req_state.clone());
                     let active_at_send = self.active.len();
-                    to_spawn.push((req_state, active_at_send));
+                    to_spawn.push((req_state, active_at_send, policy, limits.locked));
                 }
             }
         }
 
-        for (req_state, active_at_send) in to_spawn {
+        for (req_state, active_at_send, policy, locked) in to_spawn {
             let client = self.client.clone();
             let url = source.to_owned();
             let validator = validator.to_owned();
@@ -2754,6 +2755,7 @@ impl RangePool {
                     size,
                     req_state,
                     active_at_send,
+                    policy, locked,
                     shared,
                     done_tx,
                 )
@@ -2799,6 +2801,7 @@ async fn run_segment_request(
     size: u64,
     req_state: Arc<ActiveRequest>,
     active_at_send: usize,
+    policy: crate::range_plan::Policy, locked: bool,
     shared: Arc<Shared>,
     done_tx: crossbeam_channel::Sender<RequestOutcome>,
 ) {
@@ -2815,7 +2818,29 @@ async fn run_segment_request(
             log_guard.end_reason = reason;
             OutcomeKind::Cancelled
         }
-        res = fetch_segment(&client, &url, &validator, size, &req_state, active_at_send, &shared) => {
+        res = async {
+            if policy == crate::range_plan::Policy::YtDlp {
+                let mut pos = req_state.start;
+                let end = pos + req_state.len - 1;
+                match crate::ytdlp::download(&url, &validator, pos, end, size, |chunk| {
+                    write_segment(&shared, &req_state, pos, chunk)?;
+                    pos += chunk.len() as u64;
+                    Ok(())
+                }).await {
+                    Ok(result) => return result,
+                    Err(error) => {
+                        eprintln!("yt-dlp direct request {} at {} failed: {error}, locked={locked}", req_state.id, pos);
+                        if locked {
+                            shared.state.lock().failed = true;
+                        } else {
+                            shared.meter.3.store(true, Ordering::Release);
+                        }
+                        return Err(("yt-dlp", OutcomeKind::Failed { requeue_immediate: !locked }));
+                    }
+                }
+            }
+            fetch_segment(&client, &url, &validator, size, &req_state, active_at_send, &shared).await
+        } => {
             match res {
                 Ok(()) => {
                     log_guard.end_reason = "complete";
@@ -3000,6 +3025,17 @@ async fn fetch_segment(
         if take == 0 {
             continue;
         }
+        write_segment(shared, req_state, pos, &chunk[..take])?;
+        started.first = None;
+        pos += take as u64;
+    }
+    Ok(())
+}
+
+fn write_segment(shared: &Shared, req_state: &ActiveRequest, pos: u64, chunk: &[u8])
+    -> Result<(), (&'static str, OutcomeKind)> {
+    let take = chunk.len();
+    {
         let elapsed_ms = req_state
             .started_at
             .elapsed()
@@ -3044,8 +3080,7 @@ async fn fetch_segment(
                     shared.meter.record(n as usize);
                     req_state.bytes.fetch_add(n, Ordering::AcqRel);
                 }
-                started.first = None;
-                pos += take as u64;
+
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {
                 let reason = req_state.cancel_reason.lock().unwrap_or("stopped");
@@ -4607,6 +4642,14 @@ mod tests {
         assert!(headers.contains("Content-Range: bytes 10-19/100"));
     }
 
+    // These mock origins assert native range request boundaries and retry counts.
+    fn native_range_config() -> NetworkCache {
+        NetworkCache {
+            downloader: valor_core::settings::Downloader::Adaptive,
+            ..NetworkCache::default()
+        }
+    }
+
     #[test]
     fn download_retries_cold_origin_and_resumes_after_mid_stream_drop() {
         let _dir_guard = shared_root_lock();
@@ -4673,7 +4716,7 @@ mod tests {
             }
         });
 
-        let session = Session::start_with_resume(&url, NetworkCache::default(), false).unwrap();
+        let session = Session::start_with_resume(&url, native_range_config(), false).unwrap();
         let resp = ureq::get(&session.url).call().unwrap();
         let got = resp.into_body().read_to_vec().unwrap();
         assert_eq!(got, expected);
@@ -4822,7 +4865,7 @@ mod tests {
             }
         });
 
-        let session = Session::start_with_resume(&url, NetworkCache::default(), false).unwrap();
+        let session = Session::start_with_resume(&url, native_range_config(), false).unwrap();
         session.set_duration(24.0); // 1 MiB/s -> 30s window covers full 24 MiB
         let resp = ureq::get(&session.url).call().unwrap();
         let got = resp
@@ -4953,7 +4996,7 @@ mod tests {
             }
         });
 
-        let session = Session::start_with_resume(&url, NetworkCache::default(), false).unwrap();
+        let session = Session::start_with_resume(&url, native_range_config(), false).unwrap();
         // 32 MiB / 2s = 16 MiB/s bitrate -> slow paced server (< 1.5x bitrate) opens 3rd connection and triggers 429.
         session.set_duration(2.0);
         // Read initial 1 MiB (verifies mid-body disconnect at 512 KiB recovered cleanly).
@@ -5180,7 +5223,7 @@ mod tests {
             }
         });
 
-        let session = Session::start_with_resume(&url, NetworkCache::default(), false).unwrap();
+        let session = Session::start_with_resume(&url, native_range_config(), false).unwrap();
         // 24 MiB / 1.5s = 16 MiB/s -> slow paced server (< 1.5x bitrate) ramps >2 connections and triggers 403.
         session.set_duration(1.5);
         let resp = ureq::get(&session.url).call().unwrap();
@@ -5263,7 +5306,7 @@ mod tests {
             }
         });
 
-        let session = Session::start_with_resume(&url, NetworkCache::default(), false).unwrap();
+        let session = Session::start_with_resume(&url, native_range_config(), false).unwrap();
         let deadline = Instant::now() + Duration::from_secs(12);
         while Instant::now() < deadline && session.issue().is_none() {
             thread::sleep(Duration::from_millis(50));

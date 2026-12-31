@@ -539,6 +539,7 @@ pub enum Downloader {
     #[default]
     Adaptive,
     Conservative,
+    YtDlp,
 }
 
 impl Downloader {
@@ -546,6 +547,7 @@ impl Downloader {
         match self {
             Self::Adaptive => "Buffer-based",
             Self::Conservative => "Throughput-based",
+            Self::YtDlp => "yt-dlp",
         }
     }
 }
@@ -586,7 +588,7 @@ fn default_player_ram() -> i32 {
 impl Default for NetworkCache {
     fn default() -> Self {
         Self {
-            downloader: Downloader::Adaptive,
+            downloader: Downloader::YtDlp,
             lock_downloader: false,
             disk_enabled: true,
             disk_mb: 3000,
@@ -1516,7 +1518,7 @@ mod tests {
         }
         let saved: Settings = toml::from_str("version = 1\n[network_cache]\nram_mib = 40").unwrap();
         assert_eq!(saved.network_cache.ram_split(), (32, 8));
-        assert_eq!(saved.network_cache.downloader, Downloader::Adaptive);
+        assert_eq!(saved.network_cache.downloader, Downloader::YtDlp);
         assert!(!saved.network_cache.lock_downloader);
         s.network_cache.downloader = Downloader::Conservative;
         s.network_cache.lock_downloader = true;

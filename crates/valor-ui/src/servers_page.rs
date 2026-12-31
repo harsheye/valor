@@ -2701,6 +2701,7 @@ mod tests {
         let ctx = egui::Context::default();
         crate::cnx_theme::install_cnx_fonts(&ctx);
         let mut state = ShellState::new();
+        state.settings.skin_id = "netflix".into();
         state.settings_reduce_motion = true;
         state.settings.media_servers.push(valor_core::settings::MediaServerConfig {
             id: "peer".into(), name: "Studio".into(), kind: "valor".into(),
@@ -2771,6 +2772,7 @@ mod tests {
         let ctx = egui::Context::default();
         let tokens = ShellTokens::from_skin_id("netflix");
         let mut state = ShellState::new();
+        state.settings.skin_id = "netflix".into();
         for populated in [false, true] {
             if populated {
                 for n in 0..3 {

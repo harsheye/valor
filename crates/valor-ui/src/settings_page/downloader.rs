@@ -9,14 +9,14 @@ use valor_core::settings::{Downloader, NetworkCache};
 
 use egui::{pos2, vec2, Align2, FontId, RichText, Sense, Stroke};
 use valor_player::downloader_test::Reading;
-const MODES: [Downloader; 2] = [Downloader::Adaptive, Downloader::Conservative];
+const MODES: [Downloader; 3] = [Downloader::Adaptive, Downloader::Conservative, Downloader::YtDlp];
 
 #[derive(Default, Clone)]
 struct Run {
     link: String,
     duration: String,
-    samples: [Vec<(f64, f64)>; 2],
-    results: [Option<Reading>; 2],
+    samples: [Vec<(f64, f64)>; MODES.len()],
+    results: [Option<Reading>; MODES.len()],
 }
 #[derive(Default)]
 pub(crate) struct Tester {
@@ -356,7 +356,7 @@ impl Tester {
                     self.pending = None;
                     self.current = None;
                 }
-            } else if action_button(ui, "Compare both", ButtonVariant::Primary, t).clicked() {
+            } else if action_button(ui, "Compare all", ButtonVariant::Primary, t).clicked() {
                 compare = true;
             }
         });
@@ -432,7 +432,7 @@ impl Tester {
             ui.colored_label(t.warning, "Enter a positive runtime or leave it blank.");
         } else if valid && (compare || single.is_some()) {
             self.start(
-                single.map_or_else(|| vec![0, 1], |i| vec![i]),
+                single.map_or_else(|| (0..MODES.len()).collect(), |i| vec![i]),
                 duration.unwrap_or_default(),
                 ui.ctx().clone(),
             );
@@ -455,7 +455,7 @@ impl Tester {
             .iter()
             .any(|v| matches!(v, Some(Reading::Complete { small: true, .. })))
         {
-            ui.weak("Small files use the same scheduler in both modes.");
+            ui.weak("Small files share scheduling between the two built-in modes.");
         }
         ui.horizontal_wrapped(|ui| {
             super::toggle(
@@ -506,6 +506,7 @@ fn chart(ui: &mut Ui, t: &ShellTokens, run: &Run) {
     for (label, color) in [
         ("Buffer-based", t.accent),
         ("Throughput-based", t.text_primary),
+        ("yt-dlp", t.warning),
     ] {
         p.circle_filled(pos2(lx + 4., ly), 4., color);
         let g = p.layout_no_wrap(label.into(), FontId::proportional(12.), t.text_secondary);
@@ -621,7 +622,7 @@ fn chart(ui: &mut Ui, t: &ShellTokens, run: &Run) {
         );
         p.galley(pill.center() - g.size() * 0.5, g, t.text_secondary);
     } else {
-        for (line, color) in run.samples.iter().zip([t.accent, t.text_primary]) {
+        for (line, color) in run.samples.iter().zip([t.accent, t.text_primary, t.warning]) {
             if line.len() > 1 {
                 let pts: Vec<_> = line.iter().map(|&(x, y)| point(x, y)).collect();
                 let mut mesh = egui::Mesh::default();
@@ -651,7 +652,7 @@ fn table(ui: &mut Ui, t: &ShellTokens, run: &Run, default: &mut Downloader) {
         .id_salt("downloader_results")
         .show(ui, |ui| {
             let w = ui.available_width().max(590.);
-            let (r, _) = ui.allocate_exact_size(vec2(w, 132.), Sense::hover());
+            let (r, _) = ui.allocate_exact_size(vec2(w, 40. + 46. * MODES.len() as f32), Sense::hover());
             let p = ui.painter_at(r);
             p.rect_filled(r, 8, t.card_fill);
             p.rect_filled(
@@ -715,7 +716,7 @@ fn table(ui: &mut Ui, t: &ShellTokens, run: &Run, default: &mut Downloader) {
                 p.hline(
                     x(0)..=x(0) + 20.,
                     cy,
-                    Stroke::new(3., [t.accent, t.text_primary][i]),
+                    Stroke::new(3., [t.accent, t.text_primary, t.warning][i]),
                 );
                 p.text(
                     pos2(x(0) + 28., cy),
@@ -824,7 +825,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let labels = frame(vec![]);
-        for text in ["3.25 MB/s", "0.93 s", "Playback 4.0 MB/s"] {
+        for text in ["yt-dlp", "Compare all", "3.25 MB/s", "0.93 s", "Playback 4.0 MB/s"] {
             assert!(labels.iter().any(|(s, _)| s == text), "{labels:?}");
         }
         for label in ["Throughput-based", "Save default"] {

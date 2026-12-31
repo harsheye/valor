@@ -2760,7 +2760,7 @@ fn render_general_tab(
         ui.ctx().data_mut(|d| d.insert_temp(whats_new_id, true));
     }
     if whats_new_open {
-        // Published notes: docs/releases/v1.2.1.md and the v1.2.1 package tag.
+        // Published notes: docs/releases/v1.3.0.md and the v1.3.0 package tag.
         let mut close = false;
         let bounds = ui.ctx().content_rect();
         let modal = egui::Modal::new(Id::unique("valor_whats_new_modal"))
@@ -2780,7 +2780,7 @@ fn render_general_tab(
                         close = ui.button("×").on_hover_text("Dismiss").clicked();
                     });
                 });
-                ui.colored_label(pal.text_muted, "Version 1.2.1   ·   December 29, 2026");
+                ui.colored_label(pal.text_muted, "Version 1.3.0   ·   December 31, 2026");
                 ui.add_space(12.0);
                 egui::ScrollArea::vertical()
                     .max_height((bounds.height() - 210.0).max(80.0))
@@ -2792,8 +2792,8 @@ fn render_general_tab(
                             .corner_radius(6)
                             .show(ui, |ui| {
                                 ui.colored_label(pal.accent, RichText::new("NEW").strong());
-                                section_title(ui, "Remote previews in the Netflix theme", pal);
-                                ui.label("Direct links and ZIPs open in the full title view. Videos, ZIPs and torrents share the same loading layout.");
+                                section_title(ui, "VLC skin and playback controls", pal);
+                                ui.label("Use the VLC skin for compact settings, in-player controls and picture-in-picture playback.");
                                 ui.add_space(8.0);
                                 if ui.link("Explore Playback →").clicked() {
                                     state.settings_section = 0;

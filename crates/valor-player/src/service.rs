@@ -514,8 +514,8 @@ impl PlayerService {
             let _ = init.set_option("video-sync", "audio");
             let _ = init.set_option("cache", "yes");
             let _ = init.set_option("cache-secs", 120.0_f64);
-            let _ = init.set_option("cache-pause", "no");
-            let _ = init.set_option("cache-pause-initial", "no");
+            init.set_option("cache-pause", "yes")?;
+            init.set_option("cache-pause-initial", "yes")?;
             let _ = init.set_option("cache-pause-wait", 0.5_f64);
             // The rolling cache lives upstream. Avoid mpv's unbounded second copy.
             let _ = init.set_option("cache-on-disk", "no");
@@ -4931,14 +4931,10 @@ fn configure_stream_buffer(mpv: &Mpv, config: NetworkCache, remote: &mut crate::
     remote.zip_buffer = zip.then(|| {
         // Avoid filling the whole buffer before the first bookmark lookup, and
         // start playback as soon as buffered frames arrive.
-        let _ = mpv.set_property("cache-pause-initial", "no");
         let window = 6;
         configure_zip_buffer(mpv, config, window);
         (config, window)
     });
-    if !zip {
-        let _ = mpv.set_property("cache-pause-initial", "no");
-    }
 }
 
 fn set_packet_limits(mpv: &Mpv, config: NetworkCache) {
@@ -5574,6 +5570,21 @@ mod tests {
                 assert!(start.elapsed().as_secs() < 5, "{:?}", snapshot.state);
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
+        }
+    }
+
+    #[test]
+    fn remote_streams_enable_adaptive_buffering() {
+        use super::*;
+        let player = PlayerService::spawn(None);
+        let mut core = player.core.lock();
+        let PlayerCore { mpv, remote, .. } = &mut *core;
+        let m = mpv.as_ref().unwrap();
+        for path in ["https://example.invalid/video.mkv", "http://127.0.0.1:1234/valor-zip/a/video.mkv"] {
+            configure_stream_buffer(m, NetworkCache::default(), remote, std::path::Path::new(path));
+            assert!(m.get_property::<bool>("cache-pause").unwrap());
+            assert!(m.get_property::<bool>("cache-pause-initial").unwrap());
+            assert_eq!(m.get_property::<f64>("cache-pause-wait").unwrap(), 5.);
         }
     }
 

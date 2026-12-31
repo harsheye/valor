@@ -8772,6 +8772,7 @@ mod redesign_tests {
         let icons = IconRegistry::new();
         let renderer = ShellRenderer::new(&tokens, &icons);
         let mut state = ShellState::new();
+        state.settings.skin_id = "netflix".into();
         state.this_pc_view = crate::shell_state::ThisPcViewMode::Icons;
         state.add_folder("/Desktop".into());
         state.add_folder("/Downloads".into());

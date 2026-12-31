@@ -27,7 +27,7 @@ pub struct RangeStats {
 /// Count upstream payload only. Group concurrent reads in 50 ms buckets so
 /// the last second is bounded even during high-throughput prefetch.
 #[derive(Default)]
-pub(crate) struct Meter(Mutex<Window>, std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicUsize);
+pub(crate) struct Meter(Mutex<Window>, std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicUsize, pub(crate) std::sync::atomic::AtomicBool);
 
 pub(crate) struct Request<'a>(&'a Meter);
 

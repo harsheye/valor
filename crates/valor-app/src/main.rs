@@ -39,6 +39,7 @@ fn main() -> eframe::Result<()> {
     if args.first().is_some_and(|arg| arg == "--valor-downloader-test") {
         use valor_core::settings::Downloader;
         let policy = match args.get(1).map(String::as_str) {
+            Some("ytdlp") => Downloader::YtDlp,
             Some("adaptive") => Downloader::Adaptive,
             Some("conservative") => Downloader::Conservative,
             _ => return Ok(()),
