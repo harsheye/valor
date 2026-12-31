@@ -240,8 +240,10 @@ pub fn reveal(ui: &Ui, r: Rect) -> Rect {
     r.shrink2(r.size() * 0.04 * f).translate(vec2(0., 12. * f))
 }
 
-/// Clipped slide-up + fade reveal for text galleys during sidebar page switches.
-/// Respects Reduce Motion and is a no-op once the transition settles (`t >= 1.0`).
+/// Snappy word-stretch pull-in reveal inspired by kinetic editorial titles.
+/// Words start horizontally expanded apart with wide inter-word gaps, then snap
+/// sharply into their resting positions with quartic ease-out and fade in.
+/// Respects Reduce Motion and is a zero-cost no-op once settled (`t >= 1.0`).
 pub fn paint_text_reveal(
     ui: &Ui,
     galley: std::sync::Arc<Galley>,
@@ -257,17 +259,56 @@ pub fn paint_text_reveal(
         ui.painter().galley(pos, galley, color);
         return;
     }
-    let delay = delay.clamp(0., 0.65);
-    let local = ease(((t - delay) / (1. - delay).max(0.01)).clamp(0., 1.));
-    if local <= 0.001 {
+    let delay = delay.clamp(0., 0.55);
+    let raw = ((t - delay) / (1. - delay).max(0.01)).clamp(0., 1.);
+    // Quartic ease-out: snappy kinetic pull-in that locks cleanly at rest.
+    let snap = 1. - (1. - raw).powi(4);
+    if snap <= 0.001 {
         return;
     }
+    let text = galley.text();
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if words.len() >= 2 && galley.rows.len() == 1 {
+        let font = galley
+            .job
+            .sections
+            .first()
+            .map(|s| s.format.font_id.clone())
+            .unwrap_or_else(|| FontId::proportional(20.));
+        let painter = ui.painter();
+        let space_w = painter.layout_no_wrap(" ".into(), font.clone(), color).size().x;
+        let stretch = (1. - snap) * (galley.size().x * 0.42).clamp(28., 110.);
+        let step_stretch = stretch / (words.len().saturating_sub(1).max(1) as f32);
+        let alpha = (raw * 2.2).clamp(0., 1.);
+        let fg = color.gamma_multiply(alpha);
+        let mut cursor_x = pos.x;
+        let clip_rect = painter.clip_rect();
+        for (i, word) in words.iter().enumerate() {
+            let wg = painter.layout_no_wrap((*word).to_owned(), font.clone(), color);
+            let ww = wg.size().x;
+            let draw_x = cursor_x + step_stretch * i as f32;
+            let draw_pos = pos2(draw_x, pos.y + (1. - snap) * 4.);
+            painter
+                .with_clip_rect(clip_rect)
+                .galley_with_override_text_color(draw_pos, wg, fg);
+            cursor_x += ww + space_w;
+        }
+        return;
+    }
+    // Single-word / multi-line fallback: crisp clipped slide-up + horizontal pull-in.
     let line_rect = Rect::from_min_size(pos, galley.size());
-    let clip = ui.painter().clip_rect().intersect(line_rect.expand2(vec2(2., 2.)));
-    let slide_y = (1. - local) * (galley.size().y.min(36.) * 0.85 + 4.);
-    ui.painter()
-        .with_clip_rect(clip)
-        .galley_with_override_text_color(pos + vec2(0., slide_y), galley, color.gamma_multiply(local));
+    let clip = ui
+        .painter()
+        .clip_rect()
+        .intersect(line_rect.expand2(vec2(28., 2.)));
+    let slide_x = (1. - snap) * 18.;
+    let slide_y = (1. - snap) * (galley.size().y.min(36.) * 0.65 + 3.);
+    let alpha = (raw * 2.0).clamp(0., 1.);
+    ui.painter().with_clip_rect(clip).galley_with_override_text_color(
+        pos + vec2(slide_x, slide_y),
+        galley,
+        color.gamma_multiply(alpha),
+    );
 }
 
 /// Draw a single-line heading with the shared clipped text-reveal animation.
@@ -355,6 +396,44 @@ mod tests {
         assert_eq!(done_pos, pos);
         let (red_pos, _, _) = sample(0.2, true).expect("reduced text");
         assert_eq!(red_pos, pos);
+    }
+
+    #[test]
+    fn multi_word_reveal_stretches_then_locks() {
+        let ctx = Context::default();
+        let pos = pos2(24., 40.);
+        let color = Color32::WHITE;
+        let sample_words = |progress: f32, is_reduced: bool| {
+            let mut out = ctx.run_ui(RawInput::default(), |ui| {
+                page(ui.ctx(), progress, is_reduced);
+                let galley = ui
+                    .painter()
+                    .layout_no_wrap("Continue Watching Now".into(), FontId::proportional(24.), color);
+                paint_text_reveal(ui, galley, pos, color, 0.);
+            });
+            out.textures_delta.clear();
+            out.shapes
+                .into_iter()
+                .filter_map(|s| match s.shape {
+                    Shape::Text(t) => Some((t.galley.text().to_owned(), t.pos.x)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let mid = sample_words(0.25, false);
+        let late = sample_words(0.75, false);
+        assert_eq!(mid.len(), 3);
+        assert_eq!(late.len(), 3);
+        // Word spacing shrinks sharply as the reveal pulls in.
+        assert!(mid[2].1 - mid[0].1 > late[2].1 - late[0].1);
+        // Settled renders the single unsplit galley at pos.x.
+        let done = sample_words(1., false);
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].1, pos.x);
+        // Reduce Motion skips stretch immediately.
+        let red = sample_words(0.1, true);
+        assert_eq!(red.len(), 1);
+        assert_eq!(red[0].1, pos.x);
     }
 
     #[test]
