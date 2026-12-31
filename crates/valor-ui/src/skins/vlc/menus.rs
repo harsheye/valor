@@ -1244,7 +1244,9 @@ pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut V
             ui.painter().hline(ftr.x_range(), ftr.top(), Stroke::new(1., tk.divider_dim));
             let full_r = Rect::from_min_size(egui::pos2(ftr.left() + 20., ftr.center().y - 16.), vec2(160., 32.));
             let mut full_ui = ui.new_child(egui::UiBuilder::new().max_rect(full_r));
-            if components::button(&mut full_ui, &tk, 160., None, "Open full settings", false).clicked() {
+            if components::button(&mut full_ui, &tk, 160., None, "Open full settings", false).clicked()
+                || settings::reset_requested(ctx, false)
+            {
                 c.action_mut().vlc_open_settings = Some(7);
                 ctx.data_mut(|d| d.remove::<bool>(synced_id));
                 close = true;

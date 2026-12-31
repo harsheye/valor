@@ -685,6 +685,9 @@ pub(super) fn render(
             &mut action,
         );
     }
+    if crate::skins::vlc::settings::reset_requested(ui.ctx(), true) {
+        confirm_dialog = Some(ConfirmDialogKind::ResetDefaults);
+    }
     if let Some(kind) = confirm_dialog {
         if let Some(act) = render_confirmation_dialog(ui, state, mt, kind, &mut confirm_dialog) {
             action = act;
@@ -2697,11 +2700,7 @@ fn render_general_tab(
         &format!("Version {}", env!("CARGO_PKG_VERSION")),
         None,
         36.0,
-        |ui, _| {
-            if dark_button(ui, "Reset defaults", 120.0, pal).clicked() {
-                *confirm_dialog = Some(ConfirmDialogKind::ResetDefaults);
-            }
-        },
+        |_, _| {},
     );
     if software_update_row(ui, tokens, state.update_label.as_deref()).clicked() {
         state.update_check_requested = state.update_label.is_none();

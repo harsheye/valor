@@ -4,7 +4,7 @@ This inventory covers the 182 added rows rendered through `setting_row_spec`. Ex
 
 The [search index](../crates/valor-ui/src/skins/vlc/catalog.rs) links each added label to a global category and, where rendered, a player page. The VLC column lists related options inspected in [VideoLAN’s core configuration](https://github.com/videolan/vlc/blob/master/src/libvlc-module.c) and [image adjustment filter](https://github.com/videolan/vlc/blob/master/modules/video_filter/adjust.c). These are reference points. Units and available modes differ in libmpv. A dash means no verified upstream match. For example, time-shift granularity controls chunk size and cannot directly limit total storage.
 
-**134 rows have bindings in this change.** Pending means no playback or persistence binding established here for this row, even if a similar function exists elsewhere. File indicates the player modal only. Global indicates defaults. Short skip is shared. No raw VLC command line, remote service, plugin or credential is enabled by this mapping.
+**135 rows have bindings in this change.** Pending means no playback or persistence binding established here for this row, even if a similar function exists elsewhere. File indicates the player modal only. Global indicates defaults. Short skip is shared. No raw VLC command line, remote service, plugin or credential is enabled by this mapping.
 
 ## How changes reach playback
 
@@ -27,7 +27,7 @@ The [search index](../crates/valor-ui/src/skins/vlc/catalog.rs) links each added
 | Log format | — | Plain text or escaped HTML. |
 | Collect playback statistics | — | Global and player · sample decoder drops, packet bitrates and decoder buffer in memory. Disabling clears samples and keeps transfer controls available. |
 | Open configurations folder | — | Open the parent directory of Valor’s config.toml in the system file manager |
-| Reset all settings | — | Pending |
+| Reset all settings | — | Both panels open the global confirmation. Confirming restores Valor defaults, including credentials, servers and sharing rules. Per-file overrides are retained. |
 | Write to the system log | — | Unix syslog with the same restricted event fields. |
 | Include debug messages in the system log | — | Allow debug-level events in Unix syslog. |
 | System log identity | — | Validated application tag prefix, default Valor. |

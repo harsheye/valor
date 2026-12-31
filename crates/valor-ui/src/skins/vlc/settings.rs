@@ -301,6 +301,42 @@ pub(crate) fn setting_row_spec(
     control(&mut ctrl_ui);
 }
 
+pub(crate) fn reset_requested(ctx: &egui::Context, consume: bool) -> bool {
+    let id = Id::unique("vlc_confirm_reset_defaults");
+    ctx.data_mut(|data| {
+        if consume { data.remove_temp::<bool>(id) } else { data.get_temp::<bool>(id) }
+    }).unwrap_or(false)
+}
+
+fn reset_button(ui: &mut Ui, tk: &VlcThemeTokens) {
+    if small_action_button(ui, "Reset", tk.bg_a4, tk.fg_1, tk.bg_a2).clicked() {
+        ui.data_mut(|data| data.insert_temp(Id::unique("vlc_confirm_reset_defaults"), true));
+        ui.ctx().request_repaint();
+    }
+}
+
+#[test]
+fn vlc_reset_requests_confirmation_once() {
+    let ctx = egui::Context::default();
+    let frame = |events| {
+        let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+            reset_button(ui, &VlcThemeTokens::for_dark(true));
+        });
+        output.textures_delta.clear();
+    };
+    frame(vec![]);
+    assert!(!reset_requested(&ctx, false));
+    let pos = pos2(50., 16.);
+    for pressed in [true, false] {
+        frame(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+            pos, pressed, button: egui::PointerButton::Primary, modifiers: Default::default(),
+        }]);
+    }
+    assert!(reset_requested(&ctx, false));
+    assert!(reset_requested(&ctx, true));
+    assert!(!reset_requested(&ctx, true));
+}
+
 pub fn render_global_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut GlobalSettingsState) -> bool {
     let mut changed = false;
 
@@ -449,16 +485,8 @@ pub fn render_global_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut GlobalSe
             tk,
             32.0,
             "Reset all settings",
-            Some("Restore every preference back to its default value."),
-            |ui| {
-                small_action_button(
-                    ui,
-                    "Reset",
-                    Color32::from_rgb(0x1A, 0x11, 0x11),
-                    Color32::from_rgb(0xD3, 0x37, 0x18),
-                    Color32::from_rgb(0x28, 0x15, 0x15),
-                );
-            },
+            Some("Review and confirm resetting app preferences, credentials and saved servers."),
+            |ui| reset_button(ui, tk),
         );
 
         ui.add_space(20.0);
