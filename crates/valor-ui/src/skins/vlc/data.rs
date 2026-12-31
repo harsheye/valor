@@ -49,6 +49,7 @@ pub struct Preferences {
     pub outro: bool,
     pub preview: bool,
     pub decoder: String,
+    pub cast_encoder: usize,
     pub cache: bool,
     pub cache_mb: i32,
     pub language: String,
@@ -124,6 +125,7 @@ impl Preferences {
             outro: s.auto_skip_outro,
             preview: s.timeline_peek,
             decoder: s.decoding_mode.clone(),
+            cast_encoder: super::settings_pages::encoder_index(&s.cast),
             cache: s.network_cache.disk_enabled,
             cache_mb: s.network_cache.disk_mb,
             language: s.default_audio_lang.clone(),
@@ -205,6 +207,7 @@ impl Preferences {
         s.auto_skip_outro = self.outro;
         s.timeline_peek = self.preview;
         s.decoding_mode = self.decoder.clone();
+        super::settings_pages::apply_encoder(&mut s.cast, self.cast_encoder);
         s.network_cache.disk_enabled = self.cache;
         s.network_cache.disk_mb = self.cache_mb;
         s.default_audio_lang = self.language.clone();

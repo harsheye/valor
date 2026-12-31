@@ -1254,11 +1254,11 @@ fn render_picture_tab(
         Some("Offload video decoding to your GPU when supported."),
         36.0,
         |ui, w| {
-            let modes = ["auto-safe", "software", "nvdec", "d3d11va"];
-            let labels = ["Auto (recommended)", "Software", "NVDEC", "D3D11VA"];
+            let modes = crate::skins::vlc::settings_pages::DECODERS;
+            let labels: Vec<_> = modes.iter().map(|m| m.1).collect();
             let idx = modes
                 .iter()
-                .position(|m| *m == state.settings.decoding_mode)
+                .position(|m| m.0 == state.settings.decoding_mode)
                 .unwrap_or(0);
             if let Some(i) = dark_select(
                 ui,
@@ -1269,7 +1269,7 @@ fn render_picture_tab(
                 pal,
                 icons,
             ) {
-                state.settings.decoding_mode = modes[i].into();
+                state.settings.decoding_mode = modes[i].0.into();
             }
         },
     );
@@ -1876,7 +1876,6 @@ fn render_streaming_tab(
     if cfg!(target_os = "macos") {
         encoders.push(("videotoolbox".into(), "VideoToolbox"));
     }
-    let cast_count = encoders.len();
     encoders.extend([
         ("nvenc".into(), "NVENC"),
         ("qsv".into(), "QSV"),
@@ -1925,12 +1924,11 @@ fn render_streaming_tab(
         }
     });
     kv_row(ui, icons, pal, "Video encoder", None, 36.0, |ui, w| {
-        let opts = if cfg!(target_os = "macos") { &encoders[..cast_count] } else { &encoders[..] };
+        use crate::skins::vlc::settings_pages::{CAST_ENCODERS as opts, encoder_index, apply_encoder};
         let labels: Vec<&str> = opts.iter().map(|(_, l)| *l).collect();
-        let idx = opts.iter().position(|(v, _)| *v == c.preferred_encoder).unwrap_or(0);
+        let idx = encoder_index(c);
         if let Some(i) = select_pair(ui, Id::unique(("output", 0, 3)), w, idx, &labels) {
-            c.preferred_encoder = opts[i].0.clone();
-            c.force_software_encode = c.preferred_encoder == "software";
+            apply_encoder(c, i);
         }
     });
     kv_row(ui, icons, pal, "Convert HDR to SDR", None, 34.0, |ui, _| {
@@ -3336,6 +3334,8 @@ fn player_options(ui: &mut Ui, tk: &crate::skins::vlc::tokens::VlcThemeTokens, c
     local.playback.seek_precisely = s.vlc_precise_seek;
     local.seed_input(s.vlc_input);
     local.seed_source(s.vlc_source);
+    use crate::skins::vlc::settings_pages::{encoder_index, apply_encoder};
+    local.performance.seed_codecs(&s.decoding_mode, encoder_index(&s.cast));
     local.seed_capture(&s.vlc_capture);
     local.video.seed_layout(s.vlc_video_layout);
     local.video.seed_ratios(&s.vlc_framing, &s.vlc_framing.aspect, &s.vlc_framing.crop);
@@ -3363,6 +3363,10 @@ fn player_options(ui: &mut Ui, tk: &crate::skins::vlc::tokens::VlcThemeTokens, c
     local.save_effects(&mut s.player_audio_effects, &mut s.player_picture);
     local.save_input(&mut s.vlc_input);
     local.save_source(&mut s.vlc_source);
+    if category == "picture" {
+        local.performance.save_decoder(&mut s.decoding_mode);
+        apply_encoder(&mut s.cast, local.performance.encoder_idx);
+    }
     local.save_capture(&mut s.vlc_capture);
     if category == "library" { s.vlc_open = local.library.open; }
     if category == "casting" { local.recording.save_cast(&mut s.vlc_cast); }

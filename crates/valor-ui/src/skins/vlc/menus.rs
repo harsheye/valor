@@ -1039,6 +1039,7 @@ pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut V
             all.playback.seek_precisely = st.vlc_preferences.precise_seek;
             all.seed_input(st.vlc_preferences.input);
             all.seed_source(st.vlc_preferences.source);
+            all.performance.seed_codecs(&st.vlc_preferences.decoder, st.vlc_preferences.cast_encoder);
             all.seed_capture(&st.vlc_preferences.capture);
             all.video.seed_layout(st.vlc_preferences.video_layout);
             all.subtitles.seed_folders(&st.vlc_preferences.sub_folders);
@@ -1218,6 +1219,10 @@ pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut V
             }
             all.save_input(&mut prefs.input);
             all.save_source(&mut prefs.source);
+            if active == settings::SettingsPage::Performance {
+                all.performance.save_decoder(&mut prefs.decoder);
+                prefs.cast_encoder = all.performance.encoder_idx;
+            }
             all.save_capture(&mut prefs.capture);
             all.video.save_ratios(&mut prefs.framing, false);
             let old_zoom = prefs.video_layout.zoom_mode;

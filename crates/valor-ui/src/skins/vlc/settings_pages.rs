@@ -1838,8 +1838,83 @@ impl Default for PerformanceState {
     }
 }
 
+pub(crate) const CAST_ENCODERS: &[(&str, &str)] = &[
+    ("auto", "Auto"), ("software", "CPU (x264)"),
+    #[cfg(target_os = "macos")]
+    ("videotoolbox", "VideoToolbox"),
+    #[cfg(not(target_os = "macos"))]
+    ("nvenc", "NVENC"),
+    #[cfg(not(target_os = "macos"))]
+    ("qsv", "QSV"),
+    #[cfg(not(target_os = "macos"))]
+    ("amf", "AMF"),
+    #[cfg(windows)]
+    ("mf", "Windows MF"),
+];
+pub(crate) const DECODERS: &[(&str, &str)] = &[
+    ("auto-safe", "Auto (recommended)"), ("software", "Software"),
+    ("nvdec", "NVDEC"), ("d3d11va", "D3D11VA"),
+];
+
+pub(crate) fn encoder_index(c: &valor_core::settings::CastPreferences) -> usize {
+    if c.force_software_encode { return 1; }
+    CAST_ENCODERS.iter().position(|(id, _)| *id == c.preferred_encoder).unwrap_or(0)
+}
+
+pub(crate) fn apply_encoder(c: &mut valor_core::settings::CastPreferences, index: usize) {
+    if index == encoder_index(c) { return; }
+    if let Some(&(id, _)) = CAST_ENCODERS.get(index) {
+        c.preferred_encoder = id.into();
+        c.force_software_encode = id == "software";
+    }
+}
+
+impl PerformanceState {
+    pub(crate) fn seed_codecs(&mut self, decoder: &str, encoder: usize) {
+        self.decoder_idx = DECODERS.iter().position(|(id, _)| *id == decoder).unwrap_or(0);
+        self.encoder_idx = encoder;
+    }
+
+    pub(crate) fn save_decoder(&self, decoder: &mut String) {
+        if let Some(&(id, _)) = DECODERS.get(self.decoder_idx) {
+            if DECODERS.iter().position(|(key, _)| *key == decoder.as_str()).unwrap_or(0) != self.decoder_idx {
+                *decoder = id.into();
+            }
+        }
+    }
+}
+
+#[test]
+fn vlc_codec_preferences_restore_and_switch_back_to_auto() {
+    use super::data::Preferences;
+    use valor_core::settings::Settings;
+    let mut settings = Settings::default();
+    settings.cast.max_height = 720;
+    let mut editor = PerformanceState::default();
+    for (index, decoder, encoder) in [(1, "software", "software"), (0, "auto-safe", "auto")] {
+        let mut prefs = Preferences::read(&settings);
+        editor.seed_codecs(&prefs.decoder, prefs.cast_encoder);
+        editor.encoder_idx = index;
+        editor.decoder_idx = index;
+        editor.save_decoder(&mut prefs.decoder);
+        prefs.cast_encoder = editor.encoder_idx;
+        prefs.apply(&mut settings);
+        settings = serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(settings.decoding_mode, decoder);
+        assert_eq!(settings.cast.preferred_encoder, encoder);
+        assert_eq!(settings.cast.force_software_encode, index == 1);
+        assert_eq!(settings.cast.max_height, 720);
+        let restored = Preferences::read(&settings);
+        editor.seed_codecs(&restored.decoder, restored.cast_encoder);
+        assert_eq!((editor.decoder_idx, editor.encoder_idx), (index, index));
+    }
+    settings.cast.preferred_encoder = "other-platform".into();
+    apply_encoder(&mut settings.cast, 0);
+    apply_encoder(&mut settings.cast, usize::MAX);
+    assert_eq!(settings.cast.preferred_encoder, "other-platform");
+}
+
 pub fn render_performance_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut PerformanceState) -> bool {
-    const AUTO: &[DropdownItem<'static>] = &[DropdownItem::text("Automatic"), DropdownItem::text("Off")];
     const OFF: &[DropdownItem<'static>] = &[DropdownItem::text("Off"), DropdownItem::text("On")];
     const NEV: &[DropdownItem<'static>] = &[DropdownItem::text("Never"), DropdownItem::text("Non-ref"), DropdownItem::text("All")];
     const DEF: &[DropdownItem<'static>] = &[DropdownItem::text("Default"), DropdownItem::text("Enabled"), DropdownItem::text("Disabled")];
@@ -1878,12 +1953,15 @@ pub fn render_performance_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut Per
     {
         ui.add_space(20.0);
         section_header(ui, tk, "Developer");
-        setting_row_spec(ui, tk, 36.0, "Encoder", Some("Preferred video/audio encoder module."), |ui| {
-            compact_dropdown(ui, tk, Id::unique("pf_enc"), 310.0, AUTO, &mut st.encoder_idx);
-        });
-        setting_row_spec(ui, tk, 36.0, "Decoder", Some("Preferred video/audio decoder module."), |ui| {
-            compact_dropdown(ui, tk, Id::unique("pf_dec"), 310.0, AUTO, &mut st.decoder_idx);
-        });
+        for (label, hint, key, choices, selected) in [
+            ("Encoder", "Video encoder for future casts that require transcoding.", "pf_enc", CAST_ENCODERS, &mut st.encoder_idx),
+            ("Decoder", "Hardware acceleration for video playback.", "pf_dec", DECODERS, &mut st.decoder_idx),
+        ] {
+            let items: Vec<_> = choices.iter().map(|&(_, name)| DropdownItem::text(name)).collect();
+            setting_row_spec(ui, tk, 36.0, label, Some(hint), |ui| {
+                compact_dropdown(ui, tk, Id::unique(key), 310.0, &items, selected);
+            });
+        }
         setting_row_spec(ui, tk, 36.0, "Clock synchronisation", Some("Default follows audio. Enabled smooths audio timing. Disabled lets video follow the system clock independently."), |ui| {
             compact_dropdown(ui, tk, Id::unique("pf_cs"), 310.0, DEF, &mut st.clock_sync_idx);
         });
