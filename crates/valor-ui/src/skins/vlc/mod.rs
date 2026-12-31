@@ -99,6 +99,9 @@ struct VlcState {
     play_osd: Option<(bool, Instant)>,
     skipped: Option<(f64, Instant)>,
     osd: Option<(String, Instant)>,
+    shortcut_osd: Option<(String, Instant)>,
+    filename_osd: Option<(String, Instant)>,
+    started_video: Option<u64>,
 }
 
 impl VlcState {
@@ -441,6 +444,11 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
             state.seek_hold = None;
             state.skipped = None;
             state.osd = None;
+            state.shortcut_osd = None;
+            state.filename_osd = None;
+            state.started_video = None;
+            state.play_osd = None;
+            state.last_playing = None;
         } else if audio != tracks.1 || sub != tracks.2 {
             let (name, list, id) = if audio != tracks.1 {
                 ("Audio", &controller.audio_tracks, tracks.1)
@@ -456,6 +464,21 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         }
     }
     state.last_tracks = Some(tracks);
+    let snap = controller.snapshot();
+    if snap.token != 0 && snap.video_width > 0 && snap.video_height > 0
+        && state.started_video != Some(snap.token)
+        && snap.path.is_some()
+    {
+        state.started_video = Some(snap.token);
+        if let Some(name) = snap.path.as_deref()
+            .filter(|path| controller.ui_state().vlc_preferences.sub_style.osd_filename
+                && !valor_player::is_network_source(path) && !path.to_string_lossy().contains("://"))
+            .and_then(std::path::Path::file_name)
+        {
+            let text = name.to_string_lossy().replace(char::is_control, " ");
+            state.filename_osd = Some((text, Instant::now()));
+        }
+    }
 
     if let Some((held, ts)) = state.seek_hold {
         if ui_state_skip_idle(controller)
@@ -471,7 +494,12 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
     crate::player_ui::poll_skip_transition(controller.ui_state_mut(), seeking);
 
     if let Some(err) = controller.error().map(str::to_string) {
-        match crate::playback_dialog::show(ui.ctx(), &err, false) {
+        let ask = controller.ui_state().vlc_preferences.source.avi_repair == 0
+            && controller.snapshot().path.as_deref().is_some_and(|p| p.is_absolute()
+                && p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("avi")));
+        let choice = if ask { crate::playback_dialog::avi_recovery(ui.ctx(), &err) }
+            else { crate::playback_dialog::show(ui.ctx(), &err, false) };
+        match choice {
             Some(crate::playback_dialog::Choice::Retry) => {
                 controller.action_mut().retry_playback = true;
                 let token = controller.snapshot().token;
@@ -740,6 +768,11 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         controller.action_mut().vlc_settings = Some(controller.ui_state().vlc_preferences.clone());
     }
 
+    let style = controller.ui_state().vlc_preferences.sub_style;
+    let feedback = if style.osd_shortcuts {
+        f32::from(style.feedback_half_seconds.clamp(1, 10)) / 2.
+    } else { 0. };
+    let filename = if style.osd_filename { f32::from(style.filename_seconds.clamp(1, 10)) } else { 0. };
     // Track play/pause transitions for the crisp VLC-redesign play/pause triangle OSD.
     if let Some(prev_playing) = state.last_playing {
         if prev_playing != controller.playing && controller.snapshot().token != 0 {
@@ -754,7 +787,7 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
     let show_time_osd = state.is_dragging_seek
         || state
             .skipped
-            .is_some_and(|(_, t)| t.elapsed() < Duration::from_millis(1400));
+            .is_some_and(|(_, t)| t.elapsed().as_secs_f32() < feedback);
     if show_time_osd && controller.duration > 0.0 {
         let cur = state
             .seek_preview
@@ -769,7 +802,7 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
             if controller.ui_state().prefers_reduced_motion {
                 1.0
             } else {
-                ((1.4 - age) / 0.25).clamp(0.0, 1.0)
+                ((feedback - age) / 0.25).clamp(0.0, 1.0)
             }
         };
         let anchor_pos = Pos2::new(canvas.right() - 22., osd_y);
@@ -811,13 +844,18 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
     }
 
     // Unified top-right text OSD for track changes, speed, volume, etc. (old dark pill OSD removed)
-    if let Some((text, ts)) = state.osd.clone() {
+    for (slot, lifetime) in [
+        (&mut state.filename_osd, filename),
+        (&mut state.shortcut_osd, feedback),
+        (&mut state.osd, 1.8),
+    ] {
+        let Some((text, ts)) = slot.as_ref() else { continue };
         let age = ts.elapsed().as_secs_f32();
-        if age < 1.8 {
+        if age < lifetime {
             let opacity = if controller.ui_state().prefers_reduced_motion {
                 1.0
             } else {
-                (age / 0.12).min((1.8 - age) / 0.28).clamp(0.0, 1.0)
+                (age / 0.12).min((lifetime - age) / 0.28).clamp(0.0, 1.0)
             };
             let anchor_pos = Pos2::new(canvas.right() - 22., osd_y);
             let font = fonts::inter_medium(22.);
@@ -839,18 +877,18 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
             osd_y += 30.;
             ctx.request_repaint_after(Duration::from_millis(40));
         } else {
-            state.osd = None;
+            *slot = None;
         }
     }
 
     // Brief play/pause icon OSD on toggle (matches VLC redesign triangle overlay)
     if let Some((is_playing, ts)) = state.play_osd {
         let age = ts.elapsed().as_secs_f32();
-        if age < 0.72 {
+        if age < feedback {
             let opacity = if controller.ui_state().prefers_reduced_motion {
                 1.0
             } else {
-                (1.0 - (age / 0.72).powi(2)).clamp(0.0, 1.0)
+                (1.0 - (age / feedback).powi(2)).clamp(0.0, 1.0)
             };
             let center = Pos2::new(canvas.right() - 78., osd_y + 36.);
             let alpha = (opacity * 235.0) as u8;
@@ -1320,11 +1358,14 @@ fn vlc_transport_and_feedback() {
         position_secs: 60.,
         ..Default::default()
     };
-    let mut last = VlcState::default();
-    // The right edge of the exported volume bar and the Lists button.
-    for x in [1076., 1245.] {
+    let mut last = run(&snap, Pos2::ZERO, None);
+    let gain = ctx.read_response(Id::unique("vlc_gain")).unwrap().rect;
+    let control = "right_sidebar";
+    let index = bar::default_custom_controls().iter().position(|id| id == control).unwrap();
+    let lists = ctx.read_response(Id::unique(("vlc_ubar", index, control))).unwrap().rect;
+    for pos in [gain.right_center() - Vec2::new(2., 0.), lists.center()] {
         for pressed in [None, Some(true), Some(false)] {
-            last = run(&snap, Pos2::new(x, 693.), pressed);
+            last = run(&snap, pos, pressed);
         }
     }
     assert!(last.playlist_open);
@@ -1337,6 +1378,15 @@ fn vlc_transport_and_feedback() {
     });
     let changed = run(&snap, Pos2::ZERO, None);
     assert_eq!(changed.osd.unwrap().0, "Audio · Japanese");
+    snap.video_width = 1920;
+    snap.video_height = 1080;
+    snap.path = Some("/private/clip.mp4".into());
+    let first = run(&snap, Pos2::ZERO, None).filename_osd.unwrap();
+    assert_eq!(first.0, "clip.mp4");
+    assert_eq!(run(&snap, Pos2::ZERO, None).filename_osd.unwrap(), first);
+    snap.token += 1;
+    snap.path = Some("https://example.org/media?token=secret".into());
+    assert!(run(&snap, Pos2::ZERO, None).filename_osd.is_none());
     assert!(commands.iter().any(
         |cmd| matches!(cmd, valor_player::PlayerCommand::SetVolume { volume, .. } if *volume == 200.)
     ));

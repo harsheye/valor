@@ -71,6 +71,10 @@ pub(super) fn dispatch(c:&mut PlayerController<'_>,s:&mut VlcState,key:Key,m:Mod
     let input=chord(key,m);
     let Some(&(action,_,_,_))=ROWS.iter().find(|(_,_,label,d)|binding(&c.ui_state().vlc_preferences.shortcuts,label,d)==input) else{return};
     if repeat && !matches!(action,Back|Forward|TinyBack|TinyForward|MediumBack|MediumForward|LongBack|LongForward|Up|Down|Slower|Faster){return;}
+    let feedback = c.ui_state().vlc_preferences.sub_style.osd_shortcuts;
+    let mut notify = |text: String| {
+        s.shortcut_osd = feedback.then(|| (text, Instant::now()));
+    };
     match action {
         Full|FullAlt=>c.toggle_fullscreen(),
         Exit=>if s.hide_chrome{s.hide_chrome=false}
@@ -100,7 +104,7 @@ pub(super) fn dispatch(c:&mut PlayerController<'_>,s:&mut VlcState,key:Key,m:Mod
         }
         Slower|Faster=>{
             let speed=(c.speed+if action==Slower{-0.25}else{0.25}).clamp(0.25,4.);
-            c.set_speed(speed);s.osd_push(format!("Speed {speed:.2}x"));
+            c.set_speed(speed);notify(format!("Speed {speed:.2}x"));
         }
         Crop|Aspect=>{
             let st=c.ui_state();
@@ -113,12 +117,12 @@ pub(super) fn dispatch(c:&mut PlayerController<'_>,s:&mut VlcState,key:Key,m:Mod
                 c.raw_command(valor_player::PlayerCommand::SetCrop{token:c.snapshot().token,crop:ratio.into()});
                 menus::view(c);
             }else{c.ui_state_mut().view_aspect=ratio.into();menus::view(c);}
-            s.osd_push(format!("{action:?} · {ratio}"));
+            notify(format!("{action:?} · {ratio}"));
         }
         Zoom=>{
             let current=2_f64.powf(c.ui_state().view_zoom);
             let z=[0.5_f64,1.,1.25,1.5,2.].into_iter().find(|z|*z>current+0.001).unwrap_or(0.5);
-            c.ui_state_mut().view_zoom=z.log2();menus::view(c);s.osd_push(format!("Zoom · {z}×"));
+            c.ui_state_mut().view_zoom=z.log2();menus::view(c);notify(format!("Zoom · {z}×"));
         }
         Video|Effects=>{
             s.quick_panel_tab=1;s.quick_panel_open=action==Video||!s.quick_panel_open;
@@ -128,7 +132,7 @@ pub(super) fn dispatch(c:&mut PlayerController<'_>,s:&mut VlcState,key:Key,m:Mod
         Up|Down=>{
             let step = f64::from(c.ui_state().vlc_preferences.input.volume_step);
             let v=(c.volume+if action==Up{step}else{-step}).clamp(0.,f64::from(c.ui_state().vlc_preferences.volume_limit));
-            c.set_volume(v);s.osd_push(format!("Volume {v:.0}%"));
+            c.set_volume(v);notify(format!("Volume {v:.0}%"));
         }
         Mute=>c.set_muted(!c.muted), Subs=>cycle_subtitles(c),
         Info=>s.dialog=Some(menus::Dialog::Info),
@@ -189,10 +193,13 @@ fn vlc_video_shortcuts_dispatch_and_remap() {
     assert_eq!(c.ui_state().view_crop,"16:9");
     assert_eq!(c.ui_state().view_aspect,"16:9");
     assert_eq!(c.ui_state().view_zoom,1.25_f64.log2());
+    assert!(state.shortcut_osd.as_ref().unwrap().0.contains("Zoom"));
+    c.ui_state_mut().vlc_preferences.sub_style.osd_shortcuts = false;
     c.ui_state_mut().vlc_preferences.shortcuts.insert("Cycle crop".into(),"K".into());
     dispatch(&mut c,&mut state,Key::C,Modifiers::NONE,false,false,false,&mut false);
     assert_eq!(c.ui_state().view_crop,"16:9");
     dispatch(&mut c,&mut state,Key::K,Modifiers::NONE,false,false,false,&mut false);
+    assert!(state.shortcut_osd.is_none());
     assert_eq!(c.ui_state().view_crop,"4:3");
     assert!(c.finish().viewing_settings_dirty);
     assert!(matches!(commands.as_slice(), [

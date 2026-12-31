@@ -38,6 +38,8 @@ struct Profile {
     #[serde(default)]
     sub_style: Option<valor_core::settings::VlcSubtitleStyle>,
     #[serde(default)]
+    mono_font: Option<String>,
+    #[serde(default)]
     layout: Option<valor_core::settings::VideoLayout>,
     hdr: bool,
     strength: u8,
@@ -64,6 +66,7 @@ impl Profile {
             precise_seek: None,
             input: None,
             sub_style: None,
+            mono_font: None,
             layout: None,
             hdr: s.tone_mapping_mode != "clip",
             strength: ui.hdr_tm_strength,
@@ -182,6 +185,7 @@ impl Active {
         pref.precise_seek = p.precise_seek.unwrap_or(defaults.vlc_precise_seek);
         pref.input = p.input.unwrap_or(defaults.vlc_input).validated();
         pref.sub_style = p.sub_style.unwrap_or(defaults.vlc_sub_style);
+        pref.mono_font.clone_from(p.mono_font.as_ref().unwrap_or(&defaults.vlc_mono_font));
         pref.video_layout = p.layout.unwrap_or(defaults.vlc_video_layout);
         if let Some(on) = p.deinterlace {
             pref.video_layout.deinterlace = if on { 1 } else { 2 };
@@ -204,6 +208,7 @@ impl Active {
             let mut s = defaults.clone();
             p.playback.apply(&mut s);
             s.vlc_sub_style = pref.sub_style;
+            s.vlc_mono_font.clone_from(&pref.mono_font);
             s.vlc_video_layout = pref.video_layout;
             let output = defaults.vlc_output.normalized();
             s.volume = output.startup_volume.map_or(s.volume, |v| f64::from(v) / 100.)
@@ -339,6 +344,11 @@ impl Active {
                     changed = true;
                 }
                 prefs.sub_style = global.vlc_sub_style;
+                if &prefs.mono_font != p.mono_font.as_ref().unwrap_or(&global.vlc_mono_font) {
+                    p.mono_font = Some(prefs.mono_font.clone());
+                    changed = true;
+                }
+                prefs.mono_font.clone_from(&global.vlc_mono_font);
                 player.set_video_preferences((&local).into());
                 // Only pass application-wide changes to the global settings handler.
                 let mut global_changes = global.clone();
@@ -414,7 +424,11 @@ fn playback_profile_survives_reopen_and_isolates_files() {
     profile.sub_delay = 0.5;
     profile.precise_seek = Some(false);
     profile.layout = Some(valor_core::settings::VideoLayout { position: 1, zoom_mode: 2, ..Default::default() });
-    profile.sub_style = Some(valor_core::settings::VlcSubtitleStyle { opacity: 42, ..Default::default() });
+    profile.sub_style = Some(valor_core::settings::VlcSubtitleStyle {
+        opacity: 42, osd_shortcuts: false, feedback_half_seconds: 7,
+        osd_filename: false, filename_seconds: 9, ..Default::default()
+    });
+    profile.mono_font = Some("Menlo".into());
     profile.input = Some(valor_core::settings::VlcInput { reverse: true, ..Default::default() });
     {
         let db = Database::open(&file).unwrap();

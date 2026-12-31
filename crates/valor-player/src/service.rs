@@ -116,10 +116,12 @@ mod source_options;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VideoPreferences {
+    media_role: Option<u8>,
     collect_stats: bool,
     layout: valor_core::settings::VideoLayout,
     source: valor_core::settings::PlaybackSource,
     sub_folders: String,
+    timeshift_folder: String,
     vlc: Option<valor_core::settings::VlcOutput>,
     style: valor_core::settings::VlcSubtitleStyle,
     decoder: String,
@@ -138,14 +140,16 @@ impl From<&valor_core::settings::Settings> for VideoPreferences {
     fn from(s: &valor_core::settings::Settings) -> Self {
         Self {
             vlc: (s.skin_id == "vlc").then(|| s.vlc_output.normalized()),
+            media_role: (s.skin_id == "vlc").then_some(s.vlc_window.media_role),
             collect_stats: s.skin_id == "vlc" && s.vlc_collect_stats,
             layout: if s.skin_id == "vlc" { s.vlc_video_layout } else { Default::default() },
             source: if s.skin_id == "vlc" { s.vlc_source.validated() } else { Default::default() },
             sub_folders: if s.skin_id == "vlc" { s.vlc_sub_folders.clone() } else { String::new() },
+            timeshift_folder: if s.skin_id == "vlc" { s.vlc_timeshift_folder.clone() } else { String::new() },
             style: if s.skin_id == "vlc" { s.vlc_sub_style } else { Default::default() },
             decoder: s.decoding_mode.clone(),
             tone: s.tone_mapping_mode.clone(),
-            font: s.subtitle_font.clone(),
+            font: s.playback_font().to_owned(),
             color: s.subtitle_color.clone(),
             scale: s.subtitle_scale_pct,
             backdrop: s.subtitle_backdrop.clone(),
@@ -153,6 +157,25 @@ impl From<&valor_core::settings::Settings> for VideoPreferences {
             subtitles: s.default_sub_lang.clone(),
             show_subtitles: s.subtitles_overlay,
             output: s.display_output.clone(),
+        }
+    }
+}
+
+/// libmpv exposes automatic media classification and a separate mixer client name.
+/// It has no explicit communications category.
+pub fn configure_mixer(mpv: &Mpv, role: Option<u8>, music: bool) {
+    let (name, classify) = match role {
+        Some(0) => ("Valor Video", !music),
+        Some(1) => ("Valor Music", music),
+        Some(2) => ("Valor Communication", false),
+        _ => ("mpv", false),
+    };
+    for (property, result) in [
+        ("audio-client-name", mpv.set_property("audio-client-name", name)),
+        ("audio-set-media-role", mpv.set_property("audio-set-media-role", classify)),
+    ] {
+        if let Err(error) = result {
+            tracing::warn!(property, %error, "Audio mixer profile rejected");
         }
     }
 }
@@ -185,6 +208,7 @@ impl VideoPreferences {
 
     fn apply(&self, mpv: &Mpv) {
         source_options::decoder(mpv, self.source);
+        configure_mixer(mpv, self.media_role, false);
         let layout = self.layout;
         let [w, h] = layout.pixel_ratio;
         let ratio = f64::from(w) / f64::from(h);
@@ -215,8 +239,9 @@ impl VideoPreferences {
             _ => "bt.2446a",
         };
         let _ = mpv.set_property("tone-mapping", tone);
-        let font = if self.font == "Mono" { "monospace" } else { self.font.as_str() };
-        let _ = mpv.set_property("sub-font", font);
+        if let Err(error) = mpv.set_property("sub-font", self.font.as_str()) {
+            tracing::warn!(%error, "Subtitle font rejected");
+        }
         let _ = mpv.set_property("sub-scale", f64::from(self.scale.clamp(75,150)) / 100.);
         let s = self.style;
         let rgba = |rgb: [u8; 3], pct: u8| {
@@ -285,6 +310,7 @@ struct PlayerCore {
     last_picture: (i32, i32, i32, i32, i32, i32, bool, i32),
     last_eq_bands: [f32; 10],
     last_audio_effects: valor_core::settings::AudioEffectsSettings,
+    matrix_active: bool,
     dovi_filter_applied: bool,
     preferred_audio_lang: String,
     preferred_sub_lang: String,
@@ -293,6 +319,7 @@ struct PlayerCore {
     last_audio_devices: Instant,
     auto_sub_resolved_path: Option<PathBuf>,
     subtitle_scan: Option<source_options::SubtitleScan>,
+    directed_subtitles: Vec<tempfile::NamedTempFile>,
     /// Explicit user track picks for the current item, remembered across
     /// same-item restarts (quality switch, Auto-quality re-open, seek
     /// restart, retry): a restart re-runs mpv's auto-selection from
@@ -562,6 +589,7 @@ impl PlayerService {
             last_picture: (0, 0, 0, 0, 0, 0, false, 0),
             last_eq_bands: [0.; 10],
             last_audio_effects: valor_core::settings::AudioEffectsSettings::default(),
+            matrix_active: false,
             dovi_filter_applied: false,
             preferred_audio_lang: "eng".to_string(),
             preferred_sub_lang: "eng".to_string(),
@@ -570,6 +598,7 @@ impl PlayerService {
             last_audio_devices: Instant::now(),
             auto_sub_resolved_path: None,
             subtitle_scan: None,
+            directed_subtitles: Vec::new(),
             user_audio_track_id: None,
             user_sub_track_id: None,
             user_subs_off: false,
@@ -1593,10 +1622,25 @@ impl PlayerCore {
                     }
                 }
             }
-            PlayerCommand::LoadSubtitle { token, path } if token == active_token => self
-                .mpv()?
-                .command("sub-add", &[&path.to_string_lossy(), "select"])
-                .map_err(|e| e.to_string())?,
+            PlayerCommand::LoadSubtitle { token, path } if token == active_token => {
+                let direction = self.video_preferences.as_ref().map_or(0, |p| p.style.direction);
+                if direction != 0 && self.directed_subtitles.len() >= 32 {
+                    return Err("Reopen the video before adding more directional subtitles.".into());
+                }
+                let temp = source_options::directed_srt(&path, direction).map_err(|error| {
+                    tracing::warn!(token, cause = ?error.kind(), "Subtitle direction conversion failed");
+                    "Could not prepare subtitles. Use Automatic for non-UTF-8 or large files.".to_owned()
+                })?;
+                let file = temp.as_ref().map_or(path.as_path(), |f| f.path());
+                let title = path.file_name().and_then(|v| v.to_str()).unwrap_or("Subtitles");
+                let name = file.to_string_lossy();
+                let args: &[&str] = if temp.is_some() { &[&name, "select", title] } else { &[&name, "select"] };
+                self.mpv()?.command("sub-add", args).map_err(|error| {
+                    tracing::warn!(token, %error, "Could not add subtitle track");
+                    error.to_string()
+                })?;
+                if let Some(file) = temp { self.directed_subtitles.push(file); }
+            }
             PlayerCommand::SetZoomToFill { token, enabled } if token == active_token => {
                 let panscan = if enabled { 1.0 } else { 0.0 };
                 let _ = self.mpv()?.set_property("panscan", panscan);
@@ -1699,6 +1743,7 @@ impl PlayerCore {
                 self.mpv()?
                     .command("af", &["set", &chain])
                     .map_err(|e| e.to_string())?;
+                self.matrix_active = false;
             }
             PlayerCommand::SetZoomToFill { token, enabled } if token == active_token => {
                 let panscan: f64 = if enabled { 1.0 } else { 0.0 };
@@ -2072,7 +2117,7 @@ impl PlayerCore {
                 // current path at the last known media time.
                 self.retry_count = 0;
                 self.next_retry_at = None;
-                self.retry_now();
+                self.retry_now(true);
             }
             PlayerCommand::Retry { .. } => {}
             PlayerCommand::Shutdown => {}
@@ -2300,7 +2345,7 @@ impl PlayerCore {
     /// the manual Retry command). For server-started streams the resume
     /// media time is encoded back into the URL; for seekable streams the
     /// pending-seek restores the position after FileLoaded.
-    fn retry_now(&mut self) {
+    fn retry_now(&mut self, manual: bool) {
         let Some(current) = self.active_path.clone() else { return };
         self.next_retry_at = None;
         self.load_started_at = Instant::now();
@@ -2351,6 +2396,10 @@ impl PlayerCore {
                 state: PlaybackState::Loading,
             });
             let retry_token = self.token_for_retry();
+            let mut retry_prefs = self.video_preferences.clone();
+            if let Some(prefs) = retry_prefs.as_mut().filter(|p| manual && p.vlc.is_some() && p.source.avi_repair == 0) {
+                prefs.source.avi_repair = 1;
+            }
             let PlayerCore {
                 mpv,
                 active_path,
@@ -2364,7 +2413,7 @@ impl PlayerCore {
                     Some(m) => m,
                     None => return,
                 },
-                self.video_preferences.as_ref(),
+                retry_prefs.as_ref(),
                 active_path,
                 remote,
                 *self.network_cache.read(),
@@ -2536,7 +2585,7 @@ impl PlayerCore {
     fn pump_retries(&mut self) {
         if let Some(at) = self.next_retry_at {
             if Instant::now() >= at {
-                self.retry_now();
+                self.retry_now(false);
             }
         }
     }
@@ -2698,6 +2747,13 @@ impl PlayerCore {
             if self.active_path.is_none() || self.snapshot.read().state == PlaybackState::Error { continue; }
             match event {
                 Event::FileLoaded => {
+                    self.directed_subtitles.clear();
+                    if self.matrix_active {
+                        if let Some(mpv) = self.mpv.as_ref() {
+                            let _ = playback_audio::set_matrix(mpv, false, self.token);
+                        }
+                        self.matrix_active = false;
+                    }
                     self.subtitle_scan = self.video_preferences.as_ref().and_then(|prefs| {
                         prefs.vlc?;
                         source_options::SubtitleScan::start(self.token, self.active_path.as_deref()?,
@@ -3245,6 +3301,11 @@ impl PlayerCore {
                     }
                 }
                 if self.last_tracks.elapsed().as_millis() >= 250 {
+                    if mpv.get_property::<bool>("cache-on-disk").unwrap_or(false) {
+                        let size = self.video_preferences.as_ref().map_or(0, |p| p.source.timeshift_size);
+                        let used = mpv.get_property::<i64>("demuxer-cache-state/file-cache-bytes").ok();
+                        source_options::limit_timeshift(mpv, size, used, self.token);
+                    }
                     let mut tracks = read_tracks(mpv, false);
                     // Explicit user picks (this item) beat the one-shot
                     // auto-resolve below: applying them here keeps the
@@ -3337,6 +3398,14 @@ impl PlayerCore {
                         self.authored_sub_inset = inset;
                         let position = subtitle_position(self.preferred_sub_pos, self.timeline_sub_pos, inset);
                         let _ = mpv.set_property("sub-pos", position);
+                    }
+                    let matrix = self.video_preferences.as_ref().is_some_and(|p| p.vlc.is_some())
+                        && playback_audio::matrix_needed(&self.last_audio_effects, &tracks);
+                    if matrix != self.matrix_active {
+                        match playback_audio::set_matrix(mpv, matrix, self.token) {
+                            Ok(()) => self.matrix_active = matrix,
+                            Err(error) => tracing::warn!(token = self.token, %error, "Could not change matrix decoding"),
+                        }
                     }
                     self.snapshot.write().tracks = tracks;
                     self.last_tracks = Instant::now();
@@ -3603,6 +3672,9 @@ fn read_tracks(mpv: &Mpv, video_only: bool) -> Vec<crate::PlayerTrack> {
                                 "title" => track.title = node_string(value),
                                 "lang" => track.language = node_string(value),
                                 "codec" => track.codec = node_string(value),
+                                "demux-channel-count" if value.format == mpv_sys::mpv_format_MPV_FORMAT_INT64 => {
+                                    track.channels = Some(value.u.int64.to_string());
+                                }
                                 "demux-channel-count" => track.channels = node_string(value),
                                 "selected"
                                     if value.format == mpv_sys::mpv_format_MPV_FORMAT_FLAG =>
@@ -4917,6 +4989,7 @@ fn load_path(
         source_settings.load_subtitles = false;
     }
     let folders = preferences.map_or("", |p| p.sub_folders.as_str());
+    source_options::timeshift(mpv, &path, preferences.map_or("", |p| p.timeshift_folder.as_str()), token);
     source_options::prepare(mpv, source_settings, &path, remote.zip_buffer.is_some(), token, folders)?;
     apply_track_preferences_to_mpv(
         mpv,
@@ -5113,6 +5186,22 @@ mod tests {
     }
 
     #[test]
+    fn vlc_mixer_profile_reaches_mpv() {
+        use super::*;
+        let mpv = PlayerService::create_mpv().unwrap();
+        for (role, music, name, classify) in [
+            (Some(0), false, "Valor Video", true),
+            (Some(1), true, "Valor Music", true),
+            (Some(2), false, "Valor Communication", false),
+            (None, false, "mpv", false),
+        ] {
+            configure_mixer(&mpv, role, music);
+            assert_eq!(mpv.get_property::<String>("audio-client-name").unwrap(), name);
+            assert_eq!(mpv.get_property::<bool>("audio-set-media-role").unwrap(), classify);
+        }
+    }
+
+    #[test]
     fn vlc_subtitle_style_reaches_mpv() {
         use super::*;
         let player = PlayerService::spawn(None);
@@ -5125,10 +5214,13 @@ mod tests {
         s.vlc_sub_style.distance = 2;
         s.vlc_sub_style.opacity = 50;
         s.vlc_sub_style.outline_rgb = [0x12, 0x34, 0x56];
+        s.subtitle_font = "Mono".into();
+        s.vlc_mono_font = "Menlo".into();
         player.set_video_preferences((&s).into());
         let core = player.core.lock();
         let mpv = core.mpv.as_ref().unwrap();
         assert!(mpv.get_property::<bool>("sub-bold").unwrap());
+        assert_eq!(mpv.get_property::<String>("sub-font").unwrap(), "Menlo");
         assert_eq!(mpv.get_property::<f64>("sub-pos").unwrap(), 50.);
         assert_eq!(mpv.get_property::<f64>("sub-shadow-offset").unwrap(), 3.);
         assert_eq!(mpv.get_property::<String>("sub-color").unwrap().to_uppercase(), "#80FFFFFF");

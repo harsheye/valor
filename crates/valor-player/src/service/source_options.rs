@@ -2,6 +2,58 @@ use libmpv2::Mpv;
 use std::path::Path;
 use valor_core::settings::PlaybackSource;
 
+pub(super) fn directed_srt(path: &Path, direction: u8) -> std::io::Result<Option<tempfile::NamedTempFile>> {
+    use std::io::{Read, Write};
+    let mark = match direction {
+        1 => '\u{200e}',
+        2 => '\u{200f}',
+        _ => return Ok(None),
+    };
+    if !path.is_absolute() || !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("srt"))
+        || path.to_string_lossy().starts_with(r"\\") || path.to_string_lossy().starts_with("//") {
+        return Ok(None);
+    }
+    const LIMIT: u64 = 2 * 1024 * 1024;
+    let meta = path.symlink_metadata()?;
+    if !meta.is_file() || meta.len() > LIMIT { return Err(std::io::ErrorKind::InvalidInput.into()); }
+    let mut input = String::new();
+    std::fs::File::open(path)?.take(LIMIT + 1).read_to_string(&mut input)?;
+    if input.len() as u64 > LIMIT || input.contains('\0') { return Err(std::io::ErrorKind::InvalidData.into()); }
+    let mut output = String::with_capacity(input.len());
+    let mut cue = false;
+    for line in input.split_inclusive('\n') {
+        if line.trim().is_empty() {
+            cue = false;
+        } else if cue {
+            output.push(mark);
+        } else if line.contains("-->") {
+            cue = true;
+        }
+        output.push_str(line);
+    }
+    let mut file = tempfile::Builder::new().suffix(".srt").tempfile()?;
+    file.write_all(output.as_bytes())?;
+    Ok(Some(file))
+}
+
+#[test]
+fn vlc_srt_direction_preserves_cues_and_original() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sample.srt");
+    let timing = "1\r\n00:00:01,000 --> 00:00:03,000\r\n";
+    let original = format!("{timing}Hello\r\nשלום\r\n\r\n");
+    std::fs::write(&path, &original).unwrap();
+    assert!(directed_srt(&path, 0).unwrap().is_none());
+    for (direction, mark) in [(1, '\u{200e}'), (2, '\u{200f}')] {
+        let temp = directed_srt(&path, direction).unwrap().unwrap();
+        assert_eq!(std::fs::read_to_string(temp.path()).unwrap(),
+            format!("{timing}{mark}Hello\r\n{mark}שלום\r\n\r\n"));
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    std::fs::write(&path, [255]).unwrap();
+    assert!(directed_srt(&path, 1).is_err());
+}
+
 pub(super) fn decoder(mpv: &Mpv, options: PlaybackSource) {
     let options = options.validated();
     macro_rules! set {
@@ -47,6 +99,20 @@ impl Source {
 pub(super) fn prepare(mpv: &Mpv, options: PlaybackSource, path: &Path, zip: bool, token: u64, folders: &str) -> Result<(), String> {
     let options = options.validated();
     let source = Source::classify(path);
+    let rebuild = options.avi_repair == 1 && source == Source::Local && !zip
+        && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("avi"));
+    if rebuild { tracing::info!(token, "Bypassing stored AVI index for playback"); }
+    if let Err(error) = mpv.set_property("index", if rebuild { "recreate" } else { "default" }) {
+        tracing::warn!(token, %error, "Could not set AVI index policy");
+    }
+    let realtime = !zip && path.to_str().and_then(|s| s.split_once("://"))
+        .is_some_and(|(scheme, _)| ["rtsp", "rtsps", "rtp"].iter().any(|s| scheme.eq_ignore_ascii_case(s)));
+    // Clear the previous stream's override before opening an unrelated source.
+    let lavf = options.jitter_ms.filter(|_| realtime)
+        .map(|ms| format!("max_delay={}", u32::from(ms) * 1000)).unwrap_or_default();
+    if let Err(error) = mpv.set_property("demuxer-lavf-o", lavf.as_str()) {
+        tracing::warn!(token, %error, "Could not configure stream jitter delay");
+    }
     // Only local inputs may discover sibling Matroska segments.
     let linked = source == Source::Local && !zip && options.linked_mkv
         && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mkv"));
@@ -86,6 +152,39 @@ pub(super) fn prepare(mpv: &Mpv, options: PlaybackSource, path: &Path, zip: bool
         }
     }
     Ok(())
+}
+
+pub(super) fn timeshift(mpv: &Mpv, path: &Path, folder: &str, token: u64) {
+    let realtime = path.to_str().and_then(|s| s.split_once("://"))
+        .is_some_and(|(scheme, _)| ["rtsp", "rtsps", "rtp"].iter().any(|s| scheme.eq_ignore_ascii_case(s)));
+    let dir = Path::new(folder);
+    let enabled = realtime && !folder.is_empty() && folder.len() <= 4096 && dir.is_absolute()
+        && !folder.starts_with("//") && !folder.starts_with("\\\\")
+        && !folder.chars().any(char::is_control) && dir.symlink_metadata().is_ok_and(|m| m.is_dir());
+    if realtime && !folder.is_empty() && !enabled {
+        tracing::warn!(token, "Invalid time-shift directory, using memory");
+    }
+    let result = mpv.set_property("cache-on-disk", false)
+        .and_then(|_| mpv.set_property("demuxer-cache-dir", if enabled { folder } else { "" }));
+    if let Err(error) = result {
+        tracing::warn!(token, %error, "Could not reset disk buffering");
+    } else if enabled {
+        if let Err(error) = mpv.set_property("cache-on-disk", true) {
+            tracing::warn!(token, %error, "Time-shift disk buffering unavailable");
+        } else {
+            tracing::debug!(token, "Live time-shift disk buffering enabled");
+        }
+    }
+}
+
+pub(super) fn limit_timeshift(mpv: &Mpv, size: u8, used: Option<i64>, token: u64) {
+    let limit = (256_i64 << size.min(2)) * 1024 * 1024;
+    if used.is_some_and(|bytes| (0..limit).contains(&bytes)) { return; }
+    if let Err(error) = mpv.set_property("cache-on-disk", false) {
+        tracing::warn!(token, %error, "Could not stop disk buffering");
+    } else {
+        tracing::info!(token, ?used, limit, "Time-shift switched to memory");
+    }
 }
 
 pub(super) struct SubtitleScan {
@@ -208,6 +307,63 @@ mod tests {
             opts.linked_mkv = enabled;
             prepare(&mpv, opts, Path::new(path), zip, 1, "").unwrap();
             assert_eq!(mpv.get_property::<bool>("ordered-chapters").unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn vlc_timeshift_limits_and_reset() {
+        let mpv = PlayerService::create_mpv().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().to_str().unwrap();
+        let live = Path::new("rtsp://example.invalid/live");
+        let enabled = || mpv.get_property::<bool>("cache-on-disk").unwrap();
+        for (size, mib) in [(0, 256_i64), (1, 512), (2, 1024)] {
+            timeshift(&mpv, live, folder, 1);
+            assert!(enabled());
+            assert_eq!(mpv.get_property::<String>("demuxer-cache-dir").unwrap(), folder);
+            limit_timeshift(&mpv, size, Some((mib << 20) - 1), 1);
+            assert!(enabled());
+            limit_timeshift(&mpv, size, Some(mib << 20), 1);
+            assert!(!enabled());
+        }
+        timeshift(&mpv, live, "relative", 1);
+        assert!(!enabled());
+        timeshift(&mpv, live, folder, 1);
+        limit_timeshift(&mpv, 1, None, 1);
+        assert!(!enabled());
+        timeshift(&mpv, live, folder, 1);
+        timeshift(&mpv, Path::new("movie.mp4"), folder, 2);
+        assert!(!enabled());
+        assert_eq!(mpv.get_property::<String>("demuxer-cache-dir").unwrap(), "");
+    }
+
+    #[test]
+    fn vlc_avi_index_is_scoped_to_local_files() {
+        let mpv = PlayerService::create_mpv().unwrap();
+        for (name, mode, expected) in [
+            ("broken.AVI", 0, "default"), ("broken.AVI", 1, "recreate"),
+            ("movie.mkv", 1, "default"), ("film.avi", 1, "recreate"),
+            ("film.avi", 2, "default"), ("https://example.invalid/f.avi", 1, "default"),
+        ] {
+            let opts = PlaybackSource { avi_repair: mode, ..Default::default() };
+            prepare(&mpv, opts, Path::new(name), false, 1, "").unwrap();
+            assert_eq!(mpv.get_property::<String>("index").unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn vlc_jitter_applies_only_to_realtime_streams() {
+        let mpv = PlayerService::create_mpv().unwrap();
+        for (path, ms, expected) in [
+            ("rtsp://example.invalid/live", Some(250), "max_delay=250000"),
+            ("RTP://example.invalid/live", Some(0), "max_delay=0"),
+            ("rtsps://example.invalid/live", Some(65535), "max_delay=30000000"),
+            ("film.mkv", Some(250), ""),
+            ("rtsp://example.invalid/live", None, ""),
+        ] {
+            let opts = PlaybackSource { jitter_ms: ms, ..Default::default() };
+            prepare(&mpv, opts, Path::new(path), false, 1, "").unwrap();
+            assert_eq!(mpv.get_property::<String>("demuxer-lavf-o").unwrap(), expected);
         }
     }
 

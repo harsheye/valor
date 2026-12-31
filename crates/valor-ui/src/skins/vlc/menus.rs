@@ -1042,9 +1042,12 @@ pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut V
             all.seed_capture(&st.vlc_preferences.capture);
             all.video.seed_layout(st.vlc_preferences.video_layout);
             all.subtitles.seed_folders(&st.vlc_preferences.sub_folders);
+            all.subtitles.seed_mono(&st.vlc_preferences.mono_font);
             all.playback.seed_disc(&st.vlc_preferences.disc_path);
+            all.playback.timeshift_folder.clone_from(&st.vlc_preferences.timeshift_folder);
             all.interface.skin.clone_from(&st.vlc_preferences.skin);
             all.interface.seed_window(st.vlc_preferences.window);
+            all.seed_visualizer(st.vlc_preferences.window);
             all.library.open = st.vlc_preferences.media_open;
             all.recording.seed_cast(st.vlc_preferences.cast_output);
             all.privacy.exclude_pattern.clone_from(&st.vlc_preferences.history_exclusions);
@@ -1225,9 +1228,12 @@ pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut V
                 view(c);
             }
             all.subtitles.save_folders(&mut prefs.sub_folders);
+            all.subtitles.save_mono(&mut prefs.mono_font);
             all.playback.save_disc(&mut prefs.disc_path);
+            prefs.timeshift_folder.clone_from(&all.playback.timeshift_folder);
             prefs.skin.enabled = all.interface.skin.enabled;
             all.interface.save_window(&mut prefs.window);
+            all.save_visualizer(&mut prefs.window);
             prefs.media_open = all.library.open;
             all.recording.save_cast(&mut prefs.cast_output);
             prefs.history_exclusions.clone_from(&all.privacy.exclude_pattern);

@@ -1819,6 +1819,7 @@ fn render_subtitles_tab(
     kv_row(ui, icons, pal, "Reset subtitle defaults", None, 36.0, |ui, _| {
         if dark_button(ui, "Reset", 92.0, pal).clicked() {
             state.settings.subtitle_font = "Inter".to_string();
+            state.settings.vlc_mono_font.clear();
             state.settings.subtitle_scale_pct = 100;
             state.settings.vlc_subtitle_gap = 16;
             state.settings.subtitle_color = "#FFFFFF".to_string();
@@ -3339,9 +3340,12 @@ fn player_options(ui: &mut Ui, tk: &crate::skins::vlc::tokens::VlcThemeTokens, c
     local.video.seed_layout(s.vlc_video_layout);
     local.video.seed_ratios(&s.vlc_framing, &s.vlc_framing.aspect, &s.vlc_framing.crop);
     local.subtitles.seed_folders(&s.vlc_sub_folders);
+    local.subtitles.seed_mono(&s.vlc_mono_font);
     local.playback.seed_disc(&s.vlc_disc_path);
+    local.playback.timeshift_folder.clone_from(&s.vlc_timeshift_folder);
     local.interface.skin.clone_from(&s.vlc_skin);
     local.interface.seed_window(s.vlc_window);
+    local.seed_visualizer(s.vlc_window);
     local.library.open = s.vlc_open;
     local.recording.seed_cast(s.vlc_cast);
     local.privacy.exclude_pattern.clone_from(&s.vlc_history_exclusions);
@@ -3370,9 +3374,12 @@ fn player_options(ui: &mut Ui, tk: &crate::skins::vlc::tokens::VlcThemeTokens, c
     local.video.save_layout(&mut s.vlc_video_layout);
     if category == "picture" { local.video.save_ratios(&mut s.vlc_framing, true); }
     local.subtitles.save_folders(&mut s.vlc_sub_folders);
+    local.subtitles.save_mono(&mut s.vlc_mono_font);
     local.playback.save_disc(&mut s.vlc_disc_path);
+    s.vlc_timeshift_folder.clone_from(&local.playback.timeshift_folder);
     s.vlc_skin.enabled = local.interface.skin.enabled;
     if category == "general" { local.interface.save_window(&mut s.vlc_window); }
+    if category == "audio" { local.save_visualizer(&mut s.vlc_window); }
     if local.controls.reset_shortcuts { s.vlc_shortcuts.clear(); }
     s.vlc_precise_seek = local.playback.seek_precisely;
     s.vlc_sub_delay = local.subtitles.delay_secs.clamp(-5., 5.);

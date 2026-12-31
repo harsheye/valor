@@ -99,6 +99,7 @@ pub struct PlaybackAudio {
     pub equalizer: bool,
     pub two_pass: bool,
     pub surround: bool,
+    pub dolby_mode: u8,
     pub pitch: f32,
     pub chorus: bool,
     pub karaoke: bool,
@@ -111,6 +112,7 @@ impl Default for PlaybackAudio {
         Self {
             normalize: false, target_db: -18., night: false, replay_gain: 0,
             replay_preamp: 0., equalizer: true, two_pass: false, surround: false,
+            dolby_mode: 0,
             pitch: 0., chorus: false, karaoke: false, resampling: 0, passthrough: false,
         }
     }
@@ -126,6 +128,7 @@ impl PlaybackAudio {
         self.replay_preamp = finite(self.replay_preamp, -15., 15., 0.);
         if self.replay_gain > 2 { self.replay_gain = 0; }
         if self.resampling > 2 { self.resampling = 0; }
+        if self.dolby_mode > 2 { self.dolby_mode = 0; }
         self
     }
 }
@@ -696,6 +699,11 @@ impl VlcOutput {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VlcSubtitleStyle {
+    pub osd_shortcuts: bool,
+    pub feedback_half_seconds: u8,
+    pub osd_filename: bool,
+    pub filename_seconds: u8,
+    pub direction: u8,
     pub bold: bool,
     pub opacity: u8,
     pub outline: u8,
@@ -715,6 +723,9 @@ impl Default for VlcSubtitleStyle {
     fn default() -> Self {
         Self {
             bold: false, opacity: 100, outline: 1, outline_rgb: [0; 3],
+            osd_shortcuts: true, feedback_half_seconds: 4,
+            osd_filename: true, filename_seconds: 5,
+            direction: 0,
             shadow: false, shadow_rgb: [0; 3], distance: 0,
             background_rgb: [0; 3], background_opacity: 67,
             position: 0, pixels: false, strip_ass: true, utf8: false,
@@ -740,6 +751,9 @@ pub struct VlcSkin {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VlcWindow {
+    pub media_role: u8,
+    pub visualizer: u8,
+    pub visualization_size: u8,
     pub file_browser_in_open: bool,
     pub track_popup: u8,
     pub popup_half_seconds: u8,
@@ -763,6 +777,8 @@ impl Default for VlcWindow {
     fn default() -> Self {
         Self { fit_video: false, remember_geometry: true, geometry: None,
             track_popup: 0, popup_half_seconds: 8,
+            visualizer: 0, visualization_size: 0,
+            media_role: 0,
             file_browser_in_open: true,
             opacity: 100, primary_fullscreen: false,
             playlist_tree: false, show_cover: true,
@@ -787,10 +803,13 @@ fn window_geometry_preferences_roundtrip() {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PlaybackSource {
+    pub avi_repair: u8,
     pub linked_mkv: bool,
     pub postprocess: bool,
     pub clock_sync: u8,
     pub clock_average: u16,
+    pub jitter_ms: Option<u16>,
+    pub timeshift_size: u8,
     pub threads: u8,
     pub skip_loop: u8,
     pub drop_frames: bool,
@@ -804,6 +823,9 @@ impl Default for PlaybackSource {
     fn default() -> Self {
         Self {
             linked_mkv: true, postprocess: false, clock_sync: 0, clock_average: 40,
+            avi_repair: 0,
+            jitter_ms: None,
+            timeshift_size: 1,
             threads: 0, skip_loop: 0, drop_frames: true, buffering: 0,
             read_ahead: [30, 30, 50, 30], load_subtitles: true, subtitle_match: 3,
         }
@@ -830,6 +852,9 @@ impl PlaybackSource {
         self.threads = self.threads.min(64);
         if self.clock_sync > 2 { self.clock_sync = 0; }
         self.clock_average = self.clock_average.min(1000);
+        self.avi_repair = self.avi_repair.min(2);
+        self.jitter_ms = self.jitter_ms.map(|ms| ms.min(30000));
+        self.timeshift_size = self.timeshift_size.min(2);
         self.read_ahead = self.read_ahead.map(|v| v.min(100));
         if self.skip_loop > 2 { self.skip_loop = 0; }
         if self.buffering > 2 { self.buffering = 0; }
@@ -1007,6 +1032,8 @@ pub struct Settings {
     pub vlc_video_layout: VideoLayout,
     pub vlc_capture: CaptureSettings,
     pub vlc_sub_folders: String,
+    pub vlc_timeshift_folder: String,
+    pub vlc_mono_font: String,
     pub vlc_disc_path: String,
     pub vlc_skin: VlcSkin,
     pub vlc_source: PlaybackSource,
@@ -1199,6 +1226,8 @@ impl Default for Settings {
             vlc_cast: Default::default(),
             vlc_video_layout: VideoLayout::default(),
             vlc_sub_folders: String::new(),
+            vlc_timeshift_folder: String::new(),
+            vlc_mono_font: String::new(),
             vlc_disc_path: String::new(),
             vlc_skin: Default::default(),
             vlc_window: VlcWindow::default(),
@@ -1300,6 +1329,20 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub fn valid_font_family(name: &str) -> bool {
+        name.len() <= 128 && name.chars().all(|c| c.is_alphanumeric() || " ._-()".contains(c))
+    }
+
+    pub fn playback_font(&self) -> &str {
+        if self.subtitle_font != "Mono" { return &self.subtitle_font; }
+        let family = self.vlc_mono_font.trim();
+        if self.skin_id == "vlc" && !family.is_empty() && Self::valid_font_family(family) {
+            family
+        } else {
+            "monospace"
+        }
+    }
+
     pub fn valid_disc_path(value: &str) -> bool {
         let path = std::path::Path::new(value);
         value.len() <= 4096 && path.is_absolute() && !value.starts_with("//")

@@ -3632,6 +3632,8 @@ impl eframe::App for ValorShellApp {
         #[cfg(target_os = "macos")]
         mac_window::opacity(_frame, &self.state.settings, self.is_pip);
         self.handle_window_events(ctx);
+        self.music.set_mixer_role((self.state.settings.skin_id == "vlc")
+            .then_some(self.state.settings.vlc_window.media_role));
         self.poll_folder_open();
         if let Some(message) = self.diagnostic_log.update(&self.state.settings) {
             self.state.status_toast = Some((message.clone(), std::time::Instant::now()));
@@ -3742,6 +3744,16 @@ impl eframe::App for ValorShellApp {
                 .and_then(|file| reveal_config_folder(&file, open_url_in_browser).map_err(|e| e.kind()));
             if let Err(cause) = result {
                 self.persistence_error("Could not open configuration folder", cause);
+            }
+        }
+        if ui.data_mut(|d| d.remove_temp::<bool>(egui::Id::unique("vlc_timeshift_browse"))) == Some(true) {
+            if let Some(path) = rfd::FileDialog::new().pick_folder() {
+                if let Some(folder) = path.to_str() {
+                    self.state.settings.vlc_timeshift_folder = folder.into();
+                    self.state.persist_settings();
+                } else {
+                    self.state.notices.push(("error", "Choose a folder with a UTF-8 name.".into(), std::time::Instant::now()));
+                }
             }
         }
         if let Some(recording) = ui.ctx().data_mut(|d| d.remove_temp::<bool>(egui::Id::unique("vlc_capture_folder_request"))) {

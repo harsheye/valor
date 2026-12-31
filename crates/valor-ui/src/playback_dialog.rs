@@ -175,7 +175,16 @@ pub fn vlc_button(tk: crate::skins::vlc::tokens::VlcThemeTokens, label: &str, pr
 }
 
 fn dialog(ctx: &Context, raw: &str, clipboard: bool, retry: bool, netflix: bool, mut browser: Option<&mut dyn FnMut()>) -> Option<Choice> {
+    dialog_with_recovery(ctx, raw, clipboard, retry, netflix, browser.take(), false)
+}
+
+pub(crate) fn avi_recovery(ctx: &Context, raw: &str) -> Option<Choice> {
+    dialog_with_recovery(ctx, raw, false, true, false, None, true)
+}
+
+fn dialog_with_recovery(ctx: &Context, raw: &str, clipboard: bool, retry: bool, netflix: bool, mut browser: Option<&mut dyn FnMut()>, avi: bool) -> Option<Choice> {
     let (code, title, help) = explain(raw);
+    let help = if avi { "Retry without the saved AVI index? Valor will leave the original file unchanged." } else { help };
     let mut choice = None;
     if netflix {
         return cinema_error(ctx, code, title, help, retry, browser);

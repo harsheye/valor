@@ -1,6 +1,27 @@
 use libmpv2::Mpv;
 use valor_core::settings::AudioEffectsSettings;
 
+pub(super) fn matrix_needed(settings: &AudioEffectsSettings, tracks: &[crate::PlayerTrack]) -> bool {
+    let fx = settings.playback.validated();
+    if fx.passthrough || fx.dolby_mode == 2 || settings.spatializer_enabled || fx.karaoke {
+        return false;
+    }
+    let Some(track) = tracks.iter().find(|t| t.selected && t.kind == "audio") else { return false };
+    if track.channels.as_deref() != Some("2") { return false; }
+    if fx.dolby_mode == 1 { return true; }
+    let label = track.title.as_deref().unwrap_or("").to_ascii_lowercase();
+    ["dolby surround", "pro logic", "prologic", "lt/rt"].iter().any(|s| label.contains(s))
+}
+
+pub(super) fn set_matrix(mpv: &Mpv, enabled: bool, token: u64) -> Result<(), String> {
+    // Passive Lt/Rt matrix: sum to center and send the difference to a mono rear channel.
+    let filters = if enabled {
+        vec!["pan=4.0|FL=0.707*FL|FR=0.707*FR|FC=0.5*FL+0.5*FR|BC=0.5*FL-0.5*FR".into()]
+    } else { Vec::new() };
+    tracing::debug!(token, enabled, "Updating stereo matrix decoder");
+    replace(mpv, "@valor-matrix", filters, token)
+}
+
 fn eq_parts(settings: &AudioEffectsSettings, bands: [f32; 10]) -> Vec<String> {
     let fx = settings.playback;
     let mut parts = crate::audio_graph::equalizer_filters_with_preamp(settings.preamp_db, [0.; 10]);
@@ -82,6 +103,31 @@ pub(super) fn apply(mpv: &Mpv, settings: &AudioEffectsSettings, bands: [f32; 10]
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vlc_matrix_track_selection_and_reset() {
+        let mut settings = AudioEffectsSettings::default();
+        let mut tracks = [crate::PlayerTrack {
+            selected: true, kind: "audio".into(), channels: Some("2".into()),
+            title: Some("English (Lt/Rt)".into()), ..Default::default()
+        }];
+        assert!(matrix_needed(&settings, &tracks));
+        settings.playback.dolby_mode = 2;
+        assert!(!matrix_needed(&settings, &tracks));
+        tracks[0].title = None;
+        settings.playback.dolby_mode = 0;
+        assert!(!matrix_needed(&settings, &tracks));
+        settings.playback.dolby_mode = 1;
+        assert!(matrix_needed(&settings, &tracks));
+        settings.playback.passthrough = true;
+        assert!(!matrix_needed(&settings, &tracks));
+        settings.playback.passthrough = false;
+        tracks[0].channels = Some("6".into());
+        assert!(!matrix_needed(&settings, &tracks));
+        let mpv = super::super::PlayerService::create_mpv().unwrap();
+        set_matrix(&mpv, true, 1).unwrap();
+        set_matrix(&mpv, false, 1).unwrap();
+    }
 
     #[test]
     fn rust_audio_eq_preserves_gain() {

@@ -62,8 +62,14 @@ impl AllSettingsLocalState {
         }
         perf.h264_loop_idx = source.skip_loop.into();
         self.playback.load_matching_mkv = source.linked_mkv;
+        self.playback.repair_avi_idx = source.avi_repair.into();
+        self.playback.timeshift_size_idx = source.timeshift_size.into();
         perf.postproc_idx = usize::from(source.postprocess);
         perf.clock_sync_idx = source.clock_sync.into();
+        if perf.jitter_source != Some(source.jitter_ms) {
+            perf.clock_jitter = source.jitter_ms.map(|ms| ms.to_string()).unwrap_or_default();
+            perf.jitter_source = Some(source.jitter_ms);
+        }
         if perf.average_source != Some(source.clock_average) {
             perf.clock_ref_avg = source.clock_average.to_string();
             perf.average_source = Some(source.clock_average);
@@ -85,8 +91,14 @@ impl AllSettingsLocalState {
         }
         source.skip_loop = perf.h264_loop_idx.min(2) as u8;
         source.linked_mkv = self.playback.load_matching_mkv;
+        source.avi_repair = self.playback.repair_avi_idx.min(2) as u8;
+        source.timeshift_size = self.playback.timeshift_size_idx.min(2) as u8;
         source.postprocess = perf.postproc_idx == 1;
         source.clock_sync = perf.clock_sync_idx.min(2) as u8;
+        if let Some(value) = jitter_value(&perf.clock_jitter) {
+            source.jitter_ms = value;
+            perf.jitter_source = Some(value);
+        }
         if let Ok(n @ 0..=1000) = perf.clock_ref_avg.trim().parse::<u16>() {
             source.clock_average = n;
             perf.average_source = Some(n);
@@ -140,6 +152,18 @@ impl AllSettingsLocalState {
         }
     }
 
+    pub(crate) fn seed_visualizer(&mut self, w: valor_core::settings::VlcWindow) {
+        self.audio.media_role_idx = w.media_role.min(2).into();
+        self.audio.visualizer_idx = w.visualizer.min(4).into();
+        self.audio.vis_size_idx = w.visualization_size.min(2).into();
+    }
+
+    pub(crate) fn save_visualizer(&self, w: &mut valor_core::settings::VlcWindow) {
+        w.media_role = self.audio.media_role_idx.min(2) as u8;
+        w.visualizer = self.audio.visualizer_idx.min(4) as u8;
+        w.visualization_size = self.audio.vis_size_idx.min(2) as u8;
+    }
+
     pub(crate) fn seed_effects(&mut self, a: &AudioEffectsSettings, p: &PictureSettings) {
         let fx = a.playback.validated();
         let audio = &mut self.audio;
@@ -153,6 +177,7 @@ impl AllSettingsLocalState {
         audio.karaoke = fx.karaoke;
         audio.resampling_idx = fx.resampling.into();
         audio.passthrough = fx.passthrough;
+        audio.dolby_idx = fx.dolby_mode.into();
         let values = [fx.target_db, fx.replay_preamp, fx.pitch];
         for (idx, field) in [&mut audio.target_level, &mut audio.replay_gain_preamp, &mut audio.pitch_shift].into_iter().enumerate() {
             if audio.numeric_source.is_none() || (audio.numeric_source.map(|v| v[idx]) != Some(values[idx])
@@ -184,6 +209,7 @@ impl AllSettingsLocalState {
         fx.karaoke = audio.karaoke;
         fx.resampling = audio.resampling_idx.min(2) as u8;
         fx.passthrough = audio.passthrough;
+        fx.dolby_mode = audio.dolby_idx.min(2) as u8;
         for (field, value, range) in [
             (&audio.target_level, &mut fx.target_db, -40. ..=-6.),
             (&audio.replay_gain_preamp, &mut fx.replay_preamp, -15. ..=15.),
@@ -284,9 +310,12 @@ fn rust_source_editor_roundtrip() {
     editor.seed_source(source);
     editor.network.local_files = 0.8;
     editor.playback.load_matching_mkv = false;
+    editor.playback.repair_avi_idx = 1;
+    editor.playback.timeshift_size_idx = 2;
     editor.performance.postproc_idx = 1;
     editor.performance.clock_sync_idx = 1;
     editor.performance.clock_ref_avg = "65".into();
+    editor.performance.clock_jitter = "250 ms".into();
     editor.performance.threads = "8".into();
     editor.performance.drop_frames = false;
     editor.subtitles.matching_idx = 4;
@@ -295,15 +324,22 @@ fn rust_source_editor_roundtrip() {
     assert_eq!(source.read_ahead, [80, 30, 50, 30]);
     editor.performance.threads = "256".into();
     editor.performance.clock_ref_avg = "1001".into();
+    editor.performance.clock_jitter = "30001".into();
     editor.save_source(&mut source);
     assert_eq!(source.threads, 8);
     let mut restored = AllSettingsLocalState::default();
     restored.seed_source(source);
     assert_eq!(restored.performance.threads, "8");
     assert!(!restored.playback.load_matching_mkv);
+    assert_eq!(restored.playback.repair_avi_idx, 1);
+    assert_eq!(restored.playback.timeshift_size_idx, 2);
     assert_eq!(restored.performance.postproc_idx, 1);
     assert_eq!(restored.performance.clock_sync_idx, 1);
     assert_eq!(restored.performance.clock_ref_avg, "65");
+    assert_eq!(restored.performance.clock_jitter, "250");
+    restored.performance.clock_jitter.clear();
+    restored.save_source(&mut source);
+    assert_eq!(source.jitter_ms, None);
     assert!(!restored.performance.drop_frames);
     assert_eq!(restored.subtitles.matching_idx, 4);
     let mut folders = "Subs; French".to_string();
@@ -316,6 +352,20 @@ fn rust_source_editor_roundtrip() {
 }
 
 #[test]
+fn vlc_visualizer_settings_restore() {
+    let mut editor = AllSettingsLocalState::default();
+    let mut w = valor_core::settings::VlcWindow::default();
+    editor.audio.visualizer_idx = 4;
+    editor.audio.media_role_idx = 2;
+    editor.audio.vis_size_idx = 2;
+    editor.save_visualizer(&mut w);
+    let mut restored = AllSettingsLocalState::default();
+    restored.seed_visualizer(w);
+    assert_eq!(restored.audio.media_role_idx, 2);
+    assert_eq!((restored.audio.visualizer_idx, restored.audio.vis_size_idx), (4, 2));
+}
+
+#[test]
 fn rust_audio_editor_rejects_invalid_input() {
     let mut local = AllSettingsLocalState::default();
     let mut settings = AudioEffectsSettings::default();
@@ -325,14 +375,17 @@ fn rust_audio_editor_rejects_invalid_input() {
     local.audio.replay_gain_preamp = "16".into();
     local.audio.pitch_shift = "-4.5".into();
     local.audio.night_mode = true;
+    local.audio.dolby_idx = 1;
     local.save_effects(&mut settings, &mut picture);
     assert_eq!(settings.playback.target_db, -18.);
     assert_eq!(settings.playback.replay_preamp, 0.);
     assert_eq!(settings.playback.pitch, -4.5);
     assert!(settings.playback.night);
+    assert_eq!(settings.playback.dolby_mode, 1);
     local.seed_effects(&AudioEffectsSettings::default(), &picture);
     assert_eq!(local.audio.pitch_shift, "0");
     assert!(!local.audio.night_mode);
+    assert_eq!(local.audio.dolby_idx, 0);
     let mut next = AudioEffectsSettings::default();
     local.save_effects(&mut next, &mut picture);
     assert_eq!(next.playback.pitch, 0.);
@@ -847,7 +900,7 @@ impl Default for PlaybackState {
 pub fn render_playback_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut PlaybackState) -> bool {
     let mut changed = false;
     const AVI: &[DropdownItem<'static>] = &[DropdownItem::text("Ask"), DropdownItem::text("Always fix"), DropdownItem::text("Never")];
-    const BUF: &[DropdownItem<'static>] = &[DropdownItem::text("Small"), DropdownItem::text("Medium"), DropdownItem::text("Large")];
+    const BUF: &[DropdownItem<'static>] = &[DropdownItem::text("256 MiB"), DropdownItem::text("512 MiB"), DropdownItem::text("1 GiB")];
 
     section_header(ui, tk, "Seeking");
     setting_row_spec(ui, tk, 32.0, "Seek precisely", Some("Seek to the exact frame instead of the nearest keyframe."), |ui| {
@@ -863,7 +916,7 @@ pub fn render_playback_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut Playba
             response.on_hover_text("Enter an absolute local path or clear to use the system default.");
         }
     });
-    setting_row_spec(ui, tk, 36.0, "Repair damaged AVI files", Some("Action when opening broken or incomplete AVI indexes."), |ui| {
+    setting_row_spec(ui, tk, 36.0, "Repair damaged AVI files", Some("Ignore a damaged AVI index during playback. Ask offers recovery on retry. The original file stays unchanged."), |ui| {
         compact_dropdown(ui, tk, Id::unique("pb_avi"), 310.0, AVI, &mut st.repair_avi_idx);
     });
     setting_row_spec(ui, tk, 32.0, "Load matching .mkv files from the same folder", Some("Follow linked Matroska chapter segments in the local file’s folder."), |ui| {
@@ -873,11 +926,14 @@ pub fn render_playback_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut Playba
     ui.add_space(20.0);
     {
         ui.add_space(20.0);
-        setting_row_spec(ui, tk, 36.0, "Time-shift buffer folder", Some("Directory used to store temporary live-stream buffer data."), |ui| {
-            small_action_button(ui, "Browse", tk.bg_a4, tk.fg_a2, tk.bg_a2);
-            text_input(ui, tk, 210.0, 36.0, &mut st.timeshift_folder, "", true);
+        setting_row_spec(ui, tk, 36.0, "Time-shift buffer folder", Some("Optional temporary disk storage for RTSP and RTP. Clear for memory only."), |ui| {
+            if small_action_button(ui, "Browse", tk.bg_a4, tk.fg_a2, tk.bg_a2).clicked() {
+                ui.data_mut(|d| d.insert_temp(Id::unique("vlc_timeshift_browse"), true));
+                ui.ctx().request_repaint();
+            }
+            text_input(ui, tk, 210.0, 36.0, &mut st.timeshift_folder, "Memory only", true);
         });
-        setting_row_spec(ui, tk, 36.0, "Time-shift buffer size", Some("Maximum disk space allocated for the time-shift buffer."), |ui| {
+        setting_row_spec(ui, tk, 36.0, "Time-shift buffer size", Some("Soft disk limit. Playback switches to memory when the live buffer reaches this size."), |ui| {
             compact_dropdown(ui, tk, Id::unique("pb_tsbuf"), 310.0, BUF, &mut st.timeshift_size_idx);
         });
     }
@@ -1275,7 +1331,7 @@ pub fn render_audio_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut AudioStat
 
     ui.add_space(20.0);
     section_header(ui, tk, "Visualization");
-    setting_row_spec(ui, tk, 36.0, "Visualizer", Some("Audio visualizer displayed during music playback."), |ui| {
+    setting_row_spec(ui, tk, 36.0, "Visualizer", Some("Show local audio analysis in the Music library during playback."), |ui| {
         compact_dropdown(ui, tk, Id::unique("au_vis"), 310.0, AUDIO_VISUALIZERS, &mut st.visualizer_idx);
     });
 
@@ -1285,13 +1341,13 @@ pub fn render_audio_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut AudioStat
         setting_row_spec(ui, tk, 32.0, "Pass compressed audio to the receiver", Some("Enable S/PDIF or HDMI bitstream passthrough."), |ui| {
             toggle(ui, tk, &mut st.passthrough);
         });
-        setting_row_spec(ui, tk, 36.0, "Detect Dolby Surround", Some("Automatically detect Dolby Surround encoding."), |ui| {
+        setting_row_spec(ui, tk, 36.0, "Detect Dolby Surround", Some("Automatic uses stereo track titles marked Dolby Surround, Pro Logic or Lt/Rt. On applies matrix decoding to all stereo tracks."), |ui| {
             compact_dropdown(ui, tk, Id::unique("au_dolby"), 310.0, DOLBY, &mut st.dolby_idx);
         });
         setting_row_spec(ui, tk, 36.0, "Resampling quality", Some("Trade CPU usage for sample-rate conversion accuracy."), |ui| {
             compact_dropdown(ui, tk, Id::unique("au_resamp"), 310.0, RESAMP, &mut st.resampling_idx);
         });
-        setting_row_spec(ui, tk, 36.0, "Media role", Some("Audio session role advertised to the OS mixer."), |ui| {
+        setting_row_spec(ui, tk, 36.0, "Media role", Some("Names the mixer client for the next audio session. Supported mixers can also detect video and music automatically. Communication changes the client name only."), |ui| {
             compact_dropdown(ui, tk, Id::unique("au_role"), 310.0, ROLE, &mut st.media_role_idx);
         });
         setting_row_spec(ui, tk, 36.0, "Visualization size", Some("Render resolution for audio visualizers."), |ui| {
@@ -1333,6 +1389,7 @@ pub struct SubtitlesState {
     pub shadow_angle: String,
     pub text_dir_idx: usize,
     pub mono_font: String,
+    mono_source: Option<String>,
     pub vis_size_idx: usize,
 }
 
@@ -1367,7 +1424,8 @@ impl Default for SubtitlesState {
             ignore_ass_styles: false,
             shadow_angle: "0".into(),
             text_dir_idx: 0,
-            mono_font: "System monospace".into(),
+            mono_font: String::new(),
+            mono_source: None,
             vis_size_idx: 0,
         }
     }
@@ -1376,8 +1434,24 @@ impl Default for SubtitlesState {
 #[test]
 fn vlc_subtitle_editor_roundtrip() {
     let mut editor = SubtitlesState::default();
+    let mut s = valor_core::settings::Settings::default();
+    s.skin_id = "vlc".into();
+    s.subtitle_font = "Mono".into();
+    editor.seed_mono(&s.vlc_mono_font);
+    assert_eq!(s.playback_font(), "monospace");
+    editor.mono_font = "Courier New".into();
+    editor.save_mono(&mut s.vlc_mono_font);
+    for invalid in ["../font", "bad\nname", &"a".repeat(129)] {
+        editor.mono_font = invalid.into();
+        editor.save_mono(&mut s.vlc_mono_font);
+        assert_eq!(s.playback_font(), "Courier New");
+    }
+    s.skin_id = "netflix".into();
+    assert_eq!(s.playback_font(), "monospace");
+    s.subtitle_font = "Inter".into();
+    assert_eq!(s.playback_font(), "Inter");
     let mut style = valor_core::settings::VlcSubtitleStyle {
-        bold: true, opacity: 65, position: 2, distance: 1, shadow_rgb: [42, 0, 7],
+        bold: true, direction: 2, opacity: 65, position: 2, distance: 1, shadow_rgb: [42, 0, 7],
         utf8: true, ..Default::default()
     };
     let original = style;
@@ -1393,9 +1467,33 @@ fn vlc_subtitle_editor_roundtrip() {
     assert_eq!(style.background_opacity, 33);
     assert_eq!(style.background_rgb, [1, 20, 75]);
     assert_eq!(backdrop, "semi");
+    editor.osd_shortcuts = false;
+    editor.osd_filename = false;
+    editor.osd_feedback_secs = 3.5;
+    editor.osd_filename_secs = 9.;
+    editor.save_style(&mut style, &mut backdrop);
+    let saved = serde_json::to_string(&style).unwrap();
+    let mut restored = SubtitlesState::default();
+    restored.seed_style(serde_json::from_str(&saved).unwrap(), &backdrop);
+    assert!(!restored.osd_shortcuts && !restored.osd_filename);
+    assert_eq!((restored.osd_feedback_secs, restored.osd_filename_secs), (3.5, 9.));
 }
 
 impl SubtitlesState {
+    pub(crate) fn seed_mono(&mut self, family: &str) {
+        if self.mono_source.as_deref() != Some(family) {
+            self.mono_font = family.to_owned();
+            self.mono_source = Some(family.to_owned());
+        }
+    }
+
+    pub(crate) fn save_mono(&mut self, family: &mut String) {
+        if valor_core::settings::Settings::valid_font_family(&self.mono_font) && *family != self.mono_font {
+            family.clone_from(&self.mono_font);
+            self.mono_source = Some(family.clone());
+        }
+    }
+
     pub(crate) fn seed_folders(&mut self, folders: &str) {
         if self.folder_source.as_deref() != Some(folders) {
             self.extra_folders = folders.to_owned();
@@ -1412,7 +1510,12 @@ impl SubtitlesState {
     }
 
     pub(crate) fn seed_style(&mut self, s: valor_core::settings::VlcSubtitleStyle, backdrop: &str) {
+        self.osd_shortcuts = s.osd_shortcuts;
+        self.osd_filename = s.osd_filename;
+        self.osd_feedback_secs = f64::from(s.feedback_half_seconds.clamp(1, 10)) / 2.;
+        self.osd_filename_secs = s.filename_seconds.clamp(1, 10).into();
         self.bold = s.bold;
+        self.text_dir_idx = s.direction.min(2).into();
         self.text_opacity = s.opacity.min(100).into();
         self.outline_idx = s.outline.min(2).into();
         self.shadow = s.shadow;
@@ -1426,7 +1529,12 @@ impl SubtitlesState {
     }
 
     pub(crate) fn save_style(&self, s: &mut valor_core::settings::VlcSubtitleStyle, backdrop: &mut String) {
+        s.osd_shortcuts = self.osd_shortcuts;
+        s.osd_filename = self.osd_filename;
+        s.feedback_half_seconds = (self.osd_feedback_secs * 2.).round().clamp(1., 10.) as u8;
+        s.filename_seconds = self.osd_filename_secs.round().clamp(1., 10.) as u8;
         s.bold = self.bold;
+        s.direction = self.text_dir_idx.min(2) as u8;
         s.opacity = self.text_opacity.round().clamp(0., 100.) as u8;
         s.outline = self.outline_idx.min(2) as u8;
         s.shadow = self.shadow;
@@ -1546,11 +1654,15 @@ pub fn render_subtitles_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut Subti
         setting_row_spec(ui, tk, 36.0, "Shadow angle", Some("Drop-shadow direction in degrees."), |ui| {
             text_input(ui, tk, 310.0, 36.0, &mut st.shadow_angle, "0", true);
         });
-        setting_row_spec(ui, tk, 36.0, "Text direction", Some("Override left-to-right or right-to-left script direction."), |ui| {
+        setting_row_spec(ui, tk, 36.0, "Text direction", Some("Set the reading direction for newly added local UTF-8 SRT files up to 2 MiB."), |ui| {
             compact_dropdown(ui, tk, Id::unique("sb_dir"), 310.0, DIR, &mut st.text_dir_idx);
         });
-        setting_row_spec(ui, tk, 36.0, "Monospace font", Some("Fallback font for fixed-width subtitle lines."), |ui| {
-            text_input(ui, tk, 310.0, 36.0, &mut st.mono_font, "System monospace", true);
+        setting_row_spec(ui, tk, 36.0, "Monospace font", Some("Installed font family used when the subtitle font is Mono."), |ui| {
+            let response = text_input(ui, tk, 310.0, 36.0, &mut st.mono_font, "System monospace", true);
+            if !valor_core::settings::Settings::valid_font_family(&st.mono_font) {
+                ui.painter().rect_stroke(response.rect, 2., egui::Stroke::new(1., tk.accent_main), egui::StrokeKind::Inside);
+                response.on_hover_text("Enter a short font family name such as Menlo, or clear for the system default.");
+            }
         });
 
     }
@@ -1686,6 +1798,7 @@ pub fn render_network_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut Network
 #[derive(Debug, Clone)]
 pub struct PerformanceState {
     average_source: Option<u16>,
+    jitter_source: Option<Option<u16>>,
     thread_source: Option<u8>,
     pub hwdec_idx: usize,
     pub postproc_idx: usize,
@@ -1711,6 +1824,7 @@ impl Default for PerformanceState {
             threads: "0".into(),
             thread_source: None,
             average_source: None,
+            jitter_source: None,
             drop_frames: true,
             realtime_prio: false,
             process_prio: "0".into(),
@@ -1718,7 +1832,7 @@ impl Default for PerformanceState {
             encoder_idx: 0,
             decoder_idx: 0,
             clock_sync_idx: 0,
-            clock_jitter: "5000 ms".into(),
+            clock_jitter: String::new(),
             clock_ref_avg: "40".into(),
         }
     }
@@ -1773,8 +1887,12 @@ pub fn render_performance_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut Per
         setting_row_spec(ui, tk, 36.0, "Clock synchronisation", Some("Default follows audio. Enabled smooths audio timing. Disabled lets video follow the system clock independently."), |ui| {
             compact_dropdown(ui, tk, Id::unique("pf_cs"), 310.0, DEF, &mut st.clock_sync_idx);
         });
-        setting_row_spec(ui, tk, 36.0, "Clock jitter", Some("Maximum expected input clock jitter in milliseconds."), |ui| {
-            text_input(ui, tk, 310.0, 36.0, &mut st.clock_jitter, "5000 ms", true);
+        setting_row_spec(ui, tk, 36.0, "Clock jitter", Some("Maximum packet reordering delay for RTSP and RTP streams in milliseconds."), |ui| {
+            let response = text_input(ui, tk, 310.0, 36.0, &mut st.clock_jitter, "Automatic", true);
+            if jitter_value(&st.clock_jitter).is_none() {
+                ui.painter().rect_stroke(response.rect, 2., egui::Stroke::new(1., tk.accent_main), egui::StrokeKind::Inside);
+                response.on_hover_text("Enter 0 to 30000 ms or leave blank for automatic timing.");
+            }
         });
         setting_row_spec(ui, tk, 36.0, "Clock reference averaging", Some("Audio timing smoothing factor when synchronisation is enabled (0–1000)."), |ui| {
             let response = text_input(ui, tk, 310.0, 36.0, &mut st.clock_ref_avg, "40", true);
@@ -1925,6 +2043,12 @@ pub fn render_extensions_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut Exte
     });
     ui.add_space(20.0);
     false
+}
+
+fn jitter_value(input: &str) -> Option<Option<u16>> {
+    let text = input.trim();
+    if text.is_empty() { return Some(None); }
+    text.strip_suffix("ms").unwrap_or(text).trim().parse::<u16>().ok().filter(|v| *v <= 30000).map(Some)
 }
 
 fn ratio_field(ui: &mut Ui, tk: &VlcThemeTokens, text: &mut String) {

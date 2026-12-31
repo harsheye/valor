@@ -1,4 +1,5 @@
 mod local;
+mod visualizer;
 use super::{egui, MediaItem, PathBuf};
 use super::{Database, IconRegistry, ShellTokens};
 use egui::Color32;
@@ -74,6 +75,8 @@ struct Info {
 
 #[derive(Default)]
 pub(super) struct Music {
+    mixer_role: Option<u8>,
+    visualizer: visualizer::Analyzer,
     lists: std::collections::BTreeMap<String, Vec<String>>,
     lists_unavailable: bool,
     stats_unavailable: bool,
@@ -145,6 +148,15 @@ impl Music {
         player.db = Some(db);
         player
     }
+    pub(super) fn set_mixer_role(&mut self, role: Option<u8>) {
+        if self.mixer_role != role {
+            self.mixer_role = role;
+            if let Some(mpv) = &self.mpv {
+                valor_player::service::configure_mixer(mpv, role, true);
+            }
+        }
+    }
+
     fn apply_eq(&self) {
         let Some(m) = &self.mpv else { return };
         let mut filters =
@@ -596,6 +608,7 @@ impl Music {
         self.start_track(i);
     }
     fn start_track(&mut self, i: usize) {
+        self.visualizer.reset();
         let Some(song) = self.queue.get(i) else {
             return;
         };
@@ -625,6 +638,9 @@ impl Music {
                 m.set_option("volume", 80.0_f64)
             })
             .ok();
+        }
+        if let Some(mpv) = &self.mpv {
+            valor_player::service::configure_mixer(mpv, self.mixer_role, true);
         }
         self.apply_eq();
         let mut path = song.path.clone();
@@ -664,6 +680,7 @@ impl Music {
         !self.queue.is_empty() && !self.paused && !self.interrupted && self.error.is_empty()
     }
     pub(super) fn stop(&mut self) {
+        self.visualizer.reset();
         self.last_sample = None;
         self.flush();
         self.paused = true;
@@ -686,6 +703,7 @@ impl Music {
         }
     }
     pub(super) fn tick(&mut self, ctx: &egui::Context, video: bool) {
+        self.visualizer.tick();
         self.tags.poll();
         if !self.tags_loaded {
             if let Some(song) = self.queue.get(self.index) {
@@ -1454,7 +1472,18 @@ impl Music {
             let paint = ui.painter().clone();
             paint.rect_filled(card, 16, panel);
             let art = Rect::from_min_size(card.min + vec2(12., 12.), vec2(80., 80.));
-            let x = if !vlc || state.settings.vlc_window.show_cover {
+            let window = state.settings.vlc_window;
+            let visual = if vlc && window.visualizer != 0 && self.loaded && song.key.starts_with("file:") {
+                let pos = self.mpv.as_ref().and_then(|m| m.get_property::<f64>("time-pos").ok()).unwrap_or(self.elapsed);
+                if self.playing() { ui.ctx().request_repaint_after(Duration::from_millis(33)); }
+                self.visualizer.draw(ui, &song.path, pos, window, art, accent, panel)
+            } else {
+                self.visualizer.reset();
+                false
+            };
+            let x = if visual {
+                art.right() + 16.
+            } else if !vlc || window.show_cover {
                 cover(ui, icons, &self.info, art, accent);
                 art.right() + 16.
             } else { art.left() };

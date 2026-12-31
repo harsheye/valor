@@ -80,6 +80,8 @@ pub struct Preferences {
     pub framing: valor_core::settings::FramingDefaults,
     pub video_layout: valor_core::settings::VideoLayout,
     pub sub_folders: String,
+    pub timeshift_folder: String,
+    pub mono_font: String,
     pub disc_path: String,
     pub skin: valor_core::settings::VlcSkin,
     pub volume_limit: u16,
@@ -153,6 +155,8 @@ impl Preferences {
             framing: s.vlc_framing.clone(),
             video_layout: s.vlc_video_layout,
             sub_folders: s.vlc_sub_folders.clone(),
+            timeshift_folder: s.vlc_timeshift_folder.clone(),
+            mono_font: s.vlc_mono_font.clone(),
             disc_path: s.vlc_disc_path.clone(),
             skin: s.vlc_skin.clone(),
             volume_limit: s.vlc_output.normalized().max_volume,
@@ -174,6 +178,8 @@ impl Preferences {
         s.vlc_framing.clone_from(&self.framing);
         s.vlc_video_layout = self.video_layout;
         s.vlc_sub_folders.clone_from(&self.sub_folders);
+        s.vlc_timeshift_folder.clone_from(&self.timeshift_folder);
+        s.vlc_mono_font.clone_from(&self.mono_font);
         s.vlc_disc_path.clone_from(&self.disc_path);
         s.vlc_skin.enabled = self.skin.enabled;
         s.vlc_sub_style = self.sub_style;
