@@ -66,8 +66,7 @@ pub(crate) fn transfer_labels(snapshot: &PlayerSnapshot) -> (String, String) {
 
 pub(crate) fn stats_buffer_ahead(snapshot: &valor_player::PlayerSnapshot) -> f64 {
     snapshot.ram_ranges.iter()
-        .chain(snapshot.disk_ranges.iter())
-        .filter(|(s, e)| *s <= snapshot.position_secs + 1.0 && *e >= snapshot.position_secs)
+        .filter(|(s, e)| *s <= snapshot.position_secs && *e >= snapshot.position_secs)
         .map(|(_, e)| (e - snapshot.position_secs).max(0.0))
         .fold(0.0_f64, f64::max)
 }

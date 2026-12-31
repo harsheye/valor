@@ -1418,7 +1418,7 @@ pub fn render_audio_subtitles_panel(
 use crate::media_stats::stats_buffer_ahead;
 
 #[test]
-fn stats_buffer_ahead_includes_disk_for_range_downloads() {
+fn stats_buffer_ahead_stops_at_packet_gaps() {
     let mut snapshot = valor_player::PlayerSnapshot {
         position_secs: 100.0,
         ram_ranges: vec![(95.0, 129.1)],
@@ -1426,9 +1426,10 @@ fn stats_buffer_ahead_includes_disk_for_range_downloads() {
         range_stats: Some(Default::default()),
         ..Default::default()
     };
-    assert_eq!(stats_buffer_ahead(&snapshot), 120.0);
-    snapshot.disk_ranges.clear();
     assert!((stats_buffer_ahead(&snapshot) - 29.1).abs() < 0.001);
+    snapshot.position_secs = 130.0;
+    snapshot.ram_ranges.push((130.5, 140.0));
+    assert_eq!(stats_buffer_ahead(&snapshot), 0.0);
 }
 
 pub fn render_stats_panel(

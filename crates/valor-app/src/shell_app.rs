@@ -4717,12 +4717,10 @@ impl eframe::App for ValorShellApp {
                         fresh
                     }
                 };
-                let pos = snapshot.position_secs;
-                let disk_ahead = ranges
-                    .iter()
-                    .filter(|&&(a, b)| b > a && a <= pos + 1.0 && b >= pos)
-                    .map(|&(_, b)| (b - pos).max(0.0))
-                    .fold(0.0_f64, f64::max);
+                // Only contiguous bytes at the reader can relieve playback pressure.
+                let disk_ahead = snapshot.range_stats
+                    .filter(|stats| stats.media_bytes_per_second > 0)
+                    .map_or(0.0, |stats| stats.ready_bytes as f64 / stats.media_bytes_per_second as f64);
                 self.player.set_zip_disk_ahead(snapshot.token, disk_ahead);
                 snapshot.disk_ranges = ranges;
             }
