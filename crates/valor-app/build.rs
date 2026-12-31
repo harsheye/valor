@@ -9,6 +9,8 @@ fn main() {
     // automatically in CI and locally without extra setup files.
     if target_os == "macos" {
         println!("cargo:rerun-if-changed=src/mac_documents.m");
+        println!("cargo:rerun-if-changed=src/mac_disc.h");
+        println!("cargo:rustc-link-lib=framework=Security");
         println!("cargo:rerun-if-changed=src/mac_power.m");
         println!("cargo:rustc-link-lib=framework=IOKit");
         cc::Build::new().file("src/mac_power.m").file("src/mac_documents.m").flag("-fobjc-arc").compile("valor_documents");

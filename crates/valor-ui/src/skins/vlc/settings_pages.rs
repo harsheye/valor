@@ -1023,6 +1023,12 @@ impl PlaybackState {
 
 #[test]
 fn vlc_disc_dialog_preferences() {
+    let mut defaults: valor_core::settings::PlaybackDefaults = serde_json::from_str("{}").unwrap();
+    assert!(!defaults.system_disc_menu);
+    defaults.system_disc_menu = true;
+    let restored: valor_core::settings::PlaybackDefaults =
+        serde_json::from_str(&serde_json::to_string(&defaults).unwrap()).unwrap();
+    assert!(restored.system_disc_menu);
     let mut s = valor_core::settings::Settings::default();
     s.skin_id = "vlc".into();
     let fallback = s.disc_dialog_path();
@@ -1565,7 +1571,7 @@ pub struct SubtitlesState {
     pub extra_folders: String,
     folder_source: Option<String>,
     pub ignore_ass_styles: bool,
-    pub shadow_angle: String,
+    pub shadow_angle: f64,
     pub text_dir_idx: usize,
     pub mono_font: String,
     mono_source: Option<String>,
@@ -1601,7 +1607,7 @@ impl Default for SubtitlesState {
             extra_folders: String::new(),
             folder_source: None,
             ignore_ass_styles: false,
-            shadow_angle: "0".into(),
+            shadow_angle: 45.,
             text_dir_idx: 0,
             mono_font: String::new(),
             mono_source: None,
@@ -1630,7 +1636,7 @@ fn vlc_subtitle_editor_roundtrip() {
     s.subtitle_font = "Inter".into();
     assert_eq!(s.playback_font(), "Inter");
     let mut style = valor_core::settings::VlcSubtitleStyle {
-        bold: true, direction: 2, opacity: 65, position: 2, distance: 1, shadow_rgb: [42, 0, 7],
+        bold: true, direction: 2, opacity: 65, position: 2, distance: 1, shadow_angle: 270, shadow_rgb: [42, 0, 7],
         utf8: true, ..Default::default()
     };
     let original = style;
@@ -1699,6 +1705,7 @@ impl SubtitlesState {
         self.outline_idx = s.outline.min(2).into();
         self.shadow = s.shadow;
         self.shadow_dist_idx = s.distance.min(2).into();
+        self.shadow_angle = f64::from(s.shadow_angle.min(359));
         self.bg_mode_idx = usize::from(backdrop != "transparent");
         self.bg_opacity = if backdrop == "opaque" { 100. } else { s.background_opacity.min(100).into() };
         self.vert_pos_idx = s.position.min(2).into();
@@ -1718,6 +1725,7 @@ impl SubtitlesState {
         s.outline = self.outline_idx.min(2) as u8;
         s.shadow = self.shadow;
         s.distance = self.shadow_dist_idx.min(2) as u8;
+        s.shadow_angle = self.shadow_angle.round().clamp(0., 359.) as u16;
         if backdrop != "opaque" || self.bg_opacity != 100. {
             s.background_opacity = self.bg_opacity.round().clamp(0., 100.) as u8;
         }
@@ -1830,8 +1838,8 @@ pub fn render_subtitles_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut Subti
         setting_row_spec(ui, tk, 32.0, "Ignore styling in ASS and SSA subtitles", Some("Override embedded ASS/SSA fonts and colors with defaults."), |ui| {
             toggle(ui, tk, &mut st.ignore_ass_styles);
         });
-        setting_row_spec(ui, tk, 36.0, "Shadow angle", Some("Drop-shadow direction in degrees."), |ui| {
-            text_input(ui, tk, 310.0, 36.0, &mut st.shadow_angle, "0", true);
+        setting_row_spec(ui, tk, 36.0, "Shadow angle", Some("Clockwise from right, in degrees. For text subtitles with Shadow enabled, transparent background and ASS styling ignored. Bitmap subtitles retain their original appearance."), |ui| {
+            slider(ui, tk, Id::unique("sb_shadow_angle"), 310., &mut st.shadow_angle, 0.0..=359.0, 1);
         });
         setting_row_spec(ui, tk, 36.0, "Text direction", Some("Set the reading direction for newly added local UTF-8 SRT files up to 2 MiB."), |ui| {
             compact_dropdown(ui, tk, Id::unique("sb_dir"), 310.0, DIR, &mut st.text_dir_idx);
@@ -2478,8 +2486,10 @@ pub(crate) fn tracks(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut PlaybackState, d
         compact_dropdown(ui, tk, Id::unique("pb_qual"), 310.0, QUAL, &mut st.video_quality_idx);
         defaults.quality = st.video_quality_idx.min(2) as u8;
     });
-    setting_row_spec(ui, tk, 36.0, "Preferred menu language", Some("Default language for disc and stream menus."), |ui| {
+    setting_row_spec(ui, tk, 36.0, "Preferred menu language", Some("Open Disc on macOS uses the installed VLC 3 engine inside Valor. Discs may fall back to their own language."), |ui| {
+        st.menu_lang_idx = usize::from(defaults.system_disc_menu);
         compact_dropdown(ui, tk, Id::unique("pb_mlang"), 310.0, LANG, &mut st.menu_lang_idx);
+        defaults.system_disc_menu = st.menu_lang_idx == 1;
     });
     setting_row_spec(ui, tk, 36.0, "Default audio track", Some("Preferred audio track index (-1 for default)."), |ui| {
         track_number(ui, tk, "audio", &mut st.default_audio_track, &mut defaults.audio);

@@ -711,6 +711,7 @@ pub struct VlcSubtitleStyle {
     pub shadow: bool,
     pub shadow_rgb: [u8; 3],
     pub distance: u8,
+    pub shadow_angle: u16,
     pub background_rgb: [u8; 3],
     pub background_opacity: u8,
     pub position: u8,
@@ -727,6 +728,7 @@ impl Default for VlcSubtitleStyle {
             osd_filename: true, filename_seconds: 5,
             direction: 0,
             shadow: false, shadow_rgb: [0; 3], distance: 0,
+            shadow_angle: 45,
             background_rgb: [0; 3], background_opacity: 67,
             position: 0, pixels: false, strip_ass: true, utf8: false,
         }
@@ -970,6 +972,7 @@ impl VideoLayout {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PlaybackDefaults {
+    pub system_disc_menu: bool,
     pub pause_other_audio: bool,
     pub resume_mode: u8,
     pub quality: u8,

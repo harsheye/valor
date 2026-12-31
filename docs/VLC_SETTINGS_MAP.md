@@ -4,7 +4,13 @@ This inventory covers the 182 added rows rendered through `setting_row_spec`. Ex
 
 The [search index](../crates/valor-ui/src/skins/vlc/catalog.rs) links each added label to a global category and, where rendered, a player page. The VLC column lists related options inspected in [VideoLAN’s core configuration](https://github.com/videolan/vlc/blob/master/src/libvlc-module.c) and [image adjustment filter](https://github.com/videolan/vlc/blob/master/modules/video_filter/adjust.c). These are reference points. Units and available modes differ in libmpv. A dash means no verified upstream match. For example, time-shift granularity controls chunk size and cannot directly limit total storage.
 
-**178 rows have bindings in this change.** Certificate verification is fixed on and additional command line options are skipped. Pending means no playback or persistence binding established here for this row, even if a similar function exists elsewhere. File indicates the player modal only. Global indicates defaults. Short skip is shared. The HTTPS remote is off by default.
+**180 of 182 rows have bindings.** Certificate verification is fixed on and additional command line options are skipped. File indicates the player modal only. Global indicates defaults. Short skip is shared. The HTTPS remote is off by default.
+
+## Disc menus and subtitle shadows
+
+On macOS, install the signed VideoLAN VLC 3 application at `/Applications/VLC.app`. Valor loads its engine in process for **Open Disc** in the VLC skin. Select English or System language before opening a mounted DVD or Blu-ray directory or a local ISO. The disc determines which languages and menus are available. Use the arrow keys and Return to navigate, M for the menu, Space to pause and Escape to close. Normal video playback continues through libmpv.
+
+For directional shadows in normal playback, enable Shadow, use a transparent subtitle background and select Ignore styling in ASS and SSA subtitles. Angles run clockwise from right. The default 45° uses mpv’s native diagonal shadow. Other angles use an ASS overlay for plain text cues up to 16 KiB. Bitmap subtitles retain their original appearance.
 
 ## Authenticated HTTPS proxies on macOS
 
@@ -190,7 +196,7 @@ Only local JSON dictionaries are supported. Scripts and native code are never lo
 | Show filename for | `video-title-timeout` | Global + file, 1–10 seconds |
 | Load subtitles from these folders | `sub-autodetect-path` | Up to eight local subfolder names separated by semicolons |
 | Ignore styling in ASS and SSA subtitles | — | sub-ass-override |
-| Shadow angle | — | Pending |
+| Shadow angle | — | Text subtitle shadow direction, 0–359 degrees |
 | Text direction | — | Partial. Direction marks on manually added local UTF-8 SRT cues up to 2 MiB. Embedded and automatically loaded subtitles retain their direction. |
 | Monospace font | — | Custom family for Mono subtitles. Stored per file with a global default and system monospace fallback. |
 
@@ -267,7 +273,7 @@ Only local JSON dictionaries are supported. Scripts and native code are never lo
 | Control | Related VLC option | Valor binding |
 | --- | --- | --- |
 | Preferred video quality | `preferred-resolution` | Choose highest embedded video resolution up to target, falling back to lowest above. Excludes artwork. |
-| Preferred menu language | `menu-language` | Pending |
+| Preferred menu language | `menu-language` | Global. English or system language for the next embedded disc session on macOS |
 | Default audio track | `audio-track` | One-based embedded audio index with saved file choice taking precedence |
 | Default subtitle track | `sub-track` | One-based embedded subtitle index or −1 for off, with per-file override |
 

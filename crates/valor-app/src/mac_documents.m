@@ -1,5 +1,6 @@
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import "mac_disc.h"
 
 bool valor_place_wallpaper(void) {
     if (![NSThread isMainThread]) return false;

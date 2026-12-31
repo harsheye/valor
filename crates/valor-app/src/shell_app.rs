@@ -7218,6 +7218,29 @@ impl ValorShellApp {
                         .arg(&out)
                         .spawn();
                     }
+                } else if cfg!(target_os = "macos") && kind == FileDialogKind::Disc
+                    && self.state.settings.skin_id == "vlc" {
+                    #[cfg(target_os = "macos")]
+                    {
+                        unsafe extern "C" { fn valor_disc_open(path: *const std::ffi::c_char, system: bool) -> i32; }
+                        let result = std::ffi::CString::new(target.as_bytes()).map_or(1, |path| {
+                            // The native controller copies the path synchronously on the AppKit thread.
+                            unsafe { valor_disc_open(path.as_ptr(), self.state.settings.vlc_defaults.system_disc_menu) }
+                        });
+                        if result == 0 {
+                            self.stop_foreground_activities(ctx);
+                            tracing::info!("Opened embedded disc player");
+                        } else {
+                            tracing::warn!(result, "Embedded disc open failed");
+                            let reason = match result {
+                                1 => "Choose a mounted DVD or Blu-ray folder, or a local ISO file.",
+                                2 => "Install the signed VideoLAN VLC 3 app in Applications to play disc menus.",
+                                _ => "Could not start disc playback. Check the disc and try again.",
+                            };
+                            rfd::MessageDialog::new().set_title("Open Disc").set_description(reason).show();
+                            self.file_dialog = Some((kind, input_val));
+                        }
+                    }
                 } else if !self.music.open_files(&[PathBuf::from(&target)]) {
                     self.player_error = None;
                     self.playback_started_at = chrono::Utc::now();

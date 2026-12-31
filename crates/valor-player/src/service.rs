@@ -113,6 +113,7 @@ pub struct RenderBridge {
 mod standby;
 mod playback_audio;
 mod source_options;
+mod shadow;
 pub(crate) mod secure_proxy;
 pub use secure_proxy::install_proxy_auth;
 
@@ -247,6 +248,10 @@ impl VideoPreferences {
             tracing::warn!(%error, "Subtitle font rejected");
         }
         let _ = mpv.set_property("sub-scale", f64::from(self.scale.clamp(75,150)) / 100.);
+        self.apply_subtitle_style(mpv);
+    }
+
+    fn apply_subtitle_style(&self, mpv: &Mpv) {
         let s = self.style;
         let rgba = |rgb: [u8; 3], pct: u8| {
             let alpha = (u16::from(pct.min(100)) * 255 + 50) / 100;
@@ -283,6 +288,7 @@ impl VideoPreferences {
 }
 
 struct PlayerCore {
+    shadow_overlay: Option<String>,
     video_preferences: Option<VideoPreferences>,
     standby: Option<standby::Standby>,
     retired: Vec<standby::Standby>,
@@ -566,6 +572,7 @@ impl PlayerService {
         let seek_slot = Arc::new((StdMutex::new(SeekCoalesceSlot::default()), Condvar::new()));
         let core = PlayerCore {
             video_preferences: None,
+            shadow_overlay: None,
             seek_slot: Arc::clone(&seek_slot),
             standby: None,
             retired: Vec::new(),
@@ -695,6 +702,9 @@ impl PlayerService {
 
     pub fn set_video_preferences(&self, prefs: VideoPreferences) {
         let mut core = self.core.lock();
+        if core.shadow_overlay.take().is_some() {
+            if let Some(mpv) = &core.mpv { shadow::clear(mpv); }
+        }
         core.preferred_sub_pos = [100., 50., 0.][usize::from(prefs.style.position.min(2))];
         if let Some(mpv) = core.mpv.as_ref() {
             prefs.apply(mpv);
@@ -2710,6 +2720,9 @@ impl PlayerCore {
     fn pump(&mut self) {
         if self.mpv.is_none() {
             return;
+        }
+        if let (Some(mpv), Some(prefs)) = (&self.mpv, &self.video_preferences) {
+            shadow::update(mpv, prefs, &mut self.shadow_overlay);
         }
         if let Some(scan) = &self.subtitle_scan {
             if scan.poll(self.token, self.active_path.as_deref(), self.mpv.as_ref().unwrap()) {

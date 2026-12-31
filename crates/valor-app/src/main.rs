@@ -31,6 +31,9 @@ fn vlc_window_launch_policy() {
 }
 
 fn main() -> eframe::Result<()> {
+    // Set before spawning any threads. Never inherit a plugin search path.
+    #[cfg(target_os = "macos")]
+    unsafe { std::env::set_var("VLC_PLUGIN_PATH", "/Applications/VLC.app/Contents/MacOS/plugins"); }
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     if args.first().is_some_and(|arg| arg == "--valor-downloader-test") {
