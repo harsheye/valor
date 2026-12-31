@@ -81,9 +81,6 @@ pub struct ShellTokens {
     pub text_on_accent: Color32,
     pub active_nav_tint: Color32,
     pub selected_fill: Color32,
-    /// When true, the results dropdown only paints in modal
-    /// (SmallSearch) mode — the Default theme's inline titlebar
-    /// field opens the centered modal instead of an anchored drop.
     pub search_dropdown_modal_gated: bool,
     pub hover_fill: Color32,
     pub close_hover: Color32,
@@ -532,9 +529,6 @@ impl ShellTokens {
             }
             _ => {}
         }
-        // Default (amber/default) family: the inline titlebar search opens the
-        // centered modal search (same as Netflix), so the anchored dropdown
-        // must not paint underneath it. Legacy skins keep the anchored drop.
         t.search_dropdown_modal_gated = matches!(
             skin_id,
             "cnx" | "amber-dark" | "default" | "netflix" | "youtube"
@@ -571,7 +565,6 @@ impl ShellTokens {
         Color32::from_rgb(mix(bg.r(), fg.r()), mix(bg.g(), fg.g()), mix(bg.b(), fg.b()))
     }
 
-    /// Generate surfaces and high-contrast type from a user-selected base.
     pub fn apply_background(&mut self, bg: Color32) {
         let ink = if Self::contrast_ratio(bg, Color32::BLACK) > Self::contrast_ratio(bg, Color32::WHITE) {
             Color32::BLACK

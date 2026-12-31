@@ -1,5 +1,4 @@
 #!/bin/sh
-# Cross-build from macOS with MinGW, NSIS and the pinned Windows media tools.
 set -eu
 cd "$(dirname "$0")/.."
 target=x86_64-pc-windows-gnu

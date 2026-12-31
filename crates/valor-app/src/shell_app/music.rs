@@ -550,7 +550,6 @@ impl Music {
         };
         let delta = pos - old;
         let real = now.duration_since(before).as_secs_f64();
-        // A jump is a seek, and a stationary timeline is a pause or stall.
         if !delta.is_finite() || delta <= 0.0 || delta > real + 0.35 {
             return;
         }
@@ -575,7 +574,6 @@ impl Music {
         }
     }
 
-    // A mixed selection keeps video in the main player and reserves audio for its own queue.
     pub(super) fn separate(&mut self, paths: &mut Vec<PathBuf>, append: bool) {
         let mut songs = Vec::new();
         paths.retain(|p| {
@@ -1282,6 +1280,7 @@ impl Music {
         netflix: bool,
     ) {
         use egui::{pos2, vec2, Align2, FontId, Rect, Sense};
+        let paper = state.settings.skin_id == "tissuepaper";
         let vlc = state.settings.skin_id == "vlc";
         let accent = if vlc { state.settings.vlc_player_accent.map(|[r,g,b]|Color32::from_rgb(r,g,b)).unwrap_or(valor_ui::skins::vlc::tokens::raw::DARK_ACCENT_MAIN) } else if netflix {
             Color32::from_rgb(236, 24, 41)
@@ -1331,6 +1330,10 @@ impl Music {
             ui.ctx().request_repaint()
         }
         let mut bounds = ui.max_rect().shrink2(vec2(24., if vlc { 4. } else { 16. }));
+        if vlc && !state.music_grid {
+            let margin = ((bounds.width() - 1080.) * 0.5).max(0.);
+            bounds = bounds.shrink2(vec2(margin, 0.));
+        }
         if netflix || vlc || !state.music_toolbar {
             let bar = Rect::from_min_size(bounds.min, vec2(bounds.width(), if vlc { 36. } else { 44. }));
             let mut start = bar.left();
@@ -1352,8 +1355,8 @@ impl Music {
                 start = count.right() + 12.;
             }
             let slot = ((bar.right() - 125. - start) / 4.).clamp(64., 106.);
-            let first = if vlc { start } else { (bar.center().x - 2. * slot).max(start) };
-            if !vlc {
+            let first = if vlc || paper { start } else { (bar.center().x - 2. * slot).max(start) };
+            if !vlc && !paper {
                 ui.painter().hline(
                     bar.x_range(),
                     bar.bottom(),
@@ -1366,15 +1369,30 @@ impl Music {
             let tab_w = (tab_area_w / n_tabs as f32).clamp(72., 116.);
             let sidebar_shows_music = vlc && !state.settings.vlc_sidebar_collapsed;
             let titles = ["Tracks", "Favourites", "Queue", "Playlists"];
-            if sidebar_shows_music {
+            if paper {
+                let area = Rect::from_min_max(bar.min,bar.max-vec2(126.,0.));
+                let mut tabs = ui.new_child(egui::UiBuilder::new().max_rect(area));
+                egui::ScrollArea::horizontal().id_salt("tissuepaper_music_tabs").show(&mut tabs, |ui| {
+                    ui.horizontal(|ui| {
+                        for (i,label) in titles.into_iter().enumerate() {
+                            if valor_ui::skins::tissuepaper::pill(ui,t,label,state.music_tab==i).clicked() {
+                                state.music_tab = i;
+                                state.music_inside_list = false;
+                            }
+                        }
+                    });
+                });
+            } else if sidebar_shows_music {
                 let heading = titles.get(state.music_tab).copied().unwrap_or("Tracks");
+                if !(playlists && state.music_grid) {
                 ui.painter().text(
                     pos2(first, bar.center().y),
                     Align2::LEFT_CENTER,
                     heading,
-                    valor_ui::skins::vlc::fonts::inter_medium(18.),
+                    valor_ui::skins::vlc::fonts::inter_semibold(24.),
                     t.text_primary,
                 );
+                }
             } else {
             for (i, name) in titles
                 .iter()
@@ -1419,7 +1437,7 @@ impl Music {
                 }
             }
             }
-            if !vlc {
+            if !vlc && !paper {
                 if let Some(r) = valor_ui::ui_helpers::arke_glide_rect(
                     ui,
                     egui::Id::unique("audio_tab"),
@@ -1527,6 +1545,19 @@ impl Music {
         let ui = &mut body_ui;
         let mut bounds = clip_bounds.translate(vec2(slide_dx, 0.0));
         if playlists {
+            if vlc && state.music_grid {
+                let names: Vec<_> = self.lists.keys().map(String::as_str).collect();
+                if let Some(idx) = valor_ui::playlists_tab::vlc_playlist_grid(ui, state, &names, |_, _| {}) {
+                    if let Some(name) = names.get(idx) {
+                        self.selected = (*name).to_owned();
+                        state.music_inside_list = true;
+                    } else {
+                        self.target = None;
+                        self.picker = true;
+                    }
+                }
+                return;
+            }
             self.playlist_browser(ui, icons, bounds, t, (panel, accent), state);
             return;
         }
@@ -1674,41 +1705,80 @@ impl Music {
             }
             left.min.y = card.bottom() + 16.;
         }
-        if songs.is_empty() && vlc && state.music_tab == 0 {
-            let center = left.center();
-            let icon_box = Rect::from_center_size(center - vec2(0., 56.), vec2(76., 76.));
-            ui.painter().rect(
-                icon_box,
-                16,
-                t.card_fill,
-                egui::Stroke::new(1., t.divider),
-                egui::StrokeKind::Inside,
-            );
-            valor_ui::skins::vlc::icons::draw_svg_icon(
-                ui.painter(),
-                icon_box.center(),
-                36.,
-                accent,
-                "music",
-            );
-            ui.painter().text(center + vec2(0., 23.), Align2::CENTER_CENTER, "Your music starts here", FontId::proportional(29.), t.text_primary);
-            ui.painter().text(center + vec2(0., 57.), Align2::CENTER_CENTER, "Drop audio files here or add a music folder.", FontId::proportional(14.), t.text_secondary);
-            for (offset, label) in [(-78., "Add folder"), (78., "Open files")] {
-                let button = Rect::from_center_size(center + vec2(offset, 105.), vec2(140., 42.));
-                let primary = label == "Add folder";
-                let button_style = egui::Button::new(egui::RichText::new(label)
-                    .color(if primary { t.text_on_accent } else { t.text_primary }))
-                    .fill(if primary { accent } else { t.card_fill })
-                    .stroke(egui::Stroke::new(1., t.divider))
-                    .corner_radius(5).min_size(button.size());
-                if ui.place(button, button_style).clicked() {
-                    let picker = rfd::FileDialog::new();
-                    if label == "Add folder" {
-                        if let Some(folder) = picker.pick_folder() {
-                            ui.data_mut(|data| data.insert_temp(egui::Id::unique("vlc_music_folder"), folder));
+        if songs.is_empty() && (vlc || paper) && state.music_tab <= 2 {
+            let (glyph, empty_title, empty_sub) = match state.music_tab {
+                1 => ("favorite", "No favourites yet", "Select the heart on a track to save it here."),
+                2 => ("queue", "Your queue is empty", "Add a track using the queue icon."),
+                0 if paper => ("songs","Your music starts here","Drop audio files here or add a music folder"),
+                _ => ("songs", "No tracks yet", "Drop audio files here or add a music folder."),
+            };
+            let center = if paper {
+                let h = (left.height()-144.).clamp(0.,260.);
+                let center = left.center() + vec2(0.,h*0.5);
+                if h > 32. && state.music_tab == 0 {
+                    let id = egui::Id::unique("tissuepaper_vinyl");
+                    let texture = ui.data(|d|d.get_temp::<Option<egui::TextureHandle>>(id)).unwrap_or_else(|| {
+                        let texture = match image::load_from_memory(include_bytes!("../../../../website/assets/v130-vlc-music.png")) {
+                            Ok(image) => {
+                                let art = image.crop_imm(518,202,404,292).to_rgba8();
+                                let pixels = egui::ColorImage::from_rgba_unmultiplied([art.width() as usize,art.height() as usize],&art);
+                                Some(ui.ctx().load_texture("Tissuepaper vinyl",pixels,Default::default()))
+                            }
+                            Err(error) => {
+                                tracing::error!(%error,"Cannot load Tissuepaper music illustration");
+                                None
+                            }
+                        };
+                        ui.data_mut(|d|d.insert_temp(id,texture.clone()));
+                        texture
+                    });
+                    if let Some(tex) = texture {
+                        let size = tex.size_vec2() * (h/tex.size_vec2().y).min(left.width()/tex.size_vec2().x);
+                        let dest = Rect::from_center_size(center-vec2(0.,52.+size.y*0.5),size);
+                        ui.painter().image(tex.id(),dest,Rect::from_min_max(pos2(0.,0.),pos2(1.,1.)),Color32::WHITE);
+                    }
+                } else if h > 40. {
+                    valor_ui::skins::vlc::icons::draw_svg_icon(ui.painter(),center-vec2(0.,76.),32.,accent,glyph);
+                }
+                center
+            } else {
+                let empty_box = Rect::from_min_size(left.min, vec2(left.width(), left.height().min(240.)));
+                ui.painter().rect_filled(empty_box, 10, panel);
+                let center = empty_box.center();
+                valor_ui::skins::vlc::icons::draw_svg_icon(ui.painter(), center - vec2(0., 66.), 32., accent, glyph);
+                center
+            };
+            ui.painter().text(center - vec2(0., 28.), Align2::CENTER_CENTER, empty_title, valor_ui::skins::vlc::fonts::inter_semibold(if paper {28.} else {21.}), t.text_primary);
+            ui.painter().text(center + vec2(0., 4.), Align2::CENTER_CENTER, empty_sub, valor_ui::skins::vlc::fonts::inter_regular(13.), t.text_secondary);
+            if state.music_tab != 0 {
+                let btn_r = Rect::from_center_size(center + vec2(0., 48.), vec2(128., 34.));
+                let btn = egui::Button::new(egui::RichText::new("Browse tracks").color(t.text_on_accent).size(13.))
+                    .fill(accent)
+                    .corner_radius(6)
+                    .min_size(btn_r.size());
+                if ui.place(btn_r, btn).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    state.music_tab = 0;
+                }
+            } else {
+                for (offset, label) in [(-68., "Add folder"), (68., "Open files")] {
+                    let button = Rect::from_center_size(center + vec2(offset, 48.), vec2(120., 34.));
+                    let primary = label == "Add folder";
+                    let button_style = egui::Button::new(egui::RichText::new(label)
+                        .color(if primary && paper {t.window_bg} else if primary { t.text_on_accent } else { t.text_primary })
+                        .size(13.))
+                        .fill(if primary && paper {t.text_primary} else if primary { accent } else { t.card_fill })
+                        .stroke(egui::Stroke::new(1., if primary && paper {t.text_primary} else if primary { accent } else { t.divider }))
+                        .corner_radius(if paper {18} else {6})
+                        .min_size(button.size());
+                    if ui.place(button, button_style).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        let picker = rfd::FileDialog::new();
+                        if label == "Add folder" {
+                            if let Some(folder) = picker.pick_folder() {
+                                ui.data_mut(|data| data.insert_temp(egui::Id::unique("vlc_music_folder"), folder));
+                            }
+                        } else if let Some(paths) = picker.pick_files() {
+                            self.open_files(&paths);
                         }
-                    } else if let Some(paths) = picker.pick_files() {
-                        self.open_files(&paths);
                     }
                 }
             }

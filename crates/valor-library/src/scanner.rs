@@ -46,9 +46,6 @@ pub fn is_media_file(path: &Path) -> bool {
     }
 }
 
-/// Minimum video size (5 MiB). Anything smaller
-/// is treated as a sample/clip/junk and never enters the library —
-/// enforced in the scanner, the watcher, and the DB upsert guard.
 pub const MIN_MEDIA_SIZE_BYTES: u64 = 5 * 1024 * 1024;
 
 pub fn passes_size_floor(path: &Path, bytes: u64) -> bool {
@@ -270,8 +267,6 @@ where
         let path_hash = blake3::hash(path_str.as_bytes()).to_hex();
 
         let is_series = parsed.season.is_some() || parsed.episode.is_some();
-        // The parser already separates SxxExx. Splitting on " S" also
-        // truncates real titles such as "The Substitute".
         let series_id = is_series.then(|| parsed.title.trim().to_owned());
 
         let start=std::time::Instant::now();
@@ -539,13 +534,6 @@ fn probe_ffprobe_duration(path: &Path) -> Option<f64> {
 }
 
 
-/// Re-parse titles already in the library and repair rows the fixed
-/// parser now understands (e.g. bare-season packs scanned before the
-/// parser learned them stayed "Made in Korea" movies forever — the
-/// incremental scanner skips unchanged files, so without this they
-/// would never heal). Rows with a manual TMDB/override match are left
-/// alone; the upsert's COALESCE guard also protects them at the SQL
-/// level. Cheap: one get_all_items + filename parses, no file IO.
 pub fn repair_misparsed_items(db: &Database) {
     let items = match db.get_all_items() {
         Ok(v) => v,

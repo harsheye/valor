@@ -94,7 +94,6 @@ impl Source {
     }
 }
 
-/// Set both properties on every open so a reused player cannot inherit a proxy.
 pub(super) fn configure_proxy(mpv: &Mpv, path: &Path, zip: bool, endpoint: &str, token: u64) -> Result<bool, String> {
     let direct = !zip && !endpoint.is_empty() && path.to_str()
         .and_then(|raw| url::Url::parse(raw).ok()).is_some_and(|url| {
@@ -120,8 +119,6 @@ pub(super) fn configure_proxy(mpv: &Mpv, path: &Path, zip: bool, endpoint: &str,
     Ok(direct)
 }
 
-/// Called after the normal local or remote cache setup on every load. ZIP
-/// playback has a separate marker-aware scheduler, including standby handoff.
 pub(super) fn prepare(mpv: &Mpv, options: PlaybackSource, path: &Path, zip: bool, token: u64, folders: &str) -> Result<(), String> {
     let options = options.validated();
     let source = Source::classify(path);
@@ -133,13 +130,11 @@ pub(super) fn prepare(mpv: &Mpv, options: PlaybackSource, path: &Path, zip: bool
     }
     let realtime = !zip && path.to_str().and_then(|s| s.split_once("://"))
         .is_some_and(|(scheme, _)| ["rtsp", "rtsps", "rtp"].iter().any(|s| scheme.eq_ignore_ascii_case(s)));
-    // Clear the previous stream's override before opening an unrelated source.
     let lavf = options.jitter_ms.filter(|_| realtime)
         .map(|ms| format!("max_delay={}", u32::from(ms) * 1000)).unwrap_or_default();
     if let Err(error) = mpv.set_property("demuxer-lavf-o", lavf.as_str()) {
         tracing::warn!(token, %error, "Could not configure stream jitter delay");
     }
-    // Only local inputs may discover sibling Matroska segments.
     let linked = source == Source::Local && !zip && options.linked_mkv
         && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mkv"));
     mpv.set_property("ordered-chapters", linked).map_err(|error| {

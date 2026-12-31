@@ -11,7 +11,6 @@ struct Activity(NonNull<c_void>);
 
 impl Drop for Activity {
     fn drop(&mut self) {
-        // The retained Foundation token has exactly one owner.
         unsafe { valor_end_playback_priority(self.0.as_ptr()) };
         tracing::debug!("Released playback latency priority");
     }
@@ -34,7 +33,6 @@ pub(super) fn update(settings: &Settings, state: PlaybackState, music: bool) {
     }
     ACTIVE.with_borrow_mut(|slot| {
         if slot.is_none() {
-            // The bridge transfers a retained token on success.
             *slot = NonNull::new(unsafe { valor_begin_playback_priority() }).map(Activity);
             if slot.is_some() {
                 tracing::debug!("Requested playback latency priority");

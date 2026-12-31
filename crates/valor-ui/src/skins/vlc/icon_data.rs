@@ -1,5 +1,3 @@
-// Auto-generated from crates/valor-ui/assets/vlc/icons/*.svg (209 Figma SVG exports and one player icon).
-// Do not redraw paths or add substitute icons here.
 
 pub const ALL_SVG_ICONS: &[&str] = &[
     "download",
@@ -218,6 +216,7 @@ pub fn svg_bytes(name: &str) -> Option<&'static [u8]> {
     let key = name.trim().strip_prefix("icons/").unwrap_or(name.trim());
     let key = key.strip_suffix(".svg").unwrap_or(key);
     match key {
+        "valor-mark" => Some(include_bytes!("../../../../../public/logo.svg")),
         "download" => Some(include_bytes!("../../../assets/vlc/icons/download.svg")),
         "eyedropper" => Some(include_bytes!("../../../assets/vlc/icons/eyedropper.svg")),
         "heart-broken" => Some(include_bytes!("../../../assets/vlc/icons/heart-broken.svg")),
@@ -432,7 +431,6 @@ pub fn svg_bytes(name: &str) -> Option<&'static [u8]> {
     }
 }
 
-/// True when the icon name refers to a blank Figma placeholder slot (`0.svg`, `check.svg`).
 pub fn is_spacer(name: &str) -> bool {
     let key = name.trim().strip_prefix("icons/").unwrap_or(name.trim());
     let key = key.strip_suffix(".svg").unwrap_or(key);

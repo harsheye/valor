@@ -6,7 +6,6 @@ pub const AUDIO_EXTENSIONS: &[&str] = &[
     "tta","mpc","au","snd","dsf","dff","tak","m4r","weba","spx","aax","ra","w64",
 ];
 
-/// Find the first complete S<number>E<number> pair in a media filename.
 pub fn extract_episode_code(name: &str) -> Option<(u32, u32)> {
     let b = name.as_bytes();
     for (i, c) in b.iter().enumerate() {
@@ -94,7 +93,6 @@ pub fn paths_equal(left: &Path, right: &Path) -> bool {
     }
 }
 
-/// Require both the displayed path and the resolved directory to remain under the parent.
 pub fn directory_in_root(path: &Path, root: &Path) -> bool {
     if !path.starts_with(root) || path.components().any(|c| matches!(c, std::path::Component::ParentDir)) || !path.is_dir() {
         return false;

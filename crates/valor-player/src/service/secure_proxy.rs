@@ -1,4 +1,3 @@
-//! One fixed HTTPS media URL per loopback listener. No client-selected destinations.
 use reqwest::{Client, Proxy, Url};
 use std::{io, sync::{Arc, OnceLock}, time::Duration};
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpStream, task::JoinSet};
@@ -152,7 +151,7 @@ fn vlc_secure_proxy_requires_tls_before_connect() {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut prefix = [0u8; 3];
             stream.read_exact(&mut prefix).await.unwrap();
-            assert_eq!(&prefix[..2], &[22, 3]); // TLS handshake, never plaintext CONNECT.
+            assert_eq!(&prefix[..2], &[22, 3]);
             drop(stream);
             assert!(task.await.unwrap().is_err());
         }).await.unwrap();

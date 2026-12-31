@@ -525,7 +525,6 @@ pub(super) fn add(
     } else if dialog.inner.submit {
         let name = state.new_playlist_name.trim().to_owned();
         state.new_playlist_name.clear();
-        // The app consumes the pending single target when handling CreatePlaylist.
         *action = if folder.is_some() {
             state.add_folder_to_playlist_target = None;
             ShellAction::CreatePlaylistWithItems {

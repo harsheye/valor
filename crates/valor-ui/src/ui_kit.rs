@@ -128,17 +128,15 @@ pub fn palette(ctx: &Context) -> UiKitPalette {
         .unwrap_or_default()
 }
 
-/// Consistent action sizing with colours supplied by the containing page.
 pub(crate) fn menu_action(
     ui: &mut Ui, icon: &'static str, label: &str, color: Color32, hover: Color32, selected: Option<Color32>,
 ) -> bool {
     let width = ui.available_width().max(ui.min_rect().width()).clamp(150., 240.);
     let (rect, resp) = ui.allocate_exact_size(vec2(width, 36.), Sense::click());
-    if let Some(fill) = selected {
+    let highlighted = crate::more::netflix(ui.ctx()) && (resp.hovered() || resp.has_focus());
+    if let Some(fill) = if highlighted { Some(hover) } else { selected } {
         ui.painter().rect_filled(rect, 3, fill);
-        let _ = rect;
     }
-    let _ = hover;
     crate::icons::paint_asset(ui.painter(), Rect::from_center_size(rect.left_center() + vec2(21., 0.), vec2(20., 20.)), icon, color);
     let line = layout_single_line_ellipsis(ui.ctx(), label, FontId::proportional(14.), color, (width-48.).max(1.));
     if line.elided { resp.clone().on_hover_text(label); }
@@ -906,8 +904,6 @@ impl DebugOverlayState {
     }
 }
 
-// A rounded gradient with an optional raised folder tab. The fan origin
-// sits below the tab so all triangles stay inside the silhouette.
 pub fn gradient_surface(r: Rect, radius: f32, colors: (Color32, Color32), tab: bool) -> egui::Shape {
     let mut mesh = egui::Mesh::default();
     let mut point = |x: f32, y: f32| {
@@ -944,7 +940,6 @@ pub fn gradient_surface(r: Rect, radius: f32, colors: (Color32, Color32), tab: b
 }
 
 
-/// Rounded wine wash fading to a solid base before the action area.
 pub fn page_colors(ctx: &egui::Context) -> (Color32, Color32) {
     ctx.data(|d| d.get_temp(egui::Id::unique("page_dialog_colors")))
         .unwrap_or((Color32::from_gray(15), Color32::from_gray(36)))
@@ -959,13 +954,11 @@ pub fn tile_progress(p: &egui::Painter, rect: egui::Rect, radius: u8, progress: 
     painter.with_clip_rect(filled).rect_filled(rect, radius, color);
 }
 
-/// Shared width calculation for tile rows and shelves with horizontal spacing.
 pub fn tile_width(row_width: f32, cols: usize, gap: f32) -> f32 {
     let cols = cols.max(1) as f32;
     ((row_width + gap) / cols - gap).max(1.)
 }
 
-/// Shared tile border / focus highlight painter driven by `global.json` metrics.
 pub fn tile_stroke(
     painter: &egui::Painter,
     rect: Rect,
@@ -977,7 +970,6 @@ pub fn tile_stroke(
     painter.rect_stroke(rect, CornerRadius::same(radius), Stroke::new(width, color), kind);
 }
 
-/// Shared tile artwork painter with cover scaling and caller-provided placeholder.
 pub fn tile_artwork(
     ui: &mut Ui,
     rect: Rect,
@@ -995,7 +987,6 @@ pub fn tile_artwork(
     }
 }
 
-/// Shared section/shelf heading with single-line ellipsis truncation.
 pub fn shelf_heading(
     ui: &mut Ui,
     width: f32,
@@ -1022,7 +1013,6 @@ pub fn shelf_heading(
     crate::motion::paint_text_reveal(ui, galley, pos, color, delay);
 }
 
-/// Shared shelf row allocator with horizontal culling, padding, and column positioning.
 #[allow(clippy::too_many_arguments)]
 pub fn shelf_row(
     ui: &mut Ui,
@@ -1063,7 +1053,7 @@ mod tile_tests {
         let ctx = egui::Context::default();
         let mut positions = Vec::new();
         let mut seen_width = 0.0_f32;
-        let frame = ctx.run_ui(
+        let mut frame = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(640., 360.))),
                 ..Default::default()
@@ -1076,6 +1066,7 @@ mod tile_tests {
                 });
             },
         );
+        frame.textures_delta.clear();
         assert!((seen_width - 88.).abs() < 0.001);
         assert_eq!(positions.len(), 3);
         assert!((positions[0].1 - 20.).abs() < 0.001);

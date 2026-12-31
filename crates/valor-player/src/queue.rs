@@ -117,10 +117,6 @@ impl PlaybackQueue {
                 .current_id
                 .as_ref()
                 .and_then(|id| self.items.iter().position(|item| &item.id == id));
-            // VLC reshuffles from a fresh random seed every time shuffle
-            // is turned on (playlist.c uses vlc_rand_bytes); a seed derived
-            // from the queue length made every toggle of the same queue
-            // produce the identical order.
             let mut seed = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos() as u64)
@@ -260,10 +256,6 @@ mod tests {
 
     #[test]
     fn reshuffle_uses_a_fresh_seed() {
-        // The old seed was derived only from the queue length, so the
-        // same queue always produced the same order. With a time-based
-        // seed, toggling shuffle off/on repeatedly must eventually
-        // produce a different permutation.
         let mut q = PlaybackQueue::default();
         q.replace((0..24).map(|i| item(&format!("i{i}"))).collect(), 0);
         let mut seen = std::collections::HashSet::new();

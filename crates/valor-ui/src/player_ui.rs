@@ -445,9 +445,7 @@ pub struct PlayerUiState {
     pub is_seeking: bool,
     pub seek_hold: Option<(f64, Instant)>,
     pub zip_landing: Option<f64>,
-    // Once playback commits to a cold opening, don't jump halfway through it.
     pub(crate) cold_opening: Option<(u64, f64)>,
-    /// Pending destination used to accumulate rapid relative skips.
     pub skip_transition: Option<SkipTransitionState>,
     pub bookmarks: Vec<Bookmark>,
     pub bookmark_tmdb: Option<u64>,
@@ -570,11 +568,7 @@ pub struct PlayerUiState {
     pub(crate) last_activity: Instant,
 }
 
-/// Return true once the active source has downloaded buffer covering or ahead of the playhead.
-/// Local files and synthetic snapshots without a path always count as ready; network sources
-/// must have at least one buffered RAM, disk, or seekable range before skip prompts/auto-skip run.
 pub(crate) fn has_buffered_playback(snapshot: &PlayerSnapshot) -> bool {
-    // Only gate remote/network sources; local files read straight from disk.
     let is_network = snapshot
         .path
         .as_deref()
@@ -583,13 +577,11 @@ pub(crate) fn has_buffered_playback(snapshot: &PlayerSnapshot) -> bool {
         return true;
     }
     let pos = snapshot.position_secs;
-    // Check whether any RAM packet range or cached disk range overlaps or lies ahead of `pos`.
     let has_range = snapshot
         .ram_ranges
         .iter()
         .chain(snapshot.disk_ranges.iter())
         .any(|&(start, end)| end > start && start <= pos + 1.0 && end > pos + 0.1);
-    // Fall back to mpv's single contiguous buffered_seek span when range arrays are empty.
     let has_fallback = snapshot
         .buffered_seek
         .is_some_and(|(start, end)| end > start && start <= pos + 1.0 && end > pos + 0.1);
@@ -597,8 +589,6 @@ pub(crate) fn has_buffered_playback(snapshot: &PlayerSnapshot) -> bool {
 }
 
 impl PlayerUiState {
-    /// Use the same explicit, enabled marker for network read-ahead and playback.
-    /// Never infer a download boundary from an estimated credits time.
     pub fn zip_auto_skip(&mut self, snapshot: &PlayerSnapshot, send: &mut dyn FnMut(PlayerCommand)) -> Option<(f64, bool)> {
         self.zip_landing = None;
         let duration = snapshot.duration_secs;
@@ -623,8 +613,6 @@ impl PlayerUiState {
             (bm.start_secs >= 0.0 && end <= duration && end > bm.start_secs + 1.0 && pos < end - 0.5)
                 .then_some((bm, end, credits))
         }).min_by(|a, b| a.0.start_secs.total_cmp(&b.0.start_secs))?;
-        // Give the opening or credits three seconds of media time. Short
-        // markers keep at least a second available to skip.
         let lead = match bm.category.as_str() {
             "intro" | "credits" | "outro" => 3.0_f64.min(end - bm.start_secs - 1.0),
             _ => 0.0,
@@ -635,8 +623,6 @@ impl PlayerUiState {
         let due = distance == 0. && snapshot.state == PlaybackState::Playing
             && !self.is_seeking && !snapshot.seek_in_progress && self.skip_transition.is_none();
         if opening {
-            // Keep ordinary read-ahead running. Capping it at the marker makes
-            // it impossible for the demuxer to build a playable landing.
             if !due { return None; }
             if !snapshot.playable_landing(end) || !has_buffered_playback(snapshot) {
                 self.cold_opening = Some((snapshot.token, end));
@@ -657,7 +643,6 @@ impl PlayerUiState {
         Some((distance, credits && end >= duration - 0.5))
     }
 
-    /// An open-ended credits marker must never swallow a post-credits scene.
     pub(crate) fn segment_end(&self, b: &valor_core::models::Bookmark, duration: f64) -> Option<f64> {
         if !matches!(b.category.as_str(), "credits" | "outro") { return b.end_secs; }
         let mut end = b.end_secs.unwrap_or(duration).min(duration);
@@ -839,13 +824,11 @@ pub struct PlayerUiAction {
     pub open_cast_picker: bool,
     pub viewing_settings_dirty: bool,
     pub switch_remote_resolution: Option<usize>,
-    /// Retry the current item after a load/playback failure.
     pub retry_playback: bool,
     pub play_item_id: Option<String>,
     pub report_issue: bool,
 }
 
-/// Keep the destination stable during rapid skips without obscuring the video.
 #[derive(Debug, Clone)]
 pub struct SkipTransitionState {
     started: Instant,
@@ -917,8 +900,6 @@ pub fn issue_skip(
     });
 }
 
-/// Relative skip (keyboard/edge buttons): compounds with a skip already in
-/// flight so rapid presses accumulate instead of fighting each other.
 pub fn issue_skip_rel(
     state: &mut PlayerUiState,
     snapshot: &valor_player::PlayerSnapshot,
@@ -1042,7 +1023,6 @@ pub fn show_with_artwork<'a>(
     command_sender: &'a mut dyn FnMut(PlayerCommand),
     artwork: Option<&'a mut crate::player_controller::EpisodeArtwork<'a>>,
 ) -> PlayerUiAction {
-    // Keep playback feedback visible across rendition URL changes in every skin.
     let now = Instant::now();
     state.playback_notice.take_if(|(_, expires)| now >= *expires);
     if let Some((message, expires)) = &state.playback_notice {
@@ -2715,7 +2695,7 @@ pub fn show(
                 .order(egui::Order::Foreground)
                 .fixed_pos(more_pop_rect.min)
                 .show(ui.ctx(), |ui| {
-                    crate::more::frame().show(ui, |ui| {
+                    crate::more::menu_frame(ui.ctx()).show(ui, |ui| {
                             crate::more::begin(ui,more_pop_w-14.,more_pop_h);
                             egui::ScrollArea::vertical().max_height(more_pop_h-14.).show(ui,|ui|{
                             let item_btn=|ui:&mut Ui,label:&str| crate::more::row(ui,crate::more::icon(label),label.trim_start_matches("✓ "));

@@ -268,14 +268,6 @@ pub fn classify_media_item(item: &MediaItem) -> MediaCategory {
         return MediaCategory::Movie;
     }
 
-    // Clean-titled theatrical movies with no year/quality tag in the
-    // *filename* ("Troy.mkv", "300 Rise Of An Empire.mkv" in a plain
-    // Videos folder) used to fall through to OtherMedia ("Videos")
-    // forever, even after TMDB matched them perfectly. A clean title +
-    // feature-length runtime is a movie; genuine clips/captures are
-    // already handled above (generic names, date prefixes, <60s), and
-    // the TMDB resolver only enriches Movie/Series, so promoting here
-    // is what lets enrichment + poster art reach these files at all.
     let clean_title = !item.title.trim().is_empty()
         && item.title.chars().any(|c| c.is_alphabetic())
         && !is_unidentified_title(&item.title);
@@ -286,11 +278,6 @@ pub fn classify_media_item(item: &MediaItem) -> MediaCategory {
     MediaCategory::OtherMedia
 }
 
-/// Classify with a manual TMDB/override match applied first. A manual
-/// match is ground truth: a *tv* match makes the item a Series episode
-/// even when the filename has no SxxExx tag, and a *movie* match makes
-/// it a Movie even when the heuristic would call it OtherMedia. The
-/// overrides map is keyed by fingerprint (see `get_metadata_overrides`).
 pub fn classify_media_item_with_overrides(
     item: &MediaItem,
     overrides: &std::collections::HashMap<String, MetadataOverride>,
@@ -310,10 +297,6 @@ pub fn classify_media_item_with_overrides(
     classify_media_item(item)
 }
 
-/// Accept a TMDB match locally: fold the match into the in-memory item
-/// so classification, grouping and card titles are correct immediately,
-/// before (and regardless of whether) the DB write lands. Mirrors what
-/// the scanner persists (title, series_id, season/episode numbers).
 pub fn accept_override_locally(
     item: &mut MediaItem,
     ov: &MetadataOverride,
@@ -2119,7 +2102,6 @@ mod tests {
     }
 }
 
-/// Shared by the scope picker and the server so the preview and access checks agree.
 pub fn share_category(item: &MediaItem) -> &'static str {
     match classify_media_item(item) {
         MediaCategory::Movie => "movies",

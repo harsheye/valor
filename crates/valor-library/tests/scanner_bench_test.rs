@@ -52,8 +52,6 @@ fn test_scanner_20000_files_benchmark_and_incremental_speed() {
     println!("GENERATING 20,000 FILES TEST TREE...");
     let gen_start = Instant::now();
 
-    // Matroska Segment Info with a 60-second duration. Avoid launching
-    // an external probe for every synthetic file in the scan benchmark.
     let mut header = vec![0x15, 0x49, 0xa9, 0x66, 0x87, 0x44, 0x89, 0x84];
     header.extend_from_slice(&60_000f32.to_be_bytes());
     let mut sparse_multi_gb_count = 0;

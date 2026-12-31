@@ -233,8 +233,6 @@ pub fn directed_broadcast(ip: Ipv4Addr, mask: Ipv4Addr) -> Option<Ipv4Addr> {
     Some(Ipv4Addr::from(ip_u | !mask_u))
 }
 
-/// The listener sleeps in accept until a connection or a shutdown wakeup
-/// arrives. A bounded queue keeps a burst of segments from spawning threads.
 pub fn serve_tcp(
     listener: std::net::TcpListener,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,

@@ -137,7 +137,6 @@ impl Database {
         Ok(db)
     }
 
-    /// A removed file may still have a manual match needed by History.
     pub fn prune_orphan_overrides(&self) {
         let conn = self.conn.lock();
         if let Err(error) = conn.execute(
@@ -747,7 +746,6 @@ impl Database {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
         for fp in files {
-            // A first manual match can replace an inferred ID that was never persisted.
             tx.execute("INSERT OR IGNORE INTO media_telemetry (fingerprint) VALUES (?1)", params![fp])?;
             tx.execute(
                 "INSERT INTO settings_kv (key, val, updated_at)
@@ -950,7 +948,6 @@ impl Database {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Remove exactly the checkpoints represented by one History session.
     pub fn delete_watch_checkpoints(&self, checkpoints: &[WatchSession]) -> Result<(), DbError> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
@@ -1174,17 +1171,6 @@ impl Database {
         self.purge_items_matching(&excluded_paths, 0)
     }
 
-    /// Startup purge: delete every indexed item that no longer belongs
-    /// in the library —
-    /// - its file lives under an excluded path, or
-    /// - its file lives under a folder that is no longer in `folders`
-    ///   (removed folder; soft-removed rows from older builds included),
-    /// - or it is smaller than `min_size_bytes` (0 = no size floor).
-    ///
-    /// Runs once at startup (see shell_app::new) so stale rows from
-    /// removed folders, excluded subfolders, and pre-rule scans
-    /// (< 5 MiB) disappear from the DB instead of lingering forever.
-    /// Returns the number of media_files rows deleted.
     pub fn purge_stale_items(&self, min_size_bytes: u64) -> Result<usize, DbError> {
         let excluded_paths = self.get_all_excluded_paths()?;
         let folder_roots: Vec<String> = {
@@ -1233,8 +1219,6 @@ impl Database {
         }
         let tx = conn.transaction()?;
         Self::delete_media_files(&tx, &ids, &fingerprints)?;
-        // NULL NOT IN an empty table is true in SQLite. Direct opens have
-        // no file_id even when their playlist membership is still valid.
         tx.execute(
             "DELETE FROM items WHERE file_id IS NOT NULL
              AND file_id NOT IN (SELECT id FROM media_files)
@@ -1430,8 +1414,6 @@ impl Database {
         self.register_folder(path, false)
     }
 
-    /// The sharing editor explicitly selects a tree. Keep existing exclusions
-    /// but do not create new ones for each child of a newly registered root.
     pub fn add_shared_folder_tree(&self, path: &Path) -> Result<FolderRecord, DbError> {
         self.register_folder(path, true)
     }
@@ -1456,7 +1438,6 @@ impl Database {
             last_scanned_at: None,
             created_at: Utc::now(),
         };
-        // A non-recursive registration must never publish a partially excluded tree.
         let mut exclusions = Vec::new();
         if !recursive && path.is_dir() {
             for entry in std::fs::read_dir(path)? {
@@ -1620,7 +1601,6 @@ impl Database {
         Ok(pos)
     }
 
-    /// Replaying a completed episode must not make it new again.
     pub fn completed_fingerprints(&self) -> Result<std::collections::HashSet<String>, DbError> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
@@ -1834,8 +1814,6 @@ impl Database {
             "DELETE FROM items WHERE series_id = ?1 OR title = ?1;",
             params![series_key],
         )?;
-        // Series artwork and descriptions remain available to watch history.
-        // Library membership is determined by items, not by this metadata row.
         Ok(())
     }
 
@@ -2068,7 +2046,6 @@ impl Database {
                  ON CONFLICT(id) DO NOTHING",
             )?;
 
-            // The items triggers maintain library_fts for both inserts and updates.
             let mut stmt_queue = tx.prepare(
                 "INSERT INTO analysis_queue (file_id, fingerprint, path, priority, status, retries, created_at, updated_at)
                  VALUES (?1, ?2, ?3, 0, 'pending', 0, ?4, ?4)
@@ -2256,7 +2233,6 @@ impl Database {
 
     pub fn upsert_item(&self, item: &MediaItem) -> Result<(), DbError> {
         let conn = self.conn.lock();
-        // Single-file opens and parser repairs need the same parent row as batch scans.
         if let Some(series) = item.series_id.as_deref() {
             conn.execute(
                 "INSERT INTO series (id, title, created_at) VALUES (?1, ?1, ?2)
@@ -2309,7 +2285,6 @@ impl Database {
         Ok(())
     }
 
-    /// Change just this path, even when other copies share its fingerprint.
     pub fn apply_file_change(&self, old: &str, new: Option<&str>, title: Option<&str>) -> Result<(), DbError> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
@@ -2489,8 +2464,6 @@ impl Database {
         Ok((p as usize, pr as usize, c as usize, f as usize))
     }
 
-    // Direct opens have an item row but no scanned media_files row. Only
-    // restore paths still referenced by a playlist, never unrelated history.
     pub fn direct_playlist_items(&self) -> Result<Vec<MediaItem>, DbError> {
         let excluded = self.get_all_excluded_paths()?;
         let conn = self.conn.lock();

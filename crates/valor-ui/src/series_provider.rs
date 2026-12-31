@@ -26,11 +26,6 @@ pub struct EpisodeInfo {
     pub resume_position: f64,
     pub watched_fraction: f32,
     pub is_current: bool,
-    /// False when this episode is only known from TMDB metadata and the
-    /// file is not present locally (or on the connected server). The UI
-    /// still lists it — greyed out, "Not downloaded" — but must not
-    /// offer it for playback. Defaults to false for old serialized
-    /// data; builders always set it explicitly.
     #[serde(default)]
     pub is_available: bool,
 }
@@ -91,9 +86,6 @@ fn lookup_tmdb<'a>(
     tmdb_cache: &'a HashMap<String, TmdbSeriesInfo>,
     series_key: &str,
 ) -> Option<&'a TmdbSeriesInfo> {
-    // Same canonical shape the cache is written with: raw keys here are
-    // series ids / parsed titles ("The Bear", "the.bear.s01", ...), so a
-    // plain lowercase get() missed whenever the shapes differed.
     let want = crate::shell_state::ShellState::tmdb_cache_key(series_key);
     if want.is_empty() {
         return None;
@@ -171,8 +163,6 @@ fn compute_next_episode(
     for season in seasons {
         for ep in &season.episodes {
             if found_current {
-                // Only auto-advance to an episode that can actually be
-                // played; a TMDB-only episode must never be queued.
                 if ep.is_available {
                     return Some(ep.clone());
                 }
@@ -189,13 +179,6 @@ fn compute_next_episode(
     None
 }
 
-/// Merge TMDB's full episode list into a locally-built season map:
-/// episodes present in `present` (local files / server items) stay
-/// playable; every other TMDB episode is appended as
-/// `is_available = false` so the UI can list it greyed-out instead of
-/// silently dropping it (the old behaviour dropped ep 1–2 when only
-/// ep 3 was on disk). Seasons/numbers with no local file at all still
-/// appear, marked unavailable.
 fn append_unavailable_tmdb_episodes(
     by_season: &mut BTreeMap<u32, Vec<EpisodeInfo>>,
     tmdb: Option<&TmdbSeriesInfo>,
@@ -307,8 +290,6 @@ pub fn build_series_data(
                 resume_position,
                 watched_fraction,
                 is_current: is_cur,
-                // Remote items come from a connected server's cached
-                // inventory — playable via its stream URL.
                 is_available: r.playable(),
             });
         }
@@ -378,8 +359,6 @@ pub fn build_series_data(
             resume_position,
             watched_fraction,
             is_current: is_cur,
-            // Local inventory row (is_missing rows are skipped above):
-            // the file is on disk, so this episode is playable.
             is_available: true,
         });
     }

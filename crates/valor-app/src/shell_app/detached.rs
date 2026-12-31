@@ -10,8 +10,6 @@ pub(super) fn enabled(ctx: &egui::Context, settings: &Settings) -> bool {
     settings.skin_id == "vlc" && settings.vlc_window.detached_video && !ctx.embed_viewports()
 }
 
-// The synchronous callback borrows the same player, render bridge and queue.
-// Only one viewport submits a video paint callback in each frame.
 pub(super) fn show(
     ui: &mut egui::Ui,
     separate: bool,
@@ -83,7 +81,6 @@ fn vlc_detached_window_routes_one_shared_session() {
     settings.skin_id = "netflix".into();
     assert!(!enabled(&ctx, &settings));
     settings.skin_id = "vlc".into();
-    // Simulate the native backend with a nested egui pass on the same thread.
     egui::Context::set_immediate_viewport_renderer(|ctx, mut viewport| {
         assert_eq!(viewport.ids.parent, egui::ViewportId::ROOT);
         let mut input = egui::RawInput::default();

@@ -28,7 +28,6 @@ impl PeerPrompts {
                 p.clone_from(current);
                 return !saved_peer(p,saved);
             }
-            // An unshown peer may reappear after a missed packet.
             self.seen.remove(&key(p));
             false
         });
@@ -134,7 +133,6 @@ mod addresses {
     impl Watch {
         pub fn new() -> Self {
             let mut handle = std::ptr::null_mut();
-            // The callback uses only a static flag. No UI data crosses the OS callback.
             let status = unsafe {
                 NotifyUnicastIpAddressChange(
                     AF_INET,
@@ -153,7 +151,6 @@ mod addresses {
     impl Drop for Watch {
         fn drop(&mut self) {
             if self.0 != 0 {
-                // The handle belongs to this registration for its entire lifetime.
                 unsafe {
                     CancelMibChangeNotify2(self.0 as _);
                 }
@@ -237,8 +234,6 @@ pub(super) struct Scheduler {
     pending_cache: Arc<Mutex<Option<Vec<ServerMediaItem>>>>,
 }
 
-/// Replace changed rows in place so a position update does not reorder
-/// the catalog. A fingerprint can also exist on a different server.
 pub(super) fn merge_delta(
     rows: &mut Vec<ServerMediaItem>,
     id: &str,
@@ -271,7 +266,6 @@ pub(super) fn merge_delta(
 
 fn local_route() -> Option<std::net::IpAddr> {
     let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
-    // Select the outbound interface locally, without transmitting a packet.
     socket.connect("192.0.2.1:80").ok()?;
     Some(socket.local_addr().ok()?.ip())
 }
@@ -279,8 +273,6 @@ fn local_route() -> Option<std::net::IpAddr> {
 impl Scheduler {
     pub fn new(db: valor_core::Database) -> Self {
         let now = Instant::now();
-        // Coalesce bursts of updates while SQLite is busy. At most one newer
-        // snapshot waits behind the write in progress.
         let (cache_tx, rx) = mpsc::sync_channel::<()>(1);
         let pending_cache = Arc::new(Mutex::new(None::<Vec<ServerMediaItem>>));
         let pending = pending_cache.clone();
@@ -399,8 +391,6 @@ impl ValorShellApp {
             return;
         }
         self.lan.next_poll = now + Duration::from_millis(500);
-        // A quiet window still needs to drain notifications and notice a
-        // route change. No peer requests are issued until their deadlines.
         ctx.request_repaint_after(
             if self
                 .lan
@@ -416,7 +406,6 @@ impl ValorShellApp {
         if self.lan.notices.is_none() && now>=self.lan.next_scan {
             self.lan.notices=crate::valor_share::changes::listener();
         }
-        // Announcements are only hints. Never accept an address from a notice.
         if self
             .lan
             .notices
@@ -449,7 +438,6 @@ impl ValorShellApp {
         for (id,result) in &mut self.state.sync_batch {
             if result.is_none() && !servers.iter().any(|s| s.id == *id) { *result = Some(false); }
         }
-        // Drain all feeds even when three slower peers are still connecting.
         for server in servers {
             if !server.auto_sync {
                 if let Some(peer) = self.lan.peers.get_mut(&server.id) {
@@ -540,7 +528,6 @@ impl ValorShellApp {
         result: Result<Box<ServerWorkerMsg>, String>,
     ) -> Option<ServerWorkerMsg> {
         self.lan.running.remove(&id);
-        // A queued manual refresh can follow a poll that was already running.
         if !self.lan.manual.contains(&id) {
             if let Some(slot @ None) = self.state.sync_batch.get_mut(&id) {
                 let current = self.state.settings.media_servers.iter().any(|s|s.id==id && s.base_url==base);
@@ -811,7 +798,6 @@ mod tests {
         assert_eq!(config.device_id, settings.instance_id);
         let old_token = config.token.clone();
 
-        // A different peer takes the route during a network change.
         let mut other = ValorShareManager::new();
         let mut other_settings = test_settings();
         other_settings.instance_id = "other-peer".into();
@@ -824,7 +810,6 @@ mod tests {
         ));
         assert_eq!(config.token, old_token);
 
-        // Discovery then returns the original device at a new port.
         settings.port = test_settings().port;
         share.update_data(&settings, &items, &HashMap::new());
         config.base_url = format!("http://127.0.0.1:{}", settings.port);

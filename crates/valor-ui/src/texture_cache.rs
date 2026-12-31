@@ -22,7 +22,6 @@ pub(crate) struct AmbientPalette {
 
 impl AmbientPalette {
     fn sample(img: &ColorImage) -> Self {
-        // A fixed grid keeps sampling independent of artwork size and row stride.
         let mut mean = [0u32; 3];
         let mut sums = [[0.; 3]; 4];
         let mut weights = [0.; 4];
@@ -44,7 +43,6 @@ impl AmbientPalette {
             let rgb = sums[i].map(|sum| sum / weights[i]);
             let peak = rgb.into_iter().fold(0_f32, f32::max);
             let gray = (rgb[0] + rgb[1] + rgb[2]) / 3.;
-            // Lift dark artwork while keeping pale posters behind white text.
             let gain = (150. / peak.max(1.)).clamp(0.5, 4.);
             rgb.map(|c| ((c + (c - gray) * 0.65) * gain).clamp(0., 185.))
         });
@@ -209,9 +207,6 @@ impl LruTextureCache {
         if pumped {
             ctx.request_repaint();
         } else if more_waiting {
-            // 8ms here meant texture uploads could re-enter the frame loop
-            // almost immediately, starving input handling. 16ms aligns with
-            // vsync and still drains the queue promptly.
             ctx.request_repaint_after(Duration::from_millis(16));
         }
     }
@@ -223,7 +218,6 @@ impl LruTextureCache {
             ctx.data_mut(|d| d.remove::<AmbientPalette>(egui::Id::unique(("ambient", old.id()))));
         }
         let bytes = handle.byte_size();
-        // Keep one oversized artwork drawable without repeatedly decoding it.
         while self.gpu_textures.len() >= self.max_textures
             || self.gpu_bytes + bytes > self.byte_budget
         {
@@ -455,8 +449,6 @@ mod tests {
     }
 }
 
-// Reject nearly uniform opening frames only for History thumbnails. Artwork and
-// thumbnails used by other pages retain their existing loading behavior.
 fn is_blank_history_frame(image: &egui::ColorImage) -> bool {
     let mut min = [255u8; 3];
     let mut max = [0u8; 3];

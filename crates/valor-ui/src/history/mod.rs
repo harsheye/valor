@@ -1,12 +1,3 @@
-//! History pages, split by theme.
-//!
-//! - Classic design (default): `render_history_page` in this module —
-//!   the pre-overhaul page restored from `e7fef41` (heatmap card,
-//!   Watch activity toolbar, day-grouped rows).
-//! - Netflix design: `netflix::render_history_page` — the heatmap/
-//!   analytics redesign, used only when the `netflix` skin is active.
-//!
-//! The shell dispatches between the two on `settings.skin_id`.
 
 mod vlc;
 pub mod data;
@@ -125,7 +116,6 @@ pub struct HistoryUiState {
     pub durations: std::collections::HashMap<String,u32>,
     pub duration_revision: Option<(u64,usize)>,
     pub cached_key: (usize, usize, i32, bool, usize, usize, usize),
-    // new redesign state
     pub media_filter: MediaFilter,
     pub sort: SortKind,
     pub status_filter: StatusFilter,
@@ -190,8 +180,6 @@ pub fn render_history_page(
     };
     state.history_ui.debug.begin_frame(outer_ui.ctx(), reason);
 
-    // The shell paints one continuous gradient across the sidebar and History.
-    // Only the sticky header needs an opaque backing over scrolling rows.
     let pal = crate::ui_kit::palette(outer_ui.ctx());
 
     let win_w = outer_ui.ctx().content_rect().width();
@@ -239,7 +227,7 @@ pub fn render_history_page(
         .min(layout.inner_max_w)
         .max(200.0 * scale);
     let col_w = if vlc {
-        (available.width() - 64.).min(780.).max(200.)
+        (available.width() - 64.).min(1080.).max(200.)
     } else {
         col_w
     };
@@ -333,6 +321,14 @@ pub fn render_history_page(
                                         };
                                         let q_ok = search_q.is_empty()
                                             || item.title.to_lowercase().contains(&search_q)
+                                            || item
+                                                .episode
+                                                .as_deref()
+                                                .is_some_and(|e| e.to_lowercase().contains(&search_q))
+                                            || item
+                                                .episode_title
+                                                .as_deref()
+                                                .is_some_and(|e| e.to_lowercase().contains(&search_q))
                                             || item
                                                 .parent_folder_str
                                                 .to_lowercase()
@@ -1059,8 +1055,6 @@ fn history_layout_scales_at_each_breakpoint() {
     }
 }
 
-// Keep playback URLs separate from browser destinations. ZIP and torrent
-// playback uses a local proxy, while the original source can be multi-part.
 fn source_links(ui: &mut Ui, state: &ShellState, item: &HistoryItem, rect: Rect, color: egui::Color32) -> Option<String> {
     let fp = &item.fingerprint;
     let now = chrono::Utc::now().timestamp();

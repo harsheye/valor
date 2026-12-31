@@ -1,4 +1,3 @@
-//! Additional Valor preferences shown only in the VLC shell.
 use super::*;
 use crate::skins::vlc::catalog;
 
@@ -28,7 +27,7 @@ fn vlc_catalog_search() {
 }
 use chrome::{
     accent_button, accent_swatch_bar, advanced_options_bar, amber_segmented, dark_button,
-    dark_input, dark_select, kv_row, pane_header, rect_toggle, section_title, sidebar_item,
+    dark_input, dark_select, kv_row, rect_toggle, section_title, sidebar_item,
     subtle_divider, tick_slider, vertical_eq_panel, SettingsPalette, ACCENT_SWATCHES,
 };
 #[test]
@@ -232,7 +231,6 @@ pub(super) fn appearance_with_icons(
 }
 
 fn tab_content(pane: Rect) -> Rect {
-    // SettingsDialog.qml reserves 200 of its 1048 points for categories.
     Rect::from_center_size(pane.center(), vec2(pane.width().min(848.), pane.height()))
 }
 
@@ -338,8 +336,9 @@ pub(super) fn render(
     };
 
     let mut target: Option<&'static str> = None;
+    let search_id = Id::unique("settings_search");
+    super::focus_settings_search(ui);
 
-    // Left Sidebar panel matching Screenshots 0–18.
     if let Some(s_rect) = sidebar_rect {
         ui.painter().rect_filled(s_rect, 0, pal.sidebar_bg);
         ui.painter()
@@ -348,15 +347,6 @@ pub(super) fn render(
         let mut s_ui = ui.new_child(egui::UiBuilder::new().max_rect(s_rect));
         s_ui.set_clip_rect(s_rect.intersect(ui.clip_rect()));
 
-        let search_id = Id::unique("settings_search");
-        if s_ui.input_mut(|i| {
-            i.consume_key(egui::Modifiers::COMMAND, Key::F)
-                || i.consume_key(egui::Modifiers::COMMAND, Key::K)
-        }) {
-            s_ui.memory_mut(|m| m.request_focus(search_id));
-        }
-
-        // Top search bar inside the sidebar.
         Frame::new()
             .inner_margin(egui::Margin {
                 left: 12,
@@ -366,6 +356,35 @@ pub(super) fn render(
             })
             .show(&mut s_ui, |ui| {
                 let sw = ui.available_width().max(80.0);
+                let (back_r, back_resp) = ui.allocate_exact_size(vec2(sw, 30.0), Sense::click());
+                let back_resp = back_resp.on_hover_cursor(CursorIcon::PointingHand);
+                back_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Back"));
+                if back_resp.hovered() {
+                    ui.painter().rect_filled(back_r, CornerRadius::same(6), pal.nav_hover_bg);
+                }
+                if back_resp.has_focus() {
+                    paint_focus_ring(ui, back_r, 6, pal.accent);
+                }
+                let back_fg = if back_resp.hovered() { pal.text_primary } else { pal.text_label };
+                crate::skins::vlc::icons::draw_svg_icon(
+                    ui.painter(),
+                    pos2(back_r.left() + 14.0, back_r.center().y),
+                    15.0,
+                    back_fg,
+                    "arrow-left",
+                );
+                ui.painter().text(
+                    pos2(back_r.left() + 28.0, back_r.center().y),
+                    Align2::LEFT_CENTER,
+                    "Back",
+                    FontId::proportional(13.0),
+                    back_fg,
+                );
+                if back_resp.clicked() {
+                    state.leave_settings();
+                    return;
+                }
+                ui.add_space(10.0);
                 let (box_r, _) = ui.allocate_exact_size(vec2(sw, 32.), Sense::hover());
                 let resp = crate::search_overlay::vlc_input(ui, box_r, search_id, &mut state.settings_search, "Search");
                 let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
@@ -457,7 +476,6 @@ pub(super) fn render(
 
         subtle_divider(&mut s_ui, &pal);
 
-        // Grouped navigation list: App / Media / System
         const NAV_GROUPS: &[(&str, &[(usize, &str, &str)])] = &[
             (
                 "App",
@@ -521,43 +539,27 @@ pub(super) fn render(
         });
     }
 
-    let right_rect = tab_content(right_rect);
-    // Right pane: Header bar + scrollable category content.
     let mut inner_ui = ui.new_child(egui::UiBuilder::new().max_rect(right_rect));
     inner_ui.set_clip_rect(right_rect.intersect(ui.clip_rect()));
+    if !state.in_settings() {
+        return action;
+    }
     if !mt.is_light_mode {
         inner_ui.visuals_mut().hyperlink_color = pal.accent;
     }
 
     let active_idx = state.settings_section.min(SETTINGS_CATEGORIES.len() - 1);
     let cat = &SETTINGS_CATEGORIES[active_idx];
-    let pane_title = match cat.id {
-        "playback" => "Playback Preferences",
-        "picture" => "Video Defaults",
-        "audio" => "Audio Defaults",
-        "subtitles" => "Subtitle Defaults",
-        "casting" => "Recording, Casting & Streaming Out",
-        "library" => "Playlists, Folders & Files",
-        "integrations" => "Add-ons & Integrations",
-        "general" => "Global Settings",
-        "permissions" => "Permissions & System",
-        _ => cat.title,
-    };
-
-    if pane_header(&mut inner_ui, icons, pane_title, &pal) {
-        state.leave_settings();
-        return action;
-    }
-
-    // Compact fallback navigation strip for narrow windows (< 620px).
     if !wide {
-        let search_id = Id::unique("settings_search");
         Frame::new()
             .fill(pal.sidebar_bg)
             .inner_margin(egui::Margin::symmetric(10, 8))
             .show(&mut inner_ui, |ui| {
                 let mut enter = false;
                 ui.horizontal(|ui| {
+                    if ui.button("← Back").clicked() {
+                        state.leave_settings();
+                    }
                     let labels: Vec<&str> = SETTINGS_CATEGORIES.iter().map(|c| if c.id=="picture" {"Video"} else {c.title}).collect();
                     if let Some(i) = dark_select(
                         ui,
@@ -605,16 +607,17 @@ pub(super) fn render(
         if cue_dy > 0.01 {
             ui.add_space(cue_dy);
         }
-        let body_pad_x = if right_rect.width() >= 680.0 { 32 } else { 14 };
-        Frame::new()
-            .inner_margin(egui::Margin {
-                left: body_pad_x,
-                right: body_pad_x,
-                top: 20,
-                bottom: 24,
-            })
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
+        let body_pad_x = if right_rect.width() >= 680.0 { 32.0 } else { 14.0 };
+        let content_w = (right_rect.width() - body_pad_x * 2.0).clamp(120.0, 848.0);
+        let side_pad = ((right_rect.width() - content_w) * 0.5).max(body_pad_x);
+        ui.add_space(20.0);
+        ui.horizontal(|ui| {
+            ui.add_space(side_pad);
+            ui.allocate_ui_with_layout(
+                vec2(content_w, 0.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(content_w);
                 ui.spacing_mut().item_spacing.y = 0.0;
                 if let Some(term) = target {
                     if catalog::ROWS.iter().any(|&(tab, _, label, _)| tab == active_idx && label == term) {
@@ -622,6 +625,7 @@ pub(super) fn render(
                     } else {
                     let section = match (cat.id, term) {
                         ("playback", "Subtitle timeline" | "Waveform seekbar" | "Statistics overlay") => "Controls",
+                        ("playback", t) if t.contains("Downloader") => "Downloader tester",
                         ("playback", t) if t.contains("cache") => "Network Media Handler",
                         (
                             "playback",
@@ -719,7 +723,10 @@ pub(super) fn render(
                     _ => {}
                 }
                 player_options(ui, &tk, cat.id, &mut state.settings);
-            });
+                },
+            );
+        });
+        ui.add_space(24.0);
     });
     let editor_id=shortcuts_open_id.with("editor");
     if shortcuts_open {
@@ -816,7 +823,6 @@ fn render_playback_tab(
 ) {
     let settings = &mut state.settings;
 
-    // Section 1: Startup & Window
     section_title(ui, "Startup", pal);
     kv_row(
         ui,
@@ -889,7 +895,6 @@ fn render_playback_tab(
     });
 
     ui.add_space(18.0);
-    // Section 2: Automation
     section_title(ui, "Automation", pal);
     kv_row(
         ui,
@@ -945,7 +950,6 @@ fn render_playback_tab(
 
     ui.add_space(18.0);
 
-    // Section 3: Tracks & Order
     section_title(ui, "Tracks & Order", pal);
     kv_row(
         ui,
@@ -1058,7 +1062,6 @@ fn render_playback_tab(
             }
         });
     }
-    // Section 4: Controls
     section_title(ui, "Controls", pal);
     kv_row(
         ui,
@@ -1111,7 +1114,6 @@ fn render_playback_tab(
 
     ui.add_space(18.0);
 
-    // Collapsible Advanced Options (Downloader tester + Network Media Handler).
     let adv_open = advanced_options_bar(
         ui,
         icons,
@@ -1119,15 +1121,23 @@ fn render_playback_tab(
         "Advanced Options",
         pal,
     );
-    let jump_cache = ui.data(|d| {
+    let jump_target = ui.data(|d| {
         d.get_temp::<String>(Id::unique("settings_jump"))
-            .is_some_and(|s| s == "Network Media Handler")
+            .filter(|s| s == "Network Media Handler" || s == "Downloader tester")
     });
-    if adv_open || jump_cache {
-        if jump_cache {
-            ui.data_mut(|d| d.insert_temp(Id::unique("settings_playback_advanced"), true));
+    let jump_downloader = jump_target.as_deref() == Some("Downloader tester");
+    let jump_cache = jump_target.as_deref() == Some("Network Media Handler");
+    if adv_open || jump_downloader || jump_cache {
+        if jump_downloader || jump_cache {
+            ui.data_mut(|d| {
+                d.insert_temp(Id::unique("settings_playback_advanced"), true);
+                d.remove::<String>(Id::unique("settings_jump"));
+            });
         }
         ui.add_space(14.0);
+        if jump_downloader {
+            ui.scroll_to_cursor(Some(Align::Min));
+        }
         ui.scope(|ui| {
             state
                 .downloader_test
@@ -1136,6 +1146,9 @@ fn render_playback_tab(
         ui.add_space(16.0);
         subtle_divider(ui, pal);
         ui.add_space(14.0);
+        if jump_cache {
+            ui.scroll_to_cursor(Some(Align::Min));
+        }
         network_cache_controls(
             ui,
             tokens,
@@ -1618,7 +1631,6 @@ fn render_subtitles_tab(
     );
 
     let vlc = state.settings.skin_id == "vlc";
-    // Live Subtitle Preview Card
 
     let preview_w = ui.available_width().min(540.0).max(200.0);
     let preview_h = (preview_w * 0.44).clamp(150.0, 220.0);
@@ -1770,7 +1782,6 @@ fn render_subtitles_tab(
             Layout::right_to_left(Align::Center),
             |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                // Color swatch preview box inside the recessed hex readout.
                 let (box_r, _) = ui.allocate_exact_size(vec2(108.0, 28.0), Sense::hover());
                 ui.painter().rect(
                     box_r,
@@ -1795,7 +1806,6 @@ fn render_subtitles_tab(
                     FontId::proportional(11.5),
                     pal.text_label,
                 );
-                // Clickable preset swatches matching the subtitle palette.
                 for (name, hex_val, col) in SUB_COLOR_SWATCHES.iter().rev() {
                     let active = state.settings.subtitle_color.eq_ignore_ascii_case(hex_val);
                     let (r, resp) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());
@@ -1962,7 +1972,6 @@ fn render_streaming_tab(
         )
     };
 
-    // Section 1: Casting
     section_title(ui, "Casting", pal);
     kv_row(ui, icons, pal, "Start casting with subtitles", None, 34.0, |ui, _| {
         rect_toggle(
@@ -2022,7 +2031,6 @@ fn render_streaming_tab(
     });
 
     ui.add_space(18.0);
-    // Section 2: Media Server Streaming
     section_title(ui, "Streaming", pal);
     kv_row(ui, icons, pal, "Maximum resolution", Some("Upper height limit for transcoded HLS streams."), 36.0, |ui, w| {
         let labels: Vec<&str> = heights.iter().map(|(_, l)| *l).collect();
@@ -2111,7 +2119,6 @@ fn render_library_tab(
     });
     ui.add_space(10.0);
 
-    // Dark bordered container matching the Add-ons / list box aesthetic (Screenshot 18).
     Frame::new()
         .fill(pal.input_bg)
         .stroke(Stroke::new(1.0, pal.border))
@@ -2217,7 +2224,6 @@ fn render_library_tab(
 
     ui.add_space(20.0);
 
-    // Excluded Folders section
     let full_w = ui.available_width();
     ui.allocate_ui_with_layout(
         vec2(full_w, 32.0),
@@ -2689,7 +2695,6 @@ fn render_general_tab(
 
     ui.add_space(18.0);
 
-    // Section 2: Privacy
     section_title(ui, "Privacy", pal);
     kv_row(
         ui,
@@ -2738,7 +2743,6 @@ fn render_general_tab(
 
     ui.add_space(18.0);
 
-    // Section 3: Startup & Updates (About Valor)
     section_title(ui, "Startup & Updates", pal);
     kv_row(
         ui,
@@ -2823,7 +2827,6 @@ fn render_general_tab(
         ui.ctx().data_mut(|d| d.insert_temp(whats_new_id, true));
     }
     if whats_new_open {
-        // Published notes: docs/releases/v1.3.0.md and the v1.3.0 package tag.
         let mut close = false;
         let bounds = ui.ctx().content_rect();
         let modal = crate::skin_layout::for_skin(&state.settings.skin_id).modals
@@ -2836,7 +2839,7 @@ fn render_general_tab(
                         close = ui.button("×").on_hover_text("Dismiss").clicked();
                     });
                 });
-                ui.colored_label(pal.text_muted, "Version 1.3.0   ·   December 31, 2026");
+                ui.colored_label(pal.text_muted, concat!("Version ", env!("CARGO_PKG_VERSION"), "   ·   December 31, 2026"));
                 ui.add_space(12.0);
                 egui::ScrollArea::vertical()
                     .max_height((bounds.height() - 210.0).max(80.0))
@@ -2917,7 +2920,6 @@ fn render_general_tab(
 
     ui.add_space(18.0);
 
-    // Collapsible Advanced Options (Theme preview cards, custom pickers, import, Quit Valor).
     if advanced_options_bar(
         ui,
         icons,
@@ -2966,7 +2968,6 @@ fn render_permissions_tab(
     icons: &IconRegistry,
     action: &mut ShellAction,
 ) {
-    // Section 1: Local Network
     section_title(ui, "Local Network", pal);
     let receivers = state
         .cast_devices
@@ -3063,7 +3064,6 @@ fn render_permissions_tab(
 
     ui.add_space(18.0);
 
-    // Section 2: Background & Startup
     section_title(ui, "Background & Startup", pal);
     kv_row(
         ui,
@@ -3123,7 +3123,6 @@ fn render_permissions_tab(
 
     ui.add_space(18.0);
 
-    // Section 3: Files & Removable Drives
     section_title(ui, "Files & Removable Drives", pal);
     ui.label(
         RichText::new("Your system controls access to folders and removable drives. Reconnect missing drives or allow access, then scan again.")
@@ -3234,7 +3233,6 @@ mod tests {
         let pal = SettingsPalette::resolve(&tokens, None);
         let icons = IconRegistry::new();
 
-        // 1. rect_toggle flips state on click and renders at 56x26
         let mut on = false;
         let frame = |on: &mut bool, events| {
             let mut rect = Rect::NOTHING;
@@ -3273,7 +3271,6 @@ mod tests {
         let (_, changed) = frame(&mut on, click(false));
         assert!(changed && on);
 
-        // 2. amber_segmented picks clicked segment
         let seg_ctx = egui::Context::default();
         let seg_frame = |events| {
             let mut out_picked = None;
@@ -3316,7 +3313,6 @@ mod tests {
         }]);
         assert_eq!(picked, Some(2));
 
-        // 3. advanced_options_bar toggles open state
         let adv_ctx = egui::Context::default();
         let adv_frame = |events| {
             let mut is_open = false;
@@ -3359,8 +3355,6 @@ mod tests {
     }
 }
 
-// Keep the former player-only options in their matching section. These
-// controls use the same session state as the original player inspector.
 fn player_options(ui: &mut Ui, tk: &crate::skins::vlc::tokens::VlcThemeTokens, category: &str, s: &mut valor_core::settings::Settings) {
     use crate::skins::vlc::{settings as prefs, settings_pages::AllSettingsLocalState};
     use prefs::SettingsPage::*;

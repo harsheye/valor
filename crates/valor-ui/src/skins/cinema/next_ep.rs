@@ -1,10 +1,3 @@
-//! Shared helpers for the full-bleed Next Episode end-of-episode overlay:
-//! - Cover-crop full-bleed poster backdrop + top/bottom readability scrims
-//! - Animated 5-level reaction rating pill (`Like+`, `Like`, `Handshake`, `Dislike`, `Dislike+`)
-//!   anchored at the bottom-right corner edge of the live credits PiP window and expanding
-//!   symmetrically 2 icons left and 2 icons right around `Handshake`
-//! - Bottom-right `Watch Credits` (normal dark outlined) + `Next Episode` (solid white primary
-//!   with bottom red countdown progress bar) action buttons
 
 use super::tokens::CinemaTokens;
 use egui::{
@@ -12,7 +5,6 @@ use egui::{
     Shape, Stroke, StrokeKind, TextureId, Ui, Vec2, pos2, vec2,
 };
 
-/// 5-level episode likeness scale (left-to-right order in the expanded pill).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EpisodeReaction {
     LikePlus,
@@ -63,7 +55,6 @@ impl EpisodeReaction {
         }
     }
 
-    /// Numeric likeness score mapped symmetrically around `Handshake` (0).
     pub fn score(self) -> i8 {
         match self {
             Self::LikePlus => 2,
@@ -75,7 +66,6 @@ impl EpisodeReaction {
     }
 }
 
-/// Compute aspect-preserving `object-fit: cover` UV coordinates.
 pub fn cover_uv(rect: Rect, tex_size: Vec2) -> Rect {
     if tex_size.x <= 0.0 || tex_size.y <= 0.0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
         return Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
@@ -104,8 +94,6 @@ fn gradient_rect(painter: &Painter, rect: Rect, top: Color32, bottom: Color32) {
     painter.add(Shape::mesh(mesh));
 }
 
-/// Paints the full-bleed Next Episode poster (if available) with subtle top/bottom scrims
-/// so the utility icons, seek bar, bottom-right buttons, and transport bar stay legible.
 pub fn paint_next_ep_poster_backdrop(
     painter: &Painter,
     rect: Rect,
@@ -128,7 +116,6 @@ pub fn paint_next_ep_poster_backdrop(
             let uv = cover_uv(rect, tex_size);
             let tint = Color32::from_rgba_unmultiplied(255, 255, 255, (255.0 * pa).round() as u8);
             painter.image(tex_id, rect, uv, tint);
-            // Subtle top & bottom gradient scrims for chrome legibility.
             let top_h = (rect.height() * 0.18).min(160.0);
             let bot_h = (rect.height() * 0.28).min(240.0);
             gradient_rect(
@@ -156,14 +143,12 @@ fn draw_thumb(p: &Painter, center: Pos2, s: f32, sw: f32, color: Color32, filled
     let dir = if down { -1.0 } else { 1.0 };
     let pt = |nx: f32, ny: f32| pos2(center.x + nx * s, center.y - ny * s * dir);
 
-    // Cuff (left side)
     let cuff_pts = vec![
         pt(-0.46, 0.08),
         pt(-0.26, 0.08),
         pt(-0.26, -0.38),
         pt(-0.46, -0.38),
     ];
-    // Hand silhouette (right side)
     let hand_pts = vec![
         pt(-0.20, 0.06),
         pt(0.02, 0.42),
@@ -192,7 +177,6 @@ fn draw_handshake(p: &Painter, center: Pos2, s: f32, sw: f32, color: Color32, fi
     let pt = |nx: f32, ny: f32| pos2(center.x + nx * s, center.y - ny * s);
     let stroke = Stroke::new(sw, color);
     let fill = if filled { color.gamma_multiply(0.22) } else { Color32::TRANSPARENT };
-    // Minimalist symmetric diamond/clasp silhouette with angled cuffs and interlocking fingers
     let clasp = vec![
         pt(-0.24, 0.06),
         pt(-0.04, 0.24),
@@ -206,22 +190,18 @@ fn draw_handshake(p: &Painter, center: Pos2, s: f32, sw: f32, color: Color32, fi
     } else {
         p.add(Shape::closed_line(clasp, stroke));
     }
-    // Left cuff arm
     p.add(Shape::line(
         vec![pt(-0.48, 0.20), pt(-0.24, 0.06), pt(-0.34, -0.16), pt(-0.48, -0.02)],
         stroke,
     ));
-    // Right cuff arm
     p.add(Shape::line(
         vec![pt(0.48, 0.20), pt(0.26, 0.04), pt(0.36, -0.16), pt(0.48, -0.02)],
         stroke,
     ));
-    // Inner interlocking finger ticks
     p.line_segment([pt(-0.04, -0.02), pt(0.10, -0.14)], stroke);
     p.line_segment([pt(0.04, 0.05), pt(0.18, -0.06)], stroke);
 }
 
-/// Draw one of the 5 reaction icons crisply using vector paths.
 pub fn draw_reaction_icon(
     p: &Painter,
     center: Pos2,
@@ -246,9 +226,6 @@ pub fn draw_reaction_icon(
     }
 }
 
-/// Renders the circular rating trigger at the bottom-right corner edge of `pip_rect`
-/// and expands symmetrically (2 left, center Handshake, 2 right) on click.
-/// Returns `(interacted, changed)` where `changed` is `Some(new_rating)` on user selection.
 pub fn render_pip_rating_control(
     ctx: &egui::Context,
     pip_rect: Rect,
@@ -269,10 +246,8 @@ pub fn render_pip_rating_control(
     let pill_h = 40.0 * s;
     let full_w = slot_w * 5.0 + pad_x * 2.0;
 
-    // Anchor at the bottom-right corner edge of the live credits PiP window.
     let anchor = pos2(pip_rect.right() - 28.0 * s, pip_rect.bottom() - 28.0 * s);
 
-    // Smooth cubic ease expansion/collapse animation.
     let t = ctx.animate_bool_responsive(open_id, is_open);
     let eased = 1.0 - (1.0 - t).powi(3);
     let cur_w = egui::lerp(btn_d..=full_w, eased);
@@ -293,7 +268,6 @@ pub fn render_pip_rating_control(
             let a = alpha.clamp(0.0, 1.0);
             let corner = CornerRadius::same((cur_h * 0.5).round() as u8);
 
-            // Soft drop shadow when expanding over the bright café poster edge.
             {
                 let p = ui.painter();
                 if eased > 0.05 {
@@ -344,12 +318,10 @@ pub fn render_pip_rating_control(
                     just_opened = true;
                 }
             } else {
-                // Allocate the full pill surface so clicks inside never fall through to the PiP.
                 let pill_resp = ui.allocate_rect(pill_rect, Sense::hover());
                 interacted |= pill_resp.hovered();
 
                 for (idx, kind) in EpisodeReaction::ALL.iter().copied().enumerate() {
-                    // Index 2 (Handshake) stays anchored at center; 0,1 move left; 3,4 move right.
                     let offset_slots = idx as f32 - 2.0;
                     let cx = anchor.x + offset_slots * slot_w * eased;
                     let slot_rect = Rect::from_center_size(pos2(cx, anchor.y), vec2(slot_w, pill_h));
@@ -384,7 +356,6 @@ pub fn render_pip_rating_control(
                             Color32::from_white_alpha((34.0 * item_alpha).round() as u8),
                         );
                     } else if is_center {
-                        // Subtle anchor halo around the central Handshake button while expanded.
                         p.circle_filled(
                             slot_rect.center(),
                             15.0 * s,
@@ -413,7 +384,6 @@ pub fn render_pip_rating_control(
             }
         });
 
-    // Click outside the expanded pill collapses it cleanly.
     if is_open && !just_opened && !interacted && ctx.input(|i| i.pointer.any_pressed()) {
         if let Some(pos) = ctx.input(|i| i.pointer.press_origin()) {
             if !pill_rect.expand(4.0).contains(pos) {
@@ -428,9 +398,6 @@ pub fn render_pip_rating_control(
     (interacted, changed)
 }
 
-/// Renders the bottom-right `Watch Credits` (normal dark outlined) and `Next Episode`
-/// (solid white primary with red countdown progress bar along its bottom edge) buttons.
-/// Returns `(watch_credits_clicked, next_episode_clicked)`.
 #[expect(clippy::too_many_arguments, reason = "Keep the public credits overlay controls compatible with existing skins.")]
 pub fn render_next_ep_action_buttons(
     ui: &mut Ui,
@@ -448,7 +415,6 @@ pub fn render_next_ep_action_buttons(
     };
     let radius = tk.pill_radius;
 
-    // Watch Credits — normal Skip Intro dark translucent outlined button
     let wc_resp = super::panels::accessible_button(
         ui,
         secondary_rect,
@@ -482,7 +448,6 @@ pub fn render_next_ep_action_buttons(
         wc_fg,
     );
 
-    // Next Episode — solid white primary button with black text & bottom red countdown bar
     let ne_resp = super::panels::accessible_button(
         ui,
         primary_rect,
@@ -593,10 +558,8 @@ mod tests {
             changed
         };
 
-        // Two warm-up frames so egui registers the Area's layer rect before pointer hit-testing.
         run(0.0, vec![]);
         run(0.02, vec![egui::Event::PointerMoved(anchor)]);
-        // Click collapsed button to expand.
         run(
             0.05,
             vec![egui::Event::PointerButton {
@@ -617,7 +580,6 @@ mod tests {
         );
         assert!(ctx.data(|d| d.get_temp::<bool>(key.with("expanded"))).unwrap_or(false));
 
-        // Let the symmetric expansion animation finish and lay out all 5 slots.
         let like_plus_pos = pos2(anchor.x - 2.0 * 38.0, anchor.y);
         run(1.0, vec![]);
         run(1.02, vec![egui::Event::PointerMoved(like_plus_pos)]);

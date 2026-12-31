@@ -33,8 +33,6 @@ pub fn compressible(mime: &str) -> bool {
             .any(|s| ct.contains(s))
 }
 
-/// Only for responses whose connection closes immediately after the body.
-/// The peer reads to EOF, so a streaming response needs no chunk decoder.
 pub fn write_response(
     mut out: impl Write,
     mut headers: String,
@@ -49,7 +47,6 @@ pub fn write_response(
         if accepted && body.len() >= 256 {
             let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
             if body.len() > 2 * BLOCK {
-                // Probe the first block before committing to the encoding.
                 encoder.write_all(&body[..BLOCK])?;
                 encoder.flush()?;
                 if encoder.get_ref().len() < BLOCK {

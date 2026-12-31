@@ -1,5 +1,3 @@
-//! Added VLC rows, their global tab, player page and upstream option.
-//! Empty keys have no verified equivalent in VLC's src/libvlc-module.c.
 use super::settings::SettingsPage::{self, *};
 
 pub(crate) const ROWS: &[(usize, Option<SettingsPage>, &str, &str)] = &[

@@ -1,5 +1,3 @@
-//! mpv exposes only a diagonal sub-shadow-offset. For plain text, render
-//! the timed cue through its libass overlay with independent x/y offsets.
 use super::{Mpv, VideoPreferences};
 
 const ID: &str = "7281";
@@ -26,7 +24,6 @@ fn event(p: &VideoPreferences, text: &str, position: f64, size: f64) -> String {
     let size = size.clamp(1., 200.) * f64::from(p.scale.clamp(75,150)) / 100.;
     let align = if position < 30. { 8 } else if position < 70. { 5 } else { 2 };
     let top = (position * 7.2).clamp(22., 698.);
-    // Prevent cue text from injecting ASS override blocks or extra events.
     let escaped = text.lines().map(|line| line.replace('\\', "\\\u{200b}").replace('{', "\\{"))
         .collect::<Vec<_>>().join("\\N");
     format!(r"{{\an{align}\pos(640,{top:.1})\fn{font}\fs{size:.1}\b{}\1c&H{color}&\1a&H{alpha:02X}&\3c&H{}&\4c&H{}&\4a&H00&\bord{outline}\xshad{x:.2}\yshad{y:.2}}}{escaped}",

@@ -1,4 +1,3 @@
-//! Zero-dependency ZIP skin bundler and exporter for Valor themes.
 use std::fs;
 use std::path::Path;
 
@@ -28,8 +27,6 @@ fn validate_entry_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Write a deterministic uncompressed (STORE) ZIP archive suitable for
-/// `.zip` and `.valorskin` skin bundles on all platforms.
 pub fn write_zip_bundle(entries: &[(&str, &[u8])]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let mut central = Vec::new();
@@ -44,38 +41,36 @@ pub fn write_zip_bundle(entries: &[(&str, &[u8])]) -> Result<Vec<u8>, String> {
         let offset = u32::try_from(out.len()).map_err(|_| "bundle exceeds 4 GiB".to_string())?;
         let checksum = crc32(data);
 
-        // Local file header (30 bytes + name)
         out.extend_from_slice(&0x0403_4B50_u32.to_le_bytes());
-        out.extend_from_slice(&20_u16.to_le_bytes()); // version needed: 2.0
-        out.extend_from_slice(&0_u16.to_le_bytes()); // flags
-        out.extend_from_slice(&0_u16.to_le_bytes()); // method: STORE
-        out.extend_from_slice(&0_u16.to_le_bytes()); // mod time
-        out.extend_from_slice(&0_u16.to_le_bytes()); // mod date
+        out.extend_from_slice(&20_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
         out.extend_from_slice(&checksum.to_le_bytes());
         out.extend_from_slice(&size.to_le_bytes());
         out.extend_from_slice(&size.to_le_bytes());
         out.extend_from_slice(&name_len.to_le_bytes());
-        out.extend_from_slice(&0_u16.to_le_bytes()); // extra len
+        out.extend_from_slice(&0_u16.to_le_bytes());
         out.extend_from_slice(name_bytes);
         out.extend_from_slice(data);
 
-        // Central directory header (46 bytes + name)
         central.extend_from_slice(&0x0201_4B50_u32.to_le_bytes());
-        central.extend_from_slice(&20_u16.to_le_bytes()); // version made by
-        central.extend_from_slice(&20_u16.to_le_bytes()); // version needed
-        central.extend_from_slice(&0_u16.to_le_bytes()); // flags
-        central.extend_from_slice(&0_u16.to_le_bytes()); // method: STORE
-        central.extend_from_slice(&0_u16.to_le_bytes()); // mod time
-        central.extend_from_slice(&0_u16.to_le_bytes()); // mod date
+        central.extend_from_slice(&20_u16.to_le_bytes());
+        central.extend_from_slice(&20_u16.to_le_bytes());
+        central.extend_from_slice(&0_u16.to_le_bytes());
+        central.extend_from_slice(&0_u16.to_le_bytes());
+        central.extend_from_slice(&0_u16.to_le_bytes());
+        central.extend_from_slice(&0_u16.to_le_bytes());
         central.extend_from_slice(&checksum.to_le_bytes());
         central.extend_from_slice(&size.to_le_bytes());
         central.extend_from_slice(&size.to_le_bytes());
         central.extend_from_slice(&name_len.to_le_bytes());
-        central.extend_from_slice(&0_u16.to_le_bytes()); // extra len
-        central.extend_from_slice(&0_u16.to_le_bytes()); // comment len
-        central.extend_from_slice(&0_u16.to_le_bytes()); // disk number
-        central.extend_from_slice(&0_u16.to_le_bytes()); // internal attrs
-        central.extend_from_slice(&0_u32.to_le_bytes()); // external attrs
+        central.extend_from_slice(&0_u16.to_le_bytes());
+        central.extend_from_slice(&0_u16.to_le_bytes());
+        central.extend_from_slice(&0_u16.to_le_bytes());
+        central.extend_from_slice(&0_u16.to_le_bytes());
+        central.extend_from_slice(&0_u32.to_le_bytes());
         central.extend_from_slice(&offset.to_le_bytes());
         central.extend_from_slice(name_bytes);
     }
@@ -84,21 +79,18 @@ pub fn write_zip_bundle(entries: &[(&str, &[u8])]) -> Result<Vec<u8>, String> {
     let cd_size = u32::try_from(central.len()).map_err(|_| "central directory too large".to_string())?;
     out.extend_from_slice(&central);
 
-    // End of central directory record (22 bytes)
     out.extend_from_slice(&0x0605_4B50_u32.to_le_bytes());
-    out.extend_from_slice(&0_u16.to_le_bytes()); // disk number
-    out.extend_from_slice(&0_u16.to_le_bytes()); // cd start disk
+    out.extend_from_slice(&0_u16.to_le_bytes());
+    out.extend_from_slice(&0_u16.to_le_bytes());
     out.extend_from_slice(&count.to_le_bytes());
     out.extend_from_slice(&count.to_le_bytes());
     out.extend_from_slice(&cd_size.to_le_bytes());
     out.extend_from_slice(&cd_offset.to_le_bytes());
-    out.extend_from_slice(&0_u16.to_le_bytes()); // comment len
+    out.extend_from_slice(&0_u16.to_le_bytes());
 
     Ok(out)
 }
 
-/// Export the active skin as a shareable `.zip` / `.valorskin` bundle containing
-/// `skin.json`, `global.json`, and the contributor `README.md`.
 pub fn export_skin_bundle(
     skin_id: &str,
     custom_skin_path: &str,

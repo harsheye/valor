@@ -6,10 +6,6 @@ use super::super::tokens::VlcThemeTokens;
 use super::eq::EQ_BANDS;
 use super::{color_hex_box, slider, text_input, toggle};
 
-/// Shared collapsible container matching all 7 `Audio - *` and `Video - *` specs (360px wide).
-///
-/// - Collapsed: `h=48`, `bg=Dark/BG/B2`, r6, `"Expand Settings"` + `icons/chevron-right.svg`
-/// - Expanded: `bg=Dark/BG/A3`, r6, `"Collapse Settings"` + `icons/chevron-down.svg` + body
 pub fn expandable_section(
     ui: &mut Ui,
     tk: &VlcThemeTokens,
@@ -108,7 +104,6 @@ fn labeled_slider_row(
     changed
 }
 
-/// `Audio - Equalizer` (`design/screens/audio-equalizer.txt`).
 #[derive(Debug, Clone)]
 pub struct AudioEqualizerState {
     pub expanded: bool,
@@ -175,8 +170,6 @@ pub fn audio_equalizer_section(
     changed
 }
 
-/// `Audio - Compressor Settings` (`design/screens/audio-compressor-settings.txt`).
-/// Preserves literal `"FM5 / Peak"` verbatim from Figma.
 #[derive(Debug, Clone)]
 pub struct AudioCompressorState {
     pub expanded: bool,
@@ -224,7 +217,6 @@ pub fn audio_compressor_section(
     changed
 }
 
-/// `Audio - Spatializer Settings` (`design/screens/audio-spatializer-settings.txt`).
 #[derive(Debug, Clone)]
 pub struct AudioSpatializerState {
     pub expanded: bool,
@@ -266,7 +258,6 @@ pub fn audio_spatializer_section(
     changed
 }
 
-/// `Audio - Stereo Widener` (`design/screens/audio-stereo-widener.txt`).
 #[derive(Debug, Clone)]
 pub struct AudioStereoWidenerState {
     pub expanded: bool,
@@ -305,7 +296,6 @@ pub fn audio_stereo_widener_section(
     changed
 }
 
-/// `Video - Essential` (`design/screens/video-essential.txt`).
 #[derive(Debug, Clone)]
 pub struct VideoEssentialState {
     pub expanded: bool,
@@ -356,7 +346,6 @@ pub fn video_essential_section(
     changed
 }
 
-/// `Video - Crop` (`design/screens/video-crop.txt`).
 #[derive(Debug, Clone, Default)]
 pub struct VideoCropState {
     pub expanded: bool,
@@ -454,7 +443,6 @@ pub fn video_crop_section(
     changed
 }
 
-/// `Video - Colors` (`design/screens/video-colors.txt`).
 #[derive(Debug, Clone)]
 pub struct VideoColorsState {
     pub expanded: bool,
@@ -504,7 +492,6 @@ pub fn video_colors_section(
     let mut changed = false;
     expandable_section(ui, tk, id, width, &mut s.expanded, |ui| {
         let inner_w = width - 32.0;
-        // Color Extraction
         ui.horizontal(|ui| {
             ui.add_space(16.0);
             ui.set_width(inner_w);
@@ -521,7 +508,6 @@ pub fn video_colors_section(
         section_divider(ui, tk, width);
         ui.add_space(14.0);
 
-        // Color Threshold
         ui.horizontal(|ui| {
             ui.add_space(16.0);
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -555,7 +541,6 @@ pub fn video_colors_section(
             ui.add_space(10.0);
         }
 
-        // Gradient group
         ui.horizontal(|ui| {
             ui.add_space(16.0);
             let (lr, _) = ui.allocate_exact_size(vec2((inner_w - 76.0).max(60.0), 32.0), Sense::hover());

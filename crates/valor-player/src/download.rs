@@ -1,4 +1,3 @@
-//! Background media downloads. The caller owns the unpublished staging file.
 use crate::disk_cache::{direct_candidate, media_agent, media_type};
 use parking_lot::Mutex;
 use std::{
@@ -58,8 +57,6 @@ fn get(
     Ok(response)
 }
 
-/// Reserve bandwidth for the active remote decoder, including the first
-/// handshake and the gap between dispatching a seek and receiving new data.
 pub fn worker_budget(snapshot: &crate::PlayerSnapshot) -> usize {
     use crate::PlaybackState::*;
     if !snapshot.path.as_deref().is_some_and(crate::is_network_source) {
@@ -76,8 +73,6 @@ pub fn worker_budget(snapshot: &crate::PlayerSnapshot) -> usize {
     }
 }
 
-// Share the allowance across concurrent saves. Permits cover one bounded
-// range or a single sequential response and are released on every error path.
 static SAVING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 struct SavePermit;
@@ -97,7 +92,6 @@ struct Sink<'a, F> {
 }
 
 impl<F: Fn(u64, Option<u64>, usize) + Sync> Sink<'_, F> {
-    // Never hold the file or snapshot lock while waiting for playback.
     fn wait_for_budget(&self) -> Result<usize> {
         loop {
             if self.stop.load(Ordering::Relaxed) {
@@ -226,7 +220,6 @@ pub fn save_with_playback(
         &modified
     };
     let source = probe.get_uri().to_string();
-    // Without a validator use one continuous response for interactive downloads.
     if playback.is_some() && validator.is_empty() && total > 1 {
         drop(probe);
         sink.wait_for_budget()?;
@@ -238,9 +231,6 @@ pub fn save_with_playback(
     if total == 1 {
         return Ok(());
     }
-    // Re-evaluate after bounded ranges, so a download started while idle
-    // does not reserve four connections for the entire movie. No worker is
-    // required to wait for a sibling while holding a response or file lock.
     let wave = |start: u64, end: u64, workers: usize| {
         let span = (end - start).div_ceil(workers as u64);
         let part = |start, end| {
@@ -303,7 +293,6 @@ pub fn save_with_playback(
         return Err(CANCELLED);
     }
     if matches!(result, Err(RANGE | INCOMPLETE | CONNECTION)) {
-        // Never append a full response to partially written segments.
         let mut out = sink.file.lock();
         out.0.set_len(0).map_err(|_| WRITE)?;
         out.1 = 0;

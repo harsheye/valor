@@ -1,4 +1,3 @@
-//! Read-only service checks. Each worker receives just its own credential.
 use super::{trakt_client_id, url_encode_query, VALOR_USER_AGENT};
 use serde_json::Value;
 use std::{sync::Arc, time::Duration};
@@ -65,7 +64,6 @@ fn check_with_agent(service: &str, key: &str, agent: ureq::Agent) -> CheckResult
         }
         _ => return Ok(Status::Invalid("Unsupported connection check.".into())),
     };
-    // Never echo a provider error, request URL or header containing a key.
     let Ok(mut response) = request.header("Accept", "application/json").call() else {
         return Ok(Status::Unreachable(
             "Could not reach the service. Check your connection and retry.".into(),
@@ -84,7 +82,6 @@ fn check_with_agent(service: &str, key: &str, agent: ureq::Agent) -> CheckResult
 }
 
 fn check_result(service: &str, code: u16, data: &Value) -> CheckResult {
-    // A forbidden resource or a proxy error does not invalidate an OAuth session.
     if service == "trakt" && code == 401 {
         return Err(RejectedTraktSession);
     }

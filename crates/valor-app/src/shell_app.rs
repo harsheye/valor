@@ -1,4 +1,3 @@
-//! Runs the library shell while the playback implementation is being replaced.
 
 mod arrivals;
 mod persistence;
@@ -30,12 +29,12 @@ mod lastfm;
 #[cfg(target_os = "macos")]
 mod audio_focus;
 
-/// Used by the native screenshot example without opening the user's database.
 #[cfg(debug_assertions)]
 #[doc(hidden)]
 pub fn render_vlc_music_sample(ui:&mut egui::Ui, state:&mut valor_ui::shell_state::ShellState,items:&[MediaItem]){
-    ui.data_mut(|d|d.insert_temp(egui::Id::unique("vlc_music_skin"),true));
-    music::Music::default().library(ui,items,state,&IconRegistry::new(),&ShellTokens::from_skin_id("vlc"),false);
+    ui.data_mut(|d|d.insert_temp(egui::Id::unique("vlc_music_skin"),state.settings.skin_id == "vlc"));
+    let tokens = ShellTokens::from_skin_id(&state.settings.skin_id);
+    music::Music::default().library(ui,items,state,&IconRegistry::new(),&tokens,false);
 }
 mod sound;
 mod file_preferences;
@@ -281,12 +280,9 @@ pub struct ValorShellApp {
     remote_name_tx: Sender<(String, Option<String>)>,
     remote_name_rx: Receiver<(String, Option<String>)>,
     remote_name_cache: HashMap<String, Option<String>>,
-    /// In-memory map from `temporary-stream:<hash>` to its live URL for the
-    /// current session only (never persisted to SQLite).
     remote_stream_urls: HashMap<String, String>,
     clipboard_check: Option<Receiver<clipboard::Result>>,
     clipboard_error: Option<&'static str>,
-    /// Media name while a magnet is resolving (metadata + first pieces).
     resolving_magnet: Option<String>,
     progress_poll: Option<std::thread::JoinHandle<()>>,
     last_progress_poll: Option<std::time::Instant>,
@@ -329,7 +325,6 @@ pub struct ValorShellApp {
     trakt_rx: Receiver<valor_ui::history::trakt::TraktSyncEvent>,
     trakt_ratings_requested: bool,
     trakt_presence: trakt_watch::Presence,
-    /// Integrations "Check connection" results from probe threads.
     api_check_tx: Sender<(String, u64, integrations::CheckResult)>,
     api_check_generation: std::collections::HashMap<String,u64>,
     api_check_rx: Receiver<(String, u64, integrations::CheckResult)>,
@@ -369,8 +364,6 @@ impl valor_ui::hero_preview::HeroPreviewSource for AppHeroPreviewSource<'_> {
     }
 }
 
-// Inspect a narrow vertical strip of the rendered frame. Only remove matching,
-// small black borders when both edges have a clear transition to picture.
 fn vertical_padding(strip: &[u8], height: usize) -> Option<usize> {
     let stride = strip.len() / height;
     let edge = |rows: &mut dyn Iterator<Item = &[u8]>| {
@@ -436,12 +429,10 @@ fn player_motion_reverses_and_respects_reduced_motion() {
     assert_eq!(frame(false, true), 0.);
 }
 
-// Framebuffer coordinates, with the origin at the bottom left.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct PictureBounds(i32, i32, i32, i32);
 
 impl PictureBounds {
-    // Fall back to the video dimensions while the frame is too dark to sample.
     fn contained(w: i32, h: i32, vw: i64, vh: i64) -> Self {
         if vw <= 0 || vh <= 0 {
             return Self(0, 0, w, h);
@@ -471,8 +462,6 @@ impl PictureBounds {
     }
 }
 
-// Look for solid black bars, including borders encoded into the video.
-// Reject dark frames where we cannot identify a clear picture edge.
 fn picture_span(peaks: &[u8]) -> Option<(i32, i32)> {
     let edge = |peak: &u8| *peak > 6;
     let first = peaks.iter().position(edge)?;
@@ -483,7 +472,6 @@ fn picture_span(peaks: &[u8]) -> Option<(i32, i32)> {
     Some((first as i32, last as i32 + 1))
 }
 
-// A shadow at one edge must not crop the opposite side or veto the other axis.
 fn picture_edges(x: &[u8], y: &[u8], fallback: PictureBounds) -> Option<PictureBounds> {
     let inset = |p: &[u8]| {
         let (start, end) = picture_span(p)?;
@@ -549,8 +537,6 @@ fn cinema_zoom_preserves_picture_or_covers_viewport() {
     assert_eq!(picture_span(&[0; 16]), None);
 }
 
-// Fade only the video, leaving subtitles and controls responsive. A stalled
-// renderer must never leave the picture permanently dimmed.
 fn video_fade(transition: valor_player::VideoTransition, now: std::time::Instant) -> u8 {
     use valor_player::VideoTransition::*;
     let elapsed = |at| now.saturating_duration_since(at).as_secs_f32();
@@ -576,8 +562,6 @@ fn buffered_video_fade_releases_on_render_or_timeout() {
     assert_eq!(video_fade(Seeking(start), at(500)), 0);
 }
 
-/// Render into a persistent GPU surface. If the video thread is busy seeking,
-/// blit the last frame of this item instead of the freshly cleared window.
 fn video_surface(
     rect: egui::Rect,
     callback_error: std::sync::Arc<parking_lot::Mutex<Option<String>>>,
@@ -610,7 +594,6 @@ fn video_surface(
             let viewport = info.viewport_in_pixels();
             let clip = info.clip_rect_in_pixels();
             let (out_w, out_h) = (viewport.width_px.max(1), viewport.height_px.max(1));
-            // Keep the mpv framebuffer stable while the destination moves into the corner.
             let (w, h) = match fit {
                 SurfaceFit::Cinema { transition_source: Some(size), .. } => (
                     (size.x * info.pixels_per_point).round().max(1.) as i32,
@@ -619,9 +602,6 @@ fn video_surface(
                 _ => (out_w, out_h),
             };
 
-            // Render mpv into an offscreen FBO of size (w, h) and blit into `fbo`
-            // at `viewport`, because mpv's OpenGL FBO renderer always draws at (0, 0, w, h)
-            // and ignores the caller's scissor/viewport.
             struct VideoSurface {
                 last_frame: Option<u64>,
                 picture: Option<PictureBounds>,
@@ -733,7 +713,6 @@ fn video_surface(
                             let mut surfaces = cell.borrow_mut();
                             let s = surfaces[index].as_mut().unwrap();
                             if fresh && s.padding.is_none() && s.samples < 180 {
-                                // Bound GPU readbacks during dark opening frames.
                                 if s.samples % 15 == 0 {
                                     let mut strip = vec![0; 32 * h as usize * 4];
                                     gl.read_pixels(w / 2 - 16, 0, 32, h, glow::RGBA, glow::UNSIGNED_BYTE,
@@ -746,7 +725,6 @@ fn video_surface(
                         })
                     } else { 0 };
                     gl.enable(glow::SCISSOR_TEST);
-                    // Restrict the actual framebuffer copy, including partially scrolled previews.
                     let left = viewport.left_px;
                     let bottom = viewport.from_bottom_px;
                     let right = (left+out_w).min(clip.left_px+clip.width_px);
@@ -763,7 +741,6 @@ fn video_surface(
                         let picture = SURFACES.with(|cell| {
                             let mut surfaces = cell.borrow_mut();
                             let s = surfaces[index].as_mut().unwrap();
-                            // Recheck the displayed frame on every None → Fit, even when paused.
                             let entering = trim > 0. && !s.trimming;
                             s.trimming = trim > 0.;
                             if entering { s.attempts = 0; }
@@ -816,7 +793,6 @@ fn video_surface(
                         valor_ui::cnx_player::set_subtitle_transform(ctx, token,
                             (src as f32 - dst as f32 * scale) * units, scale, src as f32 * units);
                     }
-                    // Adjacent scanlines with the same inset share a single blit.
                     let mut start = 0;
                     let mut inset = radius;
                     for row in 0..=radius {
@@ -885,9 +861,6 @@ enum ServerWorkerMsg {
         libs: Vec<valor_ui::shell_state::ServerLibraryItem>,
         first_lib_id: Option<String>,
         items: Vec<valor_ui::shell_state::ServerMediaItem>,
-        // True when this came from Sync-all: don't clobber the flags or
-        // jump the active server on every reply — only the last one
-        // settles the UI. Keeps reload O(servers) instead of O(n^2).
         sync_all: bool,
     },
     LibraryItems {
@@ -895,10 +868,6 @@ enum ServerWorkerMsg {
         lib_id: String,
         items: Vec<valor_ui::shell_state::ServerMediaItem>,
     },
-    /// Server detail (`GET /api/valor/detail/<fp>`) resolved: full probe
-    /// (name/size/duration/year/TMDB/tracks/ladder). Applied to the
-    /// cached remote item so playback and the quality popover use
-    /// server truth instead of filename guesses.
     DetailReady {
         server_id: String,
         fingerprint: String,
@@ -1024,10 +993,6 @@ impl ValorShellApp {
                 (Database::in_memory().expect("open fallback database"), true)
             }
         };
-        // Startup purge: drop DB rows for media whose folder was
-        // removed, media under excluded subfolders, and anything
-        // below the 5 MiB scan floor (rows indexed before the rule
-        // existed). Runs before the first get_all_items.
         match db.purge_stale_items(valor_library::scanner::MIN_MEDIA_SIZE_BYTES) {
             Ok(0) => {}
             Ok(n) => tracing::info!("startup purge removed {n} stale media rows"),
@@ -1092,9 +1057,6 @@ impl ValorShellApp {
         state.folder_counts = db.folder_media_counts().unwrap_or_default();
         state.media_telemetry = db.get_all_media_telemetry().unwrap_or_default();
         let initial_episode_ratings = db.get_all_episode_ratings().unwrap_or_default();
-        // Self-heal rows scanned before parser fixes (bare-season packs
-        // etc.) and load manual TMDB matches so classification uses
-        // ground truth from the first frame instead of filename guesses.
         db.prune_orphan_overrides();
         state.tmdb_overrides =
             db.get_all_metadata_overrides().unwrap_or_default();
@@ -1258,8 +1220,6 @@ impl ValorShellApp {
         app.sync_rx = sync_rx;
         let _ = app.player.ensure_render_context();
         spawn_background_thumbnailer(&app.items, &app.state.excluded_paths, app.state.video_metadata.clone());
-        // Network tiles are derived from sessions. Build them once, after restoring
-        // metadata and live links, instead of parsing every session three times.
         let detail_keys: std::collections::HashSet<String> = app
             .items
             .iter()
@@ -1334,9 +1294,6 @@ impl ValorShellApp {
             .unwrap_or_default();
         let orig_len = map.len();
         map.retain(|_, (_, exp)| exp.is_none_or(|e| e > now));
-        // Backfill unexpired temporary links already recorded in link_stats_v1
-        // (e.g. links played before this update) so they stay resumable and
-        // visible in Home / Movies / Shows until expiry.
         let mut backfilled = false;
         for stat in self.network.link_stats.values() {
             if !stat.fingerprint.starts_with("temporary-stream:") || map.contains_key(&stat.fingerprint) {
@@ -1434,9 +1391,6 @@ impl ValorShellApp {
         }));
     }
 
-    /// Stop all foreground playback, previews, opening spinners, and UI overlays
-    /// when closing the window or quitting, leaving only background scripts
-    /// (folder watcher + share server) when hiding to the tray.
     fn stop_foreground_activities(&mut self, ctx: &egui::Context) {
         let snap = self.player.snapshot().read().clone();
         if let Some(path) = snap.path.as_deref().filter(|_| !matches!(snap.state, PlaybackState::Loading | PlaybackState::Error) && !snap.retry_in_progress) {
@@ -1486,7 +1440,6 @@ impl ValorShellApp {
         maybe_queue_remote_head(url, &mut self.remote_name_cache, &self.remote_name_tx);
     }
 
-    /// The player stays on the window thread until eframe calls on_exit.
     fn request_quit(&mut self, ctx: &egui::Context) {
         if self.quit_requested {
             return;
@@ -1503,8 +1456,6 @@ impl ValorShellApp {
         ctx.request_repaint();
     }
 
-    /// Show + focus the main window (tray Open, tray left-click, and
-    /// forwarded activations all land here).
     fn show_main_window(ctx: &egui::Context) {
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -1525,7 +1476,6 @@ impl ValorShellApp {
                 extern "C" {
                     fn valor_set_window_pinned(enabled: bool);
                 }
-                // AppKit runs on the UI thread. WindowLevel alone only affects the current Space.
                 unsafe { valor_set_window_pinned(pinned) };
             }
             #[cfg(not(target_os = "macos"))]
@@ -1564,14 +1514,6 @@ impl ValorShellApp {
         )));
     }
 
-    /// Unified entry point for anything the user throws at Valor:
-    /// a local file, a direct http(s) media URL (including Jellyfin/
-    /// Plex/Valor Share stream links), an HLS playlist, or a magnet.
-    /// Direct sources open immediately (preflight-warm in the
-    /// background, never blocking the UI thread); magnets resolve on a
-    /// worker thread via librqbit before entry selection.
-    /// Everything flows through the same resume + loading-overlay path
-    /// as library playback, so behavior is identical everywhere.
     fn play_any_source(&mut self, input: &str) {
         let trimmed = input.trim().trim_matches('"').trim();
         if trimmed.is_empty() {
@@ -1698,8 +1640,6 @@ impl ValorShellApp {
             self.network.refresh_availability(&mut self.state);
             self.network.stream_idle_since = None;
         } else if self.network.stream.is_some() {
-            // Keep the local ZIP proxy and its in-RAM pages warm across Library
-            // visits until `network_cache.retention_minutes` expires or another stream opens.
             if let Some(stream) = &self.network.stream {
                 stream.pause_prefetch();
             }
@@ -1757,7 +1697,6 @@ impl ValorShellApp {
                     Err(code) => self.clipboard_error = Some(code),
                 }
             } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::V) || (!vlc && i.consume_key(egui::Modifiers::CTRL, egui::Key::V))) {
-                // macOS emits a key press for Ctrl+V and a Paste event for Cmd+V.
                 self.open_from_clipboard();
             }
         }
@@ -1786,7 +1725,6 @@ impl ValorShellApp {
             for folder in folders { self.register_media_folder(folder); }
             if ctx.input(|i| i.raw.dropped_files.is_empty()) { return; }
         }
-        // Let the explorer resolve the actual folder under the pointer.
         let explorer = self.state.selected_folder.is_some()
             || (self.state.selected_nav == NavItem::Library
                 && (self.state.library_subview == valor_ui::shell_state::LibrarySubView::Folders
@@ -1800,7 +1738,6 @@ impl ValorShellApp {
             }
             return;
         }
-        // The playlist editor owns video drops while it is visible.
         let playlist = !video_active
             && self.state.selected_playlist_id.is_some()
             && !self.state.in_settings()
@@ -2025,10 +1962,6 @@ impl ValorShellApp {
         }
     }
 
-    /// Fingerprint for any playable path/URL: local items by file_path,
-    /// remote items by stream_url or embedded fingerprint. This is the
-    /// single resume/poster key — remote resume previously missed because
-    /// lookups only searched local items by path.
     fn fingerprint_for_path(&self, path: &std::path::Path) -> Option<String> {
         let path_str = path.to_string_lossy();
         if let Some(item) = self.items.iter().find(|i| {
@@ -2058,9 +1991,6 @@ impl ValorShellApp {
         }).is_some_and(|item| valor_ui::video_grid::local_clip(item, &self.state))
     }
 
-    /// Normalize a media title into lowercase alphanumeric words so matching
-    /// movies/episodes across different mirrors share the exact same key format
-    /// used by `valor_ui::media_stats::canonical_media_key`.
     fn normalize_media_title(raw: &str) -> String {
         raw.to_lowercase()
             .chars()
@@ -2071,8 +2001,6 @@ impl ValorShellApp {
             .join(" ")
     }
 
-    /// Reject empty, opaque/hex, or generic filenames so unrelated streams
-    /// (like `.../stream`, `.../index.m3u8`, or `.../3d65a1bc...`) never share resume state.
     fn is_meaningful_media_title(norm: &str) -> bool {
         if norm.len() < 2 {
             return false;
@@ -2097,15 +2025,12 @@ impl ValorShellApp {
         ) {
             return false;
         }
-        // Ignore pure numbers or long hex hashes that carry no title identity.
         let compact: String = norm.chars().filter(|c| !c.is_whitespace()).collect();
         let all_digits = compact.bytes().all(|b| b.is_ascii_digit());
         let hex_hash = compact.len() >= 16 && compact.bytes().all(|b| b.is_ascii_hexdigit());
         !all_digits && !hex_hash
     }
 
-    /// Build a canonical key matching `valor_ui::media_stats::canonical_media_key`
-    /// from optional TMDB ID, title, season, and episode metadata.
     fn format_canonical_key(
         tmdb_id: Option<u64>,
         title: &str,
@@ -2129,12 +2054,8 @@ impl ValorShellApp {
         }
     }
 
-    /// Resolve the canonical movie/episode identity for a path + fingerprint so
-    /// different URLs (mirrors, refreshed signed links, different ZIP releases)
-    /// share one resume checkpoint.
     fn canonical_media_key_for(&self, path: &std::path::Path, fp: &str) -> Option<String> {
         let path_str = path.to_string_lossy();
-        // 1. Prefer the precomputed library cache mapping (includes TMDB overrides & rematches).
         if let Some(key) = self
             .state
             .library_cache
@@ -2146,7 +2067,6 @@ impl ValorShellApp {
                 return Some(key.clone());
             }
         }
-        // 2. Check registered remote/ZIP items (covers items before cache rebuild).
         if let Some(r) = self
             .state
             .all_remote_items
@@ -2164,7 +2084,6 @@ impl ValorShellApp {
                 return Some(key);
             }
         }
-        // 3. Check persisted link stats for previously played signed/direct URLs.
         if let Some(stat) = self.network.link_stats.values().find(|s| {
             (!fp.is_empty() && s.fingerprint == fp) || s.url == path_str.as_ref()
         }) {
@@ -2172,8 +2091,6 @@ impl ValorShellApp {
                 return Some(stat.canonical_key.clone());
             }
         }
-        // 4. For brand-new direct/signed network URLs, derive a key from the resolved
-        //    title or filename (skipping generic/opaque names).
         if valor_player::is_network_source(path) {
             let candidate = self
                 .remote_name_cache
@@ -2197,21 +2114,16 @@ impl ValorShellApp {
         None
     }
 
-    /// Collect all known sibling fingerprints that map to the same canonical movie/episode
-    /// (excluding `fp` itself). Uses `source_key_by_fp`, `all_remote_items`, and `link_stats`
-    /// so expired/offline links still contribute their resume history.
     fn sibling_fingerprints_for(&self, path: &std::path::Path, fp: &str) -> Vec<String> {
         let Some(canonical_key) = self.canonical_media_key_for(path, fp) else {
             return Vec::new();
         };
         let mut siblings = std::collections::HashSet::new();
-        // Include all local/remote/missing items grouped under the same canonical key.
         for (item_fp, key) in &self.state.library_cache.source_key_by_fp {
             if key == &canonical_key && item_fp != fp {
                 siblings.insert(item_fp.clone());
             }
         }
-        // Include any remote/ZIP item whose computed canonical key matches directly.
         for r in &self.state.all_remote_items {
             if r.fingerprint.is_empty() || r.fingerprint == fp {
                 continue;
@@ -2228,7 +2140,6 @@ impl ValorShellApp {
                 siblings.insert(r.fingerprint.clone());
             }
         }
-        // Include previously played alternate URLs tracked in persisted link stats.
         for stat in self.network.link_stats.values() {
             if !stat.fingerprint.is_empty()
                 && stat.fingerprint != fp
@@ -2237,8 +2148,6 @@ impl ValorShellApp {
                 siblings.insert(stat.fingerprint.clone());
             }
         }
-        // Fallback: match any already-saved position whose link_stats or history title matches
-        // by checking known entries in `self.positions` only via explicit canonical sources above.
         siblings.into_iter().collect()
     }
 
@@ -2249,8 +2158,6 @@ impl ValorShellApp {
         let Some(fp) = self.fingerprint_for_path(path) else {
             return 0.0;
         };
-        // Pick the most recently updated checkpoint across this exact URL and any
-        // sibling URLs/releases representing the same movie or episode.
         let mut latest = self.positions.get(&fp);
         for sibling_fp in self.sibling_fingerprints_for(path, &fp) {
             if let Some(pos) = self.positions.get(&sibling_fp) {
@@ -2260,12 +2167,11 @@ impl ValorShellApp {
                 }
             }
         }
-        // Respect the latest completed state so finished episodes start fresh on alternate links.
         let seconds = latest
             .filter(|pos| !pos.completed)
             .map(|pos| pos.position_secs)
             .unwrap_or(0.0);
-        if self.state.settings.skin_id != "vlc" { return seconds; }
+        if !matches!(self.state.settings.skin_id.as_str(), "vlc" | "tissuepaper") { return seconds; }
         self.state.settings.vlc_defaults.resume(seconds, || {
             let t = seconds as u64;
             rfd::MessageDialog::new()
@@ -2276,9 +2182,6 @@ impl ValorShellApp {
         })
     }
 
-    /// Build the actual URL to open: Valor Share URLs carry the resume
-    /// time server-side (`?t=`) so transcoded playback starts at the
-    /// right place immediately; everything else opens as-is.
     fn valor_open_url(&self, path: &std::path::Path, t_secs: f64, quality: Option<&str>) -> (PathBuf, bool) {
         let raw = path.to_string_lossy().to_string();
         if raw.contains("/api/valor/stream/") {
@@ -2291,8 +2194,6 @@ impl ValorShellApp {
                 p.to_string_lossy().split('?').next() == Some(base));
             let bw = if same_item { current.measured_bw_kbps } else { recent.unwrap_or(0) };
             let mut url = valor_player::service::valor_stream_url_with_bw(&raw, t_secs, Some(effective), bw);
-            // A process-local id lets a seek release this player's old encoder.
-            // Other viewers on the same LAN address have independent ids.
             let viewer = lan::viewer();
             if !url.contains("desktop=1") { url.push_str("&desktop=1"); }
             if !url.contains("&viewer=") { url.push_str(&format!("&viewer={viewer}")); }
@@ -2320,7 +2221,6 @@ impl ValorShellApp {
             .filter(|r| r.server_kind == "network-direct")
             .map(|_| url.as_str()));
         let request = self.opening_token;
-        // A library card may still carry the previous session's signed URL.
         let url = item.as_ref().filter(|it| it.stream_url.contains("/api/valor/stream/")
             && it.stream_url.split('?').next()==url.split('?').next())
             .map_or(url, |it|it.stream_url.clone());
@@ -2328,9 +2228,6 @@ impl ValorShellApp {
             let token = self.state.settings.media_servers.iter()
                 .find(|srv| srv.id == item.server_id).map(|srv| srv.token.clone()).unwrap_or_default();
             let tx = self.server_tx.clone();
-            // Current catalogs already describe how to resume. Load optional
-            // track metadata in parallel. Older servers still need a detail
-            // request first to distinguish native and transcoded timelines.
             let ready = item.height.is_some_and(|h| h > 0)
                 && url.contains("src_h=") && url.contains("limit_h=");
             let fallback_url = url.clone();
@@ -2378,8 +2275,6 @@ impl ValorShellApp {
         self.stream_bar = None;
         self.clipboard_check = None;
         self.clipboard_error = None;
-        // Clear skip/segment state from any previously playing media immediately so
-        // stale Skip Intro/Credits buttons or auto-skips cannot fire during load.
         self.player_ui.bookmarks.clear();
         self.player_ui.bookmark_fingerprint = None;
         self.player_ui.skipped_segment_ids.clear();
@@ -2394,12 +2289,10 @@ impl ValorShellApp {
     }
 
     fn next_item_path(&self, snapshot: &valor_player::PlayerSnapshot) -> Option<PathBuf> {
-        // Queue next first (snapshot.queue is maintained by the player core).
         let idx = snapshot.queue_index;
         if let Some(entry) = snapshot.queue.get(idx + 1) {
             return Some(entry.path.clone());
         }
-        // Series: next episode in player_ui.series_data.
         if let Some(ser) = &self.player_ui.series_data {
             let mut flat: Vec<&valor_ui::series_provider::EpisodeInfo> = Vec::new();
             for season in &ser.seasons {
@@ -2423,9 +2316,6 @@ impl ValorShellApp {
         if !raw.contains("/api/valor/stream/") {
             return;
         }
-        // Warm the server HLS session: a short-range GET of the stream URL
-        // (with t=0) makes the server start/reuse the cached session and
-        // encode the first segments. Body is discarded.
         let (url, _) = self.valor_open_url(path, 0.0, Some("auto"));
         let url = url.to_string_lossy().to_string();
         std::thread::Builder::new()
@@ -2444,7 +2334,6 @@ impl ValorShellApp {
         let mut paths: Vec<PathBuf> = if let Some(episodes) = self.episode_queue(&selected_path) {
             episodes
         } else if let Some(ref folder) = self.state.selected_folder {
-            // Keep music out of the video queue.
             let mut folder_items: Vec<PathBuf> = self
                 .items
                 .iter()
@@ -2475,7 +2364,6 @@ impl ValorShellApp {
                 folder_items
             }
         } else {
-            // Single item from Movies, History, Search, etc. -> ONLY 1 item in queue!
             vec![selected_path.clone()]
         };
 
@@ -2605,7 +2493,6 @@ impl ValorShellApp {
     fn remember_history_media(&mut self, fp:&str) {
         let Some(mut saved)=self.items.iter().chain(self.state.library_cache.active_items.iter())
             .find(|m|m.fingerprint==fp).cloned() else{return};
-        // History may display removed titles, but never reopen a deleted file or a saved proxy.
         saved.file_path.clear();
         saved.is_missing=true;
         if self.state.history_metadata.get(fp)==Some(&saved){return}
@@ -2624,15 +2511,10 @@ impl ValorShellApp {
         position_secs: f64,
         duration_secs: f64,
     ) {
-        // Remote/URL playback: key by fingerprint, never register a fake
-        // local MediaItem (ensure_media_item_registered would no-op on a
-        // URL anyway, and item lookup by path missed remote items).
         let fingerprint = self
             .fingerprint_for_path(path)
             .unwrap_or_else(|| path.to_string_lossy().to_string());
         let is_remote = valor_player::is_network_source(path);
-        // A failed open has no timeline. Never replace the last real checkpoint
-        // with the loading snapshot when the window closes or Retry is pressed.
         if is_remote && duration_secs <= 0. && position_secs <= 0. {
             return;
         }
@@ -2690,7 +2572,6 @@ impl ValorShellApp {
                     }
                 });
         }
-        // Raw stream URLs make terrible titles/history labels.
         if title.contains("/api/valor/stream/") {
             title = "Remote media".to_string();
         }
@@ -2702,7 +2583,6 @@ impl ValorShellApp {
             completed: trakt_watch::completed(position_secs, duration_secs),
             updated_at: now,
         };
-        // Autosave guard: callers that save on a timer key by path+pos.
         let save_key = format!("{fingerprint}|{:.0}", position_secs);
         let is_autosave = self.resume_save_state.last_key.as_deref() == Some(save_key.as_str());
         if is_autosave
@@ -2756,7 +2636,6 @@ impl ValorShellApp {
                     if !self.positions.get(&fingerprint).is_some_and(|p| p.completed) {
                         let trakt = &mut self.state.history_ui.trakt;
                         if trakt.pending.contains(&fingerprint) {
-                            // Let the Trakt reply report the combined outcome once.
                             trakt.locally_saved_pending.insert(fingerprint.clone());
                         } else {
                             self.state.notify("Marked watched", session.item_title.clone());
@@ -2765,9 +2644,6 @@ impl ValorShellApp {
                 }
                 if progress {
                     self.positions.insert(fingerprint.clone(), position.clone());
-                    // Mirror the updated checkpoint onto sibling URLs/releases for the same
-                    // movie or episode so every alternate link resumes from the same spot
-                    // and displays the same progress bar across Continue Watching and detail views.
                     let siblings = self.sibling_fingerprints_for(path, &fingerprint);
                     if !siblings.is_empty() {
                         let mut mirrored = Vec::with_capacity(siblings.len());
@@ -2776,14 +2652,12 @@ impl ValorShellApp {
                             sib_pos.fingerprint = sib_fp;
                             mirrored.push(sib_pos);
                         }
-                        // Persist all mirrored positions together without duplicating watch sessions or Trakt syncs.
                         match self.db.save_playback_positions(&mirrored) {
                             Ok(()) => self.positions.extend(mirrored.into_iter().map(|p| (p.fingerprint.clone(), p))),
                             Err(error) => self.persistence_error("Could not save alternate resume positions", error),
                         }
                     }
                 }
-                // Existing positions can change the series target without changing the map length.
                 self.state.bump_data_revision();
                 if history { self.sessions.insert(0, session); }
                 if is_remote { self.rebuild_network_tiles(); }
@@ -2878,9 +2752,6 @@ impl ValorShellApp {
         self.reload_playlists();
     }
 
-    /// Drop cached remote items (and their cached thumbnails) for
-    /// servers not successfully polled in the last 7 days. Called
-    /// from the poll loop after sync results land.
     fn purge_stale_remote_cache(&mut self) {
         const SEVEN_DAYS: i64 = 7 * 24 * 3600;
         let now_unix = chrono::Utc::now().timestamp();
@@ -2908,7 +2779,6 @@ impl ValorShellApp {
             .retain(|r| !stale_ids.contains(&r.server_id));
         if self.state.all_remote_items.len() != before {
             self.lan.cache(&self.state.all_remote_items);
-            // Best-effort thumbnail eviction for purged fingerprints.
             if let Some(dir) = valor_ui::media_pages::cached_thumbnail_dir() {
                 for fp in &stale_fps {
                     if self.sessions.iter().any(|s|s.fingerprint==*fp){continue}
@@ -3199,27 +3069,37 @@ impl ValorShellApp {
             }
         }
         while let Some(message) = self.ipc_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
-            if let crate::ipc::IpcMessage::Open(paths) = message {
-                #[cfg(target_os = "macos")]
-                if self.state.settings.skin_id == "vlc"
-                    && (!self.state.settings.vlc_open.single_window || !self.state.settings.vlc_open.apply_from_fm)
-                    && (self.music.has_queue() || !self.player.snapshot().read().queue.is_empty())
-                {
-                    match std::env::current_exe().and_then(|exe| std::process::Command::new(exe)
-                        .arg("--new-window").args(&paths).spawn()) {
-                        Ok(mut child) => {
-                            std::thread::spawn(move || { let _ = child.wait(); });
-                            continue;
+            match message {
+                crate::ipc::IpcMessage::Open(paths) => {
+                    #[cfg(target_os = "macos")]
+                    if self.state.settings.skin_id == "vlc"
+                        && (!self.state.settings.vlc_open.single_window || !self.state.settings.vlc_open.apply_from_fm)
+                        && (self.music.has_queue() || !self.player.snapshot().read().queue.is_empty())
+                    {
+                        match std::env::current_exe().and_then(|exe| std::process::Command::new(exe)
+                            .arg("--new-window").args(&paths).spawn()) {
+                            Ok(mut child) => {
+                                std::thread::spawn(move || { let _ = child.wait(); });
+                                continue;
+                            }
+                            Err(error) => tracing::warn!(cause = ?error.kind(), "Opening files in current window after launch failed"),
                         }
-                        Err(error) => tracing::warn!(cause = ?error.kind(), "Opening files in current window after launch failed"),
+                    }
+                    let music_only = paths.iter().all(|p| valor_core::path_utils::audio_mime(p).is_some());
+                    if !paths.is_empty() { self.open_media_paths(paths); }
+                    if music_only {
+                        self.state.selected_nav = NavItem::Music;
+                        self.state.selected_folder = None;
                     }
                 }
-                let music_only = paths.iter().all(|p| valor_core::path_utils::audio_mime(p).is_some());
-                if !paths.is_empty() { self.open_media_paths(paths); }
-                if music_only {
-                    self.state.selected_nav = NavItem::Music;
-                    self.state.selected_folder = None;
+                crate::ipc::IpcMessage::OpenRemote { url, headers } => {
+                    if let Err(reason) = valor_player::disk_cache::set_request_headers(&url, headers) {
+                        tracing::warn!(reason, "Rejected browser handoff headers");
+                        continue;
+                    }
+                    self.open_remote_media(url, 0.0, None);
                 }
+                crate::ipc::IpcMessage::Activate => {}
             }
             Self::show_main_window(ctx);
         }
@@ -3332,7 +3212,6 @@ impl ValorShellApp {
     }
 
     fn process_peer_updates(&mut self) {
-        // Each poll carries its own completion, including timeout and failure.
         let mut cache_changed = false;
         while let Ok(msg) = self.server_rx.try_recv() {
             let msg = match msg {
@@ -3404,9 +3283,6 @@ impl ValorShellApp {
                     } else {
                         self.state.settings.media_servers.push(server.clone());
                     }
-                    // Successful poll: stamp last_seen (drives the
-                    // 7-day cache purge) and remember this Valor
-                    // device as found-on-LAN for the discovery phase.
                     let now_unix = chrono::Utc::now().timestamp();
                     if let Some(saved) = self
                         .state
@@ -3418,9 +3294,6 @@ impl ValorShellApp {
                         saved.last_seen_at = now_unix;
                         if !sync_all { self.lan.invalidate(&saved.id); }
                     }
-                    // Sync-all replies must not jump the active server or
-                    // rewrite settings N times — cache once per reply,
-                    // settle flags only when the batch finishes.
                     self.state.persist_settings();
                     self.state.set_server_connected(&server.id, true);
                     spawn_remote_thumbnail_cache(&items);
@@ -3554,14 +3427,6 @@ impl ValorShellApp {
             self.valor_share.refresh_lan_urls(&interfaces);
             self.state.share_server_url = self.valor_share.listen_url.clone();
             self.state.share_server_urls = filter_lan_only_urls(&self.valor_share.listen_urls);
-            // Scan is the source of truth for a peer's address: match saved
-            // servers by device_id and rewrite base_url (IP may have moved
-            // via DHCP). Servers added by typing a URL have no device_id
-            // until their first connect — backfill it here too, so the
-            // *next* scan can match them even if the name/IP both change.
-            // Cached remote items embed the old base_url in
-            // stream_url/thumb_url, so rebase those as well, otherwise
-            // the list shows the new IP but playback still hits the old.
             let mut updated_saved_ip = false;
             let mut rebases: Vec<(String, String)> = Vec::new();
             for p in &peers {
@@ -3683,8 +3548,6 @@ impl eframe::App for ValorShellApp {
         if self.state.settings.skin_id == "vlc" && self.state.settings.vlc_window.remember_geometry {
             self.state.persist_settings();
         }
-        // mpv_render_context_free deletes GL objects. Both renderers must be
-        // released here while eframe still owns the current graphics context.
         self.sound.flush(&mut self.state);
         if let Some(prefs) = &mut self.file_preferences { prefs.flush(&self.db); }
         self.state.flush_pending_settings();
@@ -3700,7 +3563,6 @@ impl eframe::App for ValorShellApp {
             fn valor_finder_position(x: *mut f64, y: *mut f64) -> bool;
         }
         let (mut x, mut y) = (0., 0.);
-        // AppKit runs on the UI thread. Both outputs are valid for this call.
         if unsafe { valor_finder_position(&mut x, &mut y) } {
             let pos = egui::pos2(x as f32, y as f32) / ctx.zoom_factor();
             raw.events.push(egui::Event::PointerMoved(pos));
@@ -3710,8 +3572,6 @@ impl eframe::App for ValorShellApp {
         }
     }
 
-    // eframe skips ui() for hidden windows. Keep tray actions, discovery,
-    // catalog changes and peer polling on the same scheduled logic loop.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.quit_requested { return; }
         valor_player::disk_cache::configure_media_tls(&self.state.settings);
@@ -3750,7 +3610,6 @@ impl eframe::App for ValorShellApp {
         }
         self.update_permissions(ctx);
         if self.quit_requested { return; }
-        // eframe may skip ui() entirely while the window is minimized.
         self.player.pump();
         self.track_popup.update(ctx, &self.state.settings, &self.player.snapshot().read(), &self.music);
         if ctx.input(|i| i.viewport().minimized.unwrap_or(false) || !i.viewport().visible().unwrap_or(true)) {
@@ -3900,7 +3759,6 @@ impl eframe::App for ValorShellApp {
             s.interaction.tooltip_grace_time = 0.;
         });
         let ctx = ui.ctx().clone();
-        // Route Escape before preparing playback, fullscreen or page shortcuts can see it.
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             let handled = if egui::Popup::is_any_open(&ctx) {
                 egui::Popup::close_all(&ctx);
@@ -3914,8 +3772,6 @@ impl eframe::App for ValorShellApp {
                 ctx.request_repaint();
             }
         }
-        // Clear the entire client area, including strips outside a panel's
-        // previous clip rectangle during a resize or layout change.
         let viewport = ctx.input(|i| i.viewport_rect());
         ctx.layer_painter(egui::LayerId::background())
             .with_clip_rect(viewport)
@@ -3929,7 +3785,6 @@ impl eframe::App for ValorShellApp {
         if previous != Some(viewport) {
             ctx.request_repaint();
         }
-        // Process pending cast actions from UI
         let cast_actions: Vec<_> = std::mem::take(&mut self.state.cast_actions);
         for ca in cast_actions {
             use valor_ui::cast_ui::CastUiAction;
@@ -3999,11 +3854,6 @@ impl eframe::App for ValorShellApp {
         let cast_active = self.state.cast_modal_open || self.state.tour.active() || (self.state.in_settings() && valor_ui::settings_page::SETTINGS_CATEGORIES.get(self.state.settings_section).is_some_and(|tab|tab.id=="permissions"))
             || self.state.cast_snapshot.scanning
             || self.state.cast_snapshot.device.is_some();
-        // When a cast is active, polling every frame cloned the whole
-        // device list + snapshot (tracks vectors included) on every egui
-        // repaint — that alone could peg a core during playback at 60fps.
-        // Throttle to ~4 Hz even when active; position updates don't need
-        // to be frame-accurate in the picker UI.
         let cast_ts_id = egui::Id::unique("valor_cast_poll_ts");
         if cast_active {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
@@ -4109,15 +3959,10 @@ impl eframe::App for ValorShellApp {
                 self.state.bump_data_revision();
             }
             if let Some(info) = info_opt {
-                // Store under the canonical key so a fetch triggered by a
-                // library card is found again from the detail page or the
-                // player, whatever shape their series key has.
                 let canon = valor_ui::shell_state::ShellState::tmdb_cache_key(&key);
                 let canon = if canon.is_empty() { key } else { canon };
                 if self.confirmed_series.get(&canon).is_some_and(|&id| id != info.tmdb_id) { continue; }
                 self.state.tmdb_series_cache.insert(canon, info);
-                // Nudge the UI so the series page swaps the offline placeholder
-                // for the fetched overview even if the user is already viewing it.
                 self.state.bump_data_revision();
             }
         }
@@ -4147,9 +3992,6 @@ impl eframe::App for ValorShellApp {
             entry.tmdb_id = Some(tmdb_id);
             entry.genres = genres;
             entry.vote_average = vote;
-            // Adopt the match into the in-memory item immediately, so
-            // tab placement (Movies vs Videos, Series grouping) is
-            // correct this frame instead of next rescan.
             let is_tv = details.media_type.eq_ignore_ascii_case("tv");
             if let Some(item) = self.items.iter_mut().find(|it| it.fingerprint == fp) {
                 if is_tv {
@@ -4268,9 +4110,6 @@ impl eframe::App for ValorShellApp {
                         participants: room.participants,
                     });
                     if stream_url.starts_with("http://") || stream_url.starts_with("https://") {
-                        // SyncPlay guests get the same Auto + resume
-                        // treatment as a normal remote open; the room
-                        // position is the media time to start at.
                         let start = room.position_secs.max(0.0);
                         let (open_path, server_started) =
                             self.valor_open_url(&PathBuf::from(stream_url), start, Some("auto"));
@@ -4395,13 +4234,6 @@ impl eframe::App for ValorShellApp {
             if tmdb_usable {
             if self.last_backfill.elapsed().as_secs() >= 45 {
                 self.last_backfill = std::time::Instant::now();
-                // Candidates: classified Movie/Series, PLUS feature-length
-                // OtherMedia with a clean title. The classifier now
-                // promotes those to Movie, but rows cached before that
-                // fix (and files under 5 MiB the scan skipped are never
-                // here) still need a pass; the resolver re-classifies
-                // and skips true clips/captures on its own via
-                // classify_media_item_with_overrides.
                 let backfill_source: &[valor_core::models::MediaItem] = if self.state.library_cache.active_items.is_empty() {
                     &self.items
                 } else {
@@ -4456,9 +4288,6 @@ impl eframe::App for ValorShellApp {
                     if self.state.tmdb_pending.contains(&card.series_key) {
                         continue;
                     }
-                    // Backoff: retry a failed fetch at most once per 60s so a
-                    // transient curl/network hiccup self-heals instead of
-                    // pinning the series to the offline placeholder forever.
                     let last_try = self
                         .state
                         .tmdb_attempted_at
@@ -4580,8 +4409,6 @@ impl eframe::App for ValorShellApp {
                     token,
                     state: PlaybackState::Playing,
                 } => {
-                    // Ignore stale Playing events emitted by the previous media while
-                    // a newly pasted/opened source is still loading.
                     if token != self.player.snapshot().read().token {
                         continue;
                     }
@@ -4645,7 +4472,6 @@ impl eframe::App for ValorShellApp {
         #[cfg(target_os = "macos")]
         let key = {
             extern "C" { fn valor_transport_key(enabled: bool) -> i32; }
-            // eframe calls ui on the AppKit main thread.
             unsafe { valor_transport_key(transport_active) }
         };
         #[cfg(windows)]
@@ -4680,7 +4506,6 @@ impl eframe::App for ValorShellApp {
                 }
             }
         }
-        // Local proxies report loopback traffic to mpv. Use upstream counters instead.
         let source = snapshot.path.as_deref().and_then(|p| p.to_str()).unwrap_or_default();
         let torrent_hash = source.strip_prefix("http://127.0.0.1:")
             .and_then(|s| s.split_once("/valor-torrent/"))
@@ -4717,7 +4542,6 @@ impl eframe::App for ValorShellApp {
                         fresh
                     }
                 };
-                // Only contiguous bytes at the reader can relieve playback pressure.
                 let disk_ahead = snapshot.range_stats
                     .filter(|stats| stats.media_bytes_per_second > 0)
                     .map_or(0.0, |stats| stats.ready_bytes as f64 / stats.media_bytes_per_second as f64);
@@ -4754,9 +4578,6 @@ impl eframe::App for ValorShellApp {
             self.lastfm.submit(track, &ctx);
         }
         self.update_playback_power(snapshot.state);
-        // Do not append remote_zip::Stream::buffered (linear byte->time estimate) into
-        // snapshot.ram_ranges: mpv's demuxer-cache-state.seekable-ranges already provides
-        // exact PTS-aligned RAM ranges for /valor-zip/ streams without VBR offset gaps.
         let peer_index = snapshot.path.as_deref().and_then(|p| p.to_str())
             .filter(|url| url.contains("/api/valor/stream/") || url.contains("/valor-zip/") || url.contains("/valor-torrent/"))
             .and_then(|url| self.state.all_remote_items.iter().position(|r| r.matches_stream(url)));
@@ -4773,8 +4594,6 @@ impl eframe::App for ValorShellApp {
         self.player_ui.auto_skip_intro = self.state.settings.auto_skip_intro;
         self.player_ui.auto_skip_outro = self.state.settings.auto_skip_outro;
         self.player_ui.trakt_connected = !self.state.settings.trakt_access_token.trim().is_empty();
-        // The stats panel is the only consumer. URL inspection and library lookups
-        // need not run at video frame rate while the panel is closed.
         if !self.player_ui.stats_open || snapshot.path.is_none() {
             self.stats_refresh = None;
             self.player_ui.stats_meta = None;
@@ -4831,8 +4650,6 @@ impl eframe::App for ValorShellApp {
             self.player_ui.trakt_synced_done = fp.as_ref().is_some_and(|key|
                 trakt.confirmed_marks.contains(key) || trakt.watched_keys.contains(key));
         }
-        // Lazily (once) pull Trakt ratings when connected + sync on, so the
-        // fallback rating source is populated without needing a re-pair.
         if self.player_ui.trakt_connected
             && self.state.settings.trakt_sync_ratings
             && self.state.trakt_ratings.is_empty()
@@ -4858,7 +4675,8 @@ impl eframe::App for ValorShellApp {
             }
         }
         let cinema_video = self.state.settings.skin_id.eq_ignore_ascii_case("netflix");
-        let corner_video = cinema_video || self.state.settings.skin_id.eq_ignore_ascii_case("vlc");
+        let vlc_player = matches!(self.state.settings.skin_id.as_str(), "vlc" | "tissuepaper");
+        let corner_video = cinema_video || vlc_player;
         let available = !self.is_pip && snapshot.state != PlaybackState::Idle;
         let reduced = self.state.settings.prefers_reduced_motion;
         let stream_reduced = stream_ui::reduced_motion(&self.state);
@@ -4869,7 +4687,6 @@ impl eframe::App for ValorShellApp {
             self.player_ui.cinema_zoom != CinemaZoom::Off, reduced);
         let fill = player_transition(&ctx, "cinema_fill",
             self.player_ui.cinema_zoom == CinemaZoom::Fill, reduced);
-        // Keep the library behind the moving picture until expansion completes.
         let mini_video_active = available && (mini_requested || mini_t > 0.);
         let in_player = snapshot.state != PlaybackState::Idle && !mini_video_active;
         #[cfg(target_os = "macos")]
@@ -4893,12 +4710,11 @@ impl eframe::App for ValorShellApp {
                     } else {
                         (24., 36.)
                     };
-                    // eframe owns the view for this UI pass on AppKit's main thread.
                     unsafe { valor_position_window_buttons(handle.ns_view.as_ptr(), x, y, in_player && !separate) };
                 }
             }
         }
-        let player_settings = in_player && self.state.in_settings() && self.state.settings.skin_id == "vlc";
+        let player_settings = in_player && self.state.in_settings() && vlc_player;
         if in_player && (!player_settings || separate) {
             if separate {
                 self.set_window_pinned(&ctx, false);
@@ -4927,10 +4743,6 @@ impl eframe::App for ValorShellApp {
             self.set_window_pinned(&ctx, pinned);
             self.hero_preview.stop();
             self.hero_autoplay = Default::default();
-            // Preload next episode/item segments when <10 min remain so
-            // "play next" is instant (server-side HLS warmed via HEAD-less
-            // GET of the playlist through the share session cache). Local
-            // files: nothing to fetch. Best-effort, once per title.
             if snapshot.duration_secs > 0.0
                 && snapshot.duration_secs - snapshot.position_secs < 600.0
                 && snapshot.position_secs > 0.0
@@ -4963,8 +4775,6 @@ impl eframe::App for ValorShellApp {
                 let now = std::time::Instant::now();
                 let entry = d.get_temp_mut_or_insert_with(wait_id, || (now, buffered_ahead));
                 if snapshot.state == PlaybackState::Buffering && is_remote {
-                    // Keep waiting while a starving remote stream is actively refilling
-                    // its 10-15s cushion or executing automatic retries.
                     if snapshot.retry_in_progress || buffered_ahead > entry.1 + 0.25 {
                         *entry = (now, buffered_ahead);
                     }
@@ -4974,8 +4784,6 @@ impl eframe::App for ValorShellApp {
                     entry.0.elapsed().as_secs() >= if is_remote { 60 } else { 35 }
                 }
             });
-            // Use the user-supplied URL, never an arbitrary Location header or
-            // the local cache proxy address. Only launch after a button click.
             let web_issue = snapshot.error_message.as_deref()
                 .filter(|code| snapshot.state == PlaybackState::Error && matches!(*code, "VAL-102" | "VAL-114" | "VAL-116"))
                 .zip(snapshot.path.as_deref().and_then(|path| path.to_str()))
@@ -5045,7 +4853,6 @@ impl eframe::App for ValorShellApp {
                     .or_else(|| peer.map(|r| r.fingerprint.clone()).filter(|fp| !fp.is_empty()))
                     .unwrap_or_else(|| path.to_string_lossy().to_string())
             });
-            // A stream can acquire its first useful name only after demuxing.
             let direct = peer.is_none() && fingerprint.as_deref().is_some_and(valor_core::network_history::is_network);
             let mut named = false;
             if direct && snapshot.state != PlaybackState::Loading {
@@ -5128,7 +4935,6 @@ impl eframe::App for ValorShellApp {
                         let name = local.as_ref()?.series.as_deref()?;
                         self.state.tmdb_series_cache.get(&valor_ui::shell_state::ShellState::tmdb_cache_key(name))
                     });
-                    // Jellyfin episode ProviderIds identify an episode, not its parent show.
                     let identity = peer.filter(|p| matches!(p.server_kind.as_str(), "valor" | "network-zip" | "network-direct") || p.episode_number.is_none());
                     let mut lookup = segments::Lookup {
                         tmdb: resolved_id.or_else(|| identity.and_then(|p|p.tmdb_id)).or_else(||local.as_ref()?.metadata.tmdb_id)
@@ -5273,8 +5079,6 @@ impl eframe::App for ValorShellApp {
                                 }
                             }
                             if sent_any {
-                                // Guard against mpv's stale default snapshot overwriting saved prefs
-                                // before the async SelectTrack / DisableSubtitles command settles.
                                 self.pending_track_restore = Some((
                                     snapshot.token,
                                     saved_audio,
@@ -5332,7 +5136,7 @@ impl eframe::App for ValorShellApp {
                 }
             }
             let zip_opening = self.zip_opening(&snapshot);
-            if self.is_pip && self.state.settings.skin_id.eq_ignore_ascii_case("vlc") {
+            if self.is_pip && vlc_player {
                 self.render_in_app_mini_video(&ctx, 1., 0., 0.);
                 return;
             }
@@ -5408,8 +5212,6 @@ impl eframe::App for ValorShellApp {
                     d.remove::<(egui::Rect, f32)>(id);
                 }
             });
-            // Pre-resolve & pre-warm the Next Episode full-bleed backdrop during playback so it
-            // is already decoded in GPU VRAM the exact instant the credits shrink animation starts.
             let next_ep_backdrop_tex = if let Some(series) = self.player_ui.series_data.as_deref() {
                 let next_ep = series.next_episode.as_ref();
                 if let Some(u) = next_ep.and_then(|e| e.thumbnail_url.as_deref()) {
@@ -5490,8 +5292,6 @@ impl eframe::App for ValorShellApp {
                     }
                     Ok(fresh)
                 });
-            // Use a single overlay under the controls. A prepared decoder
-            // already has a frame, so it doesn't need the full open animation.
             let now = std::time::Instant::now();
             let alpha = if self.opening_art.is_some() || self.state.settings_reduce_motion || snapshot.video_transition.is_some() {
                 self.video_fade_done_token = snapshot.token;
@@ -5515,8 +5315,6 @@ impl eframe::App for ValorShellApp {
                 ctx.request_repaint_after(std::time::Duration::from_millis(16));
             }
             let player = &self.player;
-            // Prefer the player core's friendly message (set with retry
-            // state); fall back to event-driven errors.
             let player_error_display = snapshot
                 .error_message
                 .clone()
@@ -5559,7 +5357,7 @@ impl eframe::App for ValorShellApp {
                 }
             };
             if self.player_ui.vlc_recording
-                && (self.state.settings.skin_id != "vlc"
+                && (!vlc_player
                     || self.player_ui.vlc_loaded_token != Some(snapshot.token))
             {
                 if let Err(error) = self.capture.stop_clip(&self.player) {
@@ -5568,7 +5366,7 @@ impl eframe::App for ValorShellApp {
                     self.player_ui.vlc_recording = false;
                 }
             }
-            if self.state.settings.skin_id == "vlc" {
+            if vlc_player {
                 use valor_ui::skins::vlc::data::{Preferences,Entry};
                 self.player_ui.vlc_preferences = Preferences::read(&self.state.settings);
                 self.player_ui.waveform_enabled = self.state.settings.vlc_waveform_seekbar;
@@ -5813,7 +5611,7 @@ impl eframe::App for ValorShellApp {
                     lib.revision=Some(rev);
                 }
             }
-            if self.state.settings.skin_id == "vlc"
+            if vlc_player
                 && (self.player_ui.vlc_loaded_token != Some(snapshot.token)
                     || snapshot.video_width > 0 && !self.player_ui.vlc_video_ready)
             {
@@ -5831,7 +5629,7 @@ impl eframe::App for ValorShellApp {
             }
 
             self.player_ui.auto_next = self.state.settings.auto_next
-                && !(self.state.settings.skin_id == "vlc" && self.state.settings.vlc_output.stop_after_each);
+                && !(vlc_player && self.state.settings.vlc_output.stop_after_each);
             self.player_ui.auto_skip_intro = self.state.settings.auto_skip_intro;
             self.player_ui.auto_skip_outro = self.state.settings.auto_skip_outro;
             self.player_ui.skip_secs = f64::from(self.state.settings.skip_secs.max(1));
@@ -5893,14 +5691,21 @@ impl eframe::App for ValorShellApp {
             if matched_remote.is_none() && (cur_path_str.starts_with("http://") || cur_path_str.starts_with("https://")) {
                 maybe_queue_remote_head(&cur_path_str, &mut self.remote_name_cache, &self.remote_name_tx);
             }
-            self.player_ui.remote_title = matched_remote
-                .map(|r| r.playback_title())
+            let library_title = snapshot.path.as_deref().filter(|path| valor_player::is_network_source(path))
+                .and_then(|_| {
+                    let key = valor_core::network_history::key(&cur_path_str);
+                    let fp = fingerprint.as_deref().unwrap_or(&key);
+                    let known = self.state.tmdb_library_details.get(fp)
+                        .or_else(|| self.state.tmdb_library_details.get(&key)).map(|item| item.name.as_str())
+                        .or_else(|| self.remote_name_cache.get(fp).and_then(Option::as_deref))
+                        .or_else(|| self.remote_name_cache.get(&key).and_then(Option::as_deref))?;
+                    network_titles::title(&cur_path_str, Some(known))
+                });
+            self.player_ui.remote_title = library_title
+                .or_else(|| matched_remote.map(|r| r.playback_title()))
                 .or_else(|| self.remote_name_cache.get(&cur_path_str).and_then(|v| v.clone()));
             if let Some(rm) = matched_remote {
                 if rm.stream_url.contains("/api/valor/stream/") {
-                    // Ladder from the server detail/items payload when
-                    // available (exact rungs below the source height);
-                    // Auto is always first and is the playback default.
                     let ladder: Vec<String> = if !rm.quality_ladder.is_empty() {
                         rm.quality_ladder.clone()
                     } else {
@@ -5912,9 +5717,6 @@ impl eframe::App for ValorShellApp {
                         v
                     };
                     let base_u = rm.stream_url.clone();
-                    // Strip any existing quality params: the switch handler
-                    // rebuilds the token via valor_open_url; these URLs are
-                    // display/navigation fallbacks.
                     let clean_base = base_u.split("&quality=").next().unwrap_or(&base_u).split("?quality=").next().unwrap_or(&base_u).to_string();
                     let sep = if clean_base.contains('?') { '&' } else { '?' };
                     self.player_ui.remote_resolutions = ladder
@@ -5928,10 +5730,6 @@ impl eframe::App for ValorShellApp {
                             }
                         })
                         .collect();
-                    // Active highlight follows what the player core is
-                    // actually delivering (snapshot token), so Auto shows
-                    // selected on open and a concrete rung after an
-                    // Auto switch lands.
                     let active_tok = snapshot.active_quality.to_ascii_lowercase();
                     if let Some(idx) = self.player_ui.remote_resolutions.iter().position(|(label, _)| {
                         let t = label.to_ascii_lowercase();
@@ -5950,8 +5748,6 @@ impl eframe::App for ValorShellApp {
                 ctx.data(|d| d.get_temp(ser_sig_id));
             if prev_ser_sig.as_ref() != Some(&ser_sig) {
                 ctx.data_mut(|d| d.insert_temp(ser_sig_id, ser_sig));
-                // Direct links live in history and archive entries can have stale server metadata.
-                // Use the same mapped inventory as the show detail page.
                 let mapped = if valor_core::network_history::is_network(&cur_path_str) {
                     self.state.library_cache.series.iter().find(|card| card.episodes.iter().any(|ep| {
                         ep.file_path == cur_path_str && self.state.tmdb_overrides.get(&ep.fingerprint)
@@ -5983,10 +5779,9 @@ impl eframe::App for ValorShellApp {
                 self.textures.get_or_request(&ctx, key, path.as_ref()).map(|tex| tex.id())
             };
             valor_ui::cast_ui::begin_player_cast(&ctx, &mut self.state);
-            // Handle remote failures once, before the skin can open a second error layer.
             let remote_error = player_error_display.as_deref()
                 .filter(|_| is_remote && snapshot.state == PlaybackState::Error);
-            if self.state.settings.skin_id == "vlc" && snapshot.path.is_some() {
+            if vlc_player && snapshot.path.is_some() {
                 file_preferences::Active::begin(&mut self.file_preferences, &self.db, &ctx,
                     &snapshot, &mut self.player_ui, player, &self.state.settings);
             } else if let Some(mut prefs) = self.file_preferences.take() {
@@ -6037,14 +5832,11 @@ impl eframe::App for ValorShellApp {
                     action.skips_delta = action.skips_delta.saturating_add(1);
                     send(cmd);
                 });
-                // Metadata lookup must not throttle playable opening packets.
                 let until_skip = if self.player_ui.skip_transition.is_some() {
                     Some(0.)
                 } else {
                     marker.map(|(distance, _)| distance)
                 };
-                // Keep the small startup/skip window until the decoder has
-                // moved off the old range, even if the UI already shows the target.
                 let ready = snapshot.duration_secs > 1.0
                     && snapshot.state != PlaybackState::Loading && !snapshot.seek_in_progress;
                 if ready {
@@ -6101,9 +5893,6 @@ impl eframe::App for ValorShellApp {
                 self.state.persist_settings();
             }
             if action.retry_playback {
-                // The player UIs already sent PlayerCommand::Retry; this
-                // just clears the terminal error card so the retry
-                // progress (Buffering) is what the user sees.
                 self.player_error = None;
             }
             if action.open_cast_picker {
@@ -6137,8 +5926,6 @@ impl eframe::App for ValorShellApp {
                         .unwrap_or(snapshot.position_secs)
                         .max(0.0);
                     let quality_owned = qlabel.to_ascii_lowercase();
-                    // Explicit popover choice always wins over the Auto
-                    // default in `valor_open_url` — including Original.
                     let quality = Some(quality_owned.as_str());
                     let (open_url, server_started) =
                         self.valor_open_url(&PathBuf::from(next_url), pos, quality);
@@ -6221,7 +6008,7 @@ impl eframe::App for ValorShellApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
                 }
             }
-            if self.state.settings.skin_id == "vlc" && self.state.settings.vlc_output.fullscreen
+            if vlc_player && self.state.settings.vlc_output.fullscreen
                 && self.state.settings.vlc_output.video && !self.is_pip && !self.player_ui.audio_only
                 && snapshot.video_width > 0 && snapshot.video_height > 0 {
                 let key = egui::Id::unique("vlc_fullscreen_started");
@@ -6254,7 +6041,7 @@ impl eframe::App for ValorShellApp {
                     self.pre_pip_inner_size =
                         ctx.input(|i| i.viewport().inner_rect.map(|r| r.size()));
                     self.is_pip = true;
-                    if self.state.settings.skin_id.eq_ignore_ascii_case("vlc") {
+                    if vlc_player {
                         self.pre_pip_position = ctx.input(|i| i.viewport().outer_rect.map(|r| r.min));
                         ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(true));
                         ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(320., 290.)));
@@ -6453,10 +6240,6 @@ impl eframe::App for ValorShellApp {
                     }
                 }
             }
-            // 33ms (~30fps) is enough for the seek bar / timecode; 16ms forced
-            // a full egui repaint + layout every frame even when nothing moved.
-            // mpv wakes the UI for each video frame. Keep a watchdog for audio-only
-            // playback, stalled streams and missed notifications.
             if matches!(snapshot.state, PlaybackState::Playing | PlaybackState::Loading | PlaybackState::Buffering) {
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
             }
@@ -6472,9 +6255,10 @@ impl eframe::App for ValorShellApp {
             }
             if let Some(pending) = self.pending_leave_confirm {
                 let cinema = self.state.settings.skin_id.eq_ignore_ascii_case("netflix");
-                if let Some(choice) = valor_ui::playback_dialog::confirm_sequential_leave(
+                if let Some(choice) = valor_ui::playback_dialog::sequential_leave(
                     &ctx,
                     cinema,
+                    vlc_player,
                     matches!(pending, PendingLeave::Close),
                 ) {
                     self.pending_leave_confirm = None;
@@ -6494,20 +6278,16 @@ impl eframe::App for ValorShellApp {
             if !separate { return; }
         }
 
-        // Ensure PiP / always-on-top / mini player are exited whenever playback returns to Idle
         if snapshot.state == PlaybackState::Idle {
             self.player_ui.mini_player = false;
         }
         if !mini_video_active && !separate {
             self.exit_pip(&ctx);
         }
-        // Keep repainting while a magnet resolves so the spinner +
-        // status text stay alive without any input.
         if self.resolving_magnet.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
         }
         if self.resolving_magnet.is_some() || torrent_playback {
-            // Refresh peer transfer counters off the UI thread.
             let poll_due = self.last_progress_poll.is_none_or(|last| {
                 last.elapsed() >= std::time::Duration::from_millis(400)
             });
@@ -6518,14 +6298,12 @@ impl eframe::App for ValorShellApp {
             }
         }
 
-        // The shell can still be resolving a remote URL before mpv starts.
         if self.opening_media.is_none() && self.player_error.as_deref().is_some_and(|e|e.starts_with("VAL-101:")) {
             if stream_ui::remote_issue(ui, stream_reduced, "VAL-101", stream_ui::Recovery::Back).is_some() {
                 self.player_error = None;
             }
             return;
         }
-        // Peer speed is useful here, but torrent completion cannot predict playback readiness.
         if self.opening_media.is_some() {
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) || (self.resolving_magnet.is_none() && self.opening_since.elapsed().as_secs() >= 35) {
                 self.opening_token=self.opening_token.wrapping_add(1);
@@ -6854,11 +6632,9 @@ impl eframe::App for ValorShellApp {
                         return result;
                     };
                     overlay_requested = true;
-                    // Overlay playback takes precedence over the home billboard.
                     hero_source.request = Some((path,request.start));
                     hero_source.seen = true;
                     let bridge=hero_source.bridge.clone();
-                    // Pump the renderer during loading too. It preserves the artwork until a frame is ready.
                     request.painter.set(request.slot,video_surface(request.rect,hero_source.error.clone(),None,10.,SurfaceFit::Original,None,
                         move |fbo,w,h,_|bridge.render_frame(fbo,w,h)));
                 }
@@ -6981,7 +6757,6 @@ impl eframe::App for ValorShellApp {
                             return;
                         }
                         if self.player_ui.bookmark_fingerprint.as_ref().is_some_and(|fp| picker.files.contains(fp)) {
-                            // Discard in-flight results for the previous identity, even on an immediate replay.
                             (self.bookmark_sync_tx, self.bookmark_sync_rx) = mpsc::channel();
                             self.player_ui.bookmark_fingerprint = None;
                             self.player_ui.bookmarks.clear();
@@ -7054,7 +6829,6 @@ impl eframe::App for ValorShellApp {
                 self.matcher = Some(picker);
             }
         }
-        // The player and opening screens return before this shell-only point.
         let action = self.network.detail_action.take().unwrap_or(action);
         let action = if action == ShellAction::None && snapshot.state == PlaybackState::Idle
             && self.opening_media.is_none() && self.matcher.is_none() && self.pending_remove.is_none() && self.file_op.is_none()
@@ -7252,7 +7026,6 @@ impl ValorShellApp {
                     {
                         unsafe extern "C" { fn valor_disc_open(path: *const std::ffi::c_char, system: bool) -> i32; }
                         let result = std::ffi::CString::new(target.as_bytes()).map_or(1, |path| {
-                            // The native controller copies the path synchronously on the AppKit thread.
                             unsafe { valor_disc_open(path.as_ptr(), self.state.settings.vlc_defaults.system_disc_menu) }
                         });
                         if result == 0 {
@@ -7397,8 +7170,6 @@ impl ValorShellApp {
                                 valor_ui::shell::ApiConnectionStatus::Active,
                             );
                             self.state.persist_settings();
-                            // Pull the user's Trakt ratings in the background —
-                            // they're the fallback when TMDB has no vote.
                             if self.state.settings.trakt_sync_ratings {
                                 let tx = self.trakt_tx.clone();
                                 std::thread::Builder::new()
@@ -7430,7 +7201,6 @@ impl ValorShellApp {
                         return;
                     }
                 }
-                // The picker requests a checkpoint only when it actually opens.
                 if self.maybe_open_source_picker(&path, 0., false) {
                     return;
                 }
@@ -7487,8 +7257,6 @@ impl ValorShellApp {
                     valor_cast::classify_source(&p_str),
                     valor_cast::PlaySourceKind::Magnet | valor_cast::PlaySourceKind::TorrentFile
                 ) {
-                    // A raw magnet can describe an entire season. Only a file-specific
-                    // route can identify which episode to resume.
                     self.open_torrent_source(&p_str);
                     return;
                 }
@@ -7923,8 +7691,6 @@ impl ValorShellApp {
                                 })
                                 .map(|i| PathBuf::from(&i.file_path))
                                 .or_else(|| {
-                                    // A later scan may have assigned a content fingerprint
-                                    // and a new ID to a file first opened directly.
                                     if key.starts_with("item-") {
                                         let path = self.db.get_kv(&format!("playlist-path/{key}"))
                                             .map_err(|e| tracing::warn!(%e, "Could not resolve playlist path"))
@@ -8075,13 +7841,6 @@ impl ValorShellApp {
                 }
             }
             ShellAction::PlayServerStream { title, url } => {
-                // Two steps, in order:
-                // 1) File info first — find the cached remote item and
-                //    log its nerdy details (TMDB, filename, codecs,
-                //    series/episode) so the play is never blind.
-                // 2) Stream second — resolve/open the URL (for Valor
-                //    peers the server redirects /stream/… to the HLS
-                //    master.m3u8 when transcoding is on).
                 if let Some(it) = self.state.all_remote_items.iter().find(|r| {
                     r.stream_url == url
                         || (!title.is_empty() && r.title == title && r.stream_url.contains(&url))
@@ -8104,8 +7863,6 @@ impl ValorShellApp {
                 self.player_ui.audio_only = false;
                 self.begin_opening(if title.is_empty() { "Connecting to server…".to_string() } else { title });
                 self.playback_started_at = chrono::Utc::now();
-                // Resume position from this client's saved progress for
-                // the matched fingerprint (remote items key by fp).
                 let matched_item = self
                     .state
                     .all_remote_items
@@ -8147,8 +7904,6 @@ impl ValorShellApp {
                 }
             }
             ShellAction::RefreshSeriesTmdb(key) => {
-                // Force one fresh fetch for the open series: drop the backoff
-                // timestamp and pending flag so the scan below picks it up.
                 self.state.tmdb_attempted_at.remove(&key);
                 self.state.tmdb_pending.remove(&key);
                 self.state.bump_data_revision();
@@ -8637,7 +8392,6 @@ impl ValorShellApp {
                 let (rect, drag_resp) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
                 let hovered = ui.rect_contains_pointer(rect);
 
-                // Top-left & bottom-right resize handles (drag to shrink or enlarge freely).
                 if pip {
                     if drag_resp.drag_started() {
                         ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
@@ -8669,7 +8423,6 @@ impl ValorShellApp {
                     ctx.data_mut(|d| d.insert_temp(width_id, w));
                     resized = true;
                 } else if hovered {
-                    // Subtle Cmd/Ctrl + scroll or pinch to resize too.
                     let scroll = ctx.input(|i| {
                         if i.modifiers.command || i.modifiers.ctrl {
                             i.smooth_scroll_delta.y
@@ -8689,7 +8442,6 @@ impl ValorShellApp {
                     ctx.data_mut(|d| d.insert_temp(offset_id, offset));
                 }
 
-                // The first Area layout hides its widgets. Keep the movie visible on that pass.
                 }
                 let p = if ui.is_sizing_pass() {
                     ctx.layer_painter(ui.layer_id())
@@ -8804,8 +8556,6 @@ impl ValorShellApp {
                         }
                     }
                 } else {
-                // Vector icons painted over a separate foreground painter so they are
-                // always crisp and legible over the OpenGL video surface on every OS.
                 let fg = ctx.layer_painter(egui::LayerId::new(
                     egui::Order::Foreground,
                     egui::Id::unique("valor_in_app_mini_video_fg"),
@@ -8825,7 +8575,6 @@ impl ValorShellApp {
                         egui::Color32::WHITE,
                     );
 
-                    // Subtle diagonal resize grip in bottom-right corner.
                     let grip_stroke = egui::Stroke::new(1.5, egui::Color32::from_white_alpha(165));
                     for off in [5.0_f32, 9.5_f32] {
                         fg.line_segment(
@@ -8838,7 +8587,6 @@ impl ValorShellApp {
                     }
                 }
 
-                // Crisp vector corner controls (never depend on missing Unicode glyphs).
                 let circle_btn = |ui: &mut egui::Ui, id_s: &str, r: egui::Rect, tip: &str, draw: &dyn Fn(&egui::Painter, egui::Pos2)| -> bool {
                     let resp = ui
                         .interact(r, ui.scope_id().with(id_s), egui::Sense::click())
@@ -8920,7 +8668,6 @@ impl ValorShellApp {
                     }
                 }
 
-                // Thin red progress bar along bottom edge
                 if snapshot.duration_secs > 0.0 {
                     let frac = (snapshot.position_secs / snapshot.duration_secs).clamp(0.0, 1.0) as f32;
                     let bar = egui::Rect::from_min_max(
@@ -8947,7 +8694,6 @@ impl ValorShellApp {
                 }
                 }
                 if close_player {
-                    // handled below
                 }
                 let _ = (next_item, prev_item, seek_to, jump_queue);
             });
@@ -9062,10 +8808,6 @@ fn silent_curl() -> std::process::Command {
     std::process::Command::new("curl")
 }
 
-/// Result of a curl GET: distinguishes "service rejected the key"
-/// (HTTP 4xx with a parseable error body) from "couldn't reach it"
-/// (process failure / timeout), so the Integrations checker can show
-/// red for a bad key and amber for a network problem.
 enum CurlJson {
     Ok(serde_json::Value),
     HttpError(serde_json::Value),
@@ -9107,7 +8849,6 @@ fn tmdb_get_json(token: &str, url: &str) -> Option<serde_json::Value> {
         }
     }
     if token.trim().is_empty() {
-        // Fallback to web folder backend TMDB proxy if running
         if let Some(endpoint) = url.strip_prefix("https://api.themoviedb.org/3") {
             let proxy_url = format!(
                 "https://player.streamiteasy.xyz/api/tmdb-proxy?endpoint={}",
@@ -9160,8 +8901,6 @@ fn tmdb_get_json(token: &str, url: &str) -> Option<serde_json::Value> {
     }
 }
 
-/// Tiny GET that discards the body (used to warm a server HLS session
-/// for next-episode preload). 3s cap; errors are fine (best effort).
 fn http_get_head(url: &str) -> Option<()> {
     use std::io::{Read as _, Write as _};
     let rest = url.strip_prefix("http://").or_else(|| url.strip_prefix("https://"))?;
@@ -9175,8 +8914,6 @@ fn http_get_head(url: &str) -> Option<()> {
     let _ = stream.set_nodelay(true);
     let req = format!("GET {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\nRange: bytes=0-262143\r\n\r\n");
     stream.write_all(req.as_bytes()).ok()?;
-    // Discard headers + up to 256 KiB of body (bounded, best-effort):
-    // warms DNS/TCP + server first-bytes so mpv's open is instant.
     let mut buf = [0u8; 8192];
     let mut discarded = 0usize;
     let mut header_done = false;
@@ -9251,10 +8988,6 @@ fn url_encode_query(q: &str) -> String {
     out
 }
 
-/// Pick the best TMDB search hit for `title`: exact canonical-name match
-/// first, popularity as the tie-breaker, first result as the fallback.
-/// The raw first result is often the wrong show ("The Office" US vs UK,
-/// "Dark" vs "Dark Matter", remakes), which mismatched posters/episodes.
 fn best_tmdb_search_hit<'a>(
     results: &'a [serde_json::Value],
     title: &str,
@@ -9384,8 +9117,6 @@ fn fetch_tmdb_series_info(
                         info.episode_titles
                             .insert((s_num, ep_num as u32), ep_name.to_string());
                     }
-                    // Episode descriptions come from `episode_details.overview`;
-                    // this was never populated, so every panel showed no text.
                     if let Some(ep_num) = ep.get("episode_number").and_then(|v| v.as_u64()) {
                         let detail = valor_ui::shell_state::TmdbEpisodeDetail {
                             still_path: ep["still_path"].as_str().map(str::to_owned),
@@ -9556,7 +9287,6 @@ fn fetch_web_db_and_tidb_bookmarks(
             .unwrap_or(false);
         let web_id = web_json.get("tmdbId").or_else(|| web_json.get("tmdb_id"))
             .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()));
-        // The web cache is keyed by fingerprint and can outlive a corrected match.
         let trusted = if rematched { web_id.is_some() && web_id == tmdb_id }
             else { tmdb_id.is_none() || web_id.is_none() || web_id == tmdb_id };
         tidb_synced &= trusted;
@@ -9890,17 +9620,11 @@ fn poll_trakt_device_token(device_code: &str) -> Result<(String, String, String)
     Ok((access_token.to_string(), refresh_token, username))
 }
 
-/// Fetch the connected user's own Trakt ratings, for use as a *fallback*
-/// rating source when TMDB has no `vote_average` for a title.
-/// `GET /users/{username}/ratings/{movies|shows|episodes}` — the `me` slug
-/// works too, but we have the username stored from device auth.
 fn duration_hms(secs: f64) -> String {
     let s = secs.max(0.0).round() as u64;
     format!("{}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
 }
 
-// A watched show contains individual episodes. Its title alone never
-// means that every episode of that series has been watched.
 fn ingest_watched(value: &serde_json::Value, out: &mut std::collections::HashSet<String>) {
     for entry in value.as_array().into_iter().flatten() {
         let show = entry.get("show");
@@ -10139,13 +9863,6 @@ fn parse_tmdb_details(info: &mut valor_ui::shell_state::TmdbSeriesInfo, json: &s
 }
 
 impl ValorShellApp {
-    // Cap concurrent library-wide TMDB passes. Startup, token-change,
-    // picker-accept and the periodic backfill each spawn a full pass;
-    // without a cap a slow network turned into N overlapping single-
-    // threaded curl chains hammering TMDB (429s) and starving artwork
-    // downloads — the "nothing updates for 15 minutes" freeze. Passes
-    // beyond the cap are dropped: the backfill re-runs within a minute
-    // and every result is disk-cached, so nothing is lost.
     const TMDB_MAX_CONCURRENT_PASSES: usize = 2;
 
     fn prioritize_open_movie(&mut self, ctx: &egui::Context) {
@@ -10193,7 +9910,6 @@ impl ValorShellApp {
             return;
         }
         self.tmdb_in_flight.fetch_add(1, Ordering::SeqCst);
-        // Drop fingerprints already resolved with artwork this session.
         let items: Vec<valor_core::models::MediaItem> = items
             .into_iter()
             .filter(|it| {
@@ -10213,9 +9929,6 @@ impl ValorShellApp {
         std::thread::spawn(move || {
             resolve_library_tmdb_and_recommendations(&items, &tele, &token, &tx, &recs);
             counter.fetch_sub(1, Ordering::SeqCst);
-            // Decrement-then-recheck closes the race where a pass queued
-            // behind the cap was dropped while slots were freeing — the
-            // backfill picks the remainder up on its next tick.
         });
     }
 }
@@ -10328,13 +10041,11 @@ impl TmdbPicker {
             }
         }
 
-        // Auto-search once when opened with a prefilled title.
         if !self.auto_searched && !self.query.trim().is_empty() && !token.is_empty() {
             self.auto_searched = true;
             self.trigger_search(ui.ctx(), token);
         }
 
-        // Header
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 3.;
@@ -10371,7 +10082,6 @@ impl TmdbPicker {
             });
         });
 
-        // Search scope pills: All / Movies / TV Shows (never locked to old type!)
         let mut kind_changed = false;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.;
@@ -10410,7 +10120,6 @@ impl TmdbPicker {
             self.trigger_search(ui.ctx(), token);
         }
 
-        // Search input + Search button
         let mut submit_search = false;
         ui.horizontal(|ui| {
             let input_w = (ui.available_width() - 96.).max(120.);
@@ -10467,7 +10176,6 @@ impl TmdbPicker {
             ui.label(RichText::new(&self.status).size(12.5).color(Color32::from_rgb(255, 165, 156)));
         }
 
-        // Result cards
         let height = (ui.ctx().content_rect().height() - 320.).clamp(120., 360.);
         egui::ScrollArea::vertical()
             .max_height(height)
@@ -10571,7 +10279,6 @@ impl TmdbPicker {
                 }
             });
 
-        // Footer
         ui.add_space(4.);
         let picked = self.selected.and_then(|i| self.results.get(i)).cloned();
         let needs_episode = self.single_link && picked.as_ref().is_some_and(|h| h.media_type == "tv");
@@ -10793,9 +10500,6 @@ fn resolve_library_tmdb_and_recommendations(
             MediaCategory::Series => "tv",
             MediaCategory::Movie => "movie",
             MediaCategory::OtherMedia => {
-                // Feature-length clean-title "Videos" rows are the
-                // misclassified movies from the report; give them one
-                // movie search instead of skipping enrichment forever.
                 if item.duration >= 2400.0
                     && !item.title.trim().is_empty()
                     && item.title.chars().any(|c| c.is_alphabetic())
@@ -10833,7 +10537,6 @@ fn resolve_library_tmdb_and_recommendations(
     }
 
     if FRESH_TMDB.get() { return; }
-    // Pick top-judged watched TMDB ID to fetch recommendations
     resolved_ids.sort_by(|a, b| b.3.total_cmp(&a.3));
     if let Some((_, top_id, top_kind, _)) = resolved_ids.first() {
         let rec_url = format!("https://api.themoviedb.org/3/{top_kind}/{top_id}/recommendations");
@@ -10873,12 +10576,6 @@ fn resolve_library_tmdb_and_recommendations(
 
 
 
-/// Download remote thumbnails (thumb_url) into the shared thumbnail
-/// cache dir as {fingerprint}.jpg — the same place local thumbnails
-/// live — so polled server media renders with artwork everywhere
-/// local media does, offline included. Runs on a background thread;
-/// already-cached fingerprints are skipped. Fingerprints must be a
-/// plain cache stem (no path separators) — anything else is skipped.
 fn spawn_remote_thumbnail_cache(items: &[valor_ui::shell_state::ServerMediaItem]) {
     let Some(dir) = valor_ui::media_pages::cached_thumbnail_dir().cloned() else {
         return;
@@ -10903,8 +10600,6 @@ fn spawn_remote_thumbnail_cache(items: &[valor_ui::shell_state::ServerMediaItem]
     if jobs.is_empty() {
         return;
     }
-    // Queue only changed thumbnails. One consumer coalesces incoming
-    // batches, with at most three downloads and no disk checks on the UI.
     type Pending = std::sync::Arc<std::sync::Mutex<HashMap<String, (String, ThumbnailJob)>>>;
     static QUEUE: std::sync::OnceLock<(mpsc::SyncSender<()>, Pending)> = std::sync::OnceLock::new();
     let (tx, pending) = QUEUE.get_or_init(|| {
@@ -11004,8 +10699,6 @@ fn format_connect_error(raw: &str) -> String {
     }
 }
 
-/// Normalize both versions of the Valor catalog before caching or rendering.
-/// Older hosts used Movie as a generic label even for numbered episodes.
 fn normalize_peer_kind(item: &mut valor_ui::shell_state::ServerMediaItem) {
     if item.server_kind != "valor" { return; }
     let kind = item.media_kind.as_deref().filter(|s| !s.trim().is_empty())
@@ -11046,9 +10739,6 @@ fn normalize_peer_kind(item: &mut valor_ui::shell_state::ServerMediaItem) {
     item.media_kind = Some(category.into());
 }
 
-/// Merge a Valor Share detail payload into a cached remote item.
-/// Server values win only when present/non-zero; filename-derived
-/// guesses in the catalog DTO are the fallback.
 fn apply_detail_to_remote_item(it: &mut valor_ui::shell_state::ServerMediaItem, d: &serde_json::Value) {
     if let Some(kind) = d["media_kind"].as_str().or_else(|| d["kind"].as_str()) {
         it.media_kind = Some(kind.to_owned());
@@ -11056,7 +10746,6 @@ fn apply_detail_to_remote_item(it: &mut valor_ui::shell_state::ServerMediaItem, 
         it.tmdb_rating = None;
         it.year = None;
     }
-    // Absent fields are partial updates. Explicit nulls clear stale episode data.
     if let Some(value) = d.get("series_name") { it.series_name = value.as_str().map(str::to_owned); }
     if let Some(value) = d.get("season_number") { it.season_number = value.as_u64().and_then(|n| n.try_into().ok()); }
     if let Some(value) = d.get("episode_number") { it.episode_number = value.as_u64().and_then(|n| n.try_into().ok()); }
@@ -11129,8 +10818,6 @@ fn apply_detail_to_remote_item(it: &mut valor_ui::shell_state::ServerMediaItem, 
     if !al.is_empty() { it.audio_languages = al; }
     let sl = langs("subtitle_tracks");
     if !sl.is_empty() { it.subtitle_languages = sl; }
-    // Prefer the server's Auto HLS URL as the canonical stream_url so
-    // every later open (queue, next-episode, resume) starts in Auto.
     if let Some(u) = ["hls_stream_url", "stream_url"].iter()
         .find_map(|key| d.get(*key).and_then(|v| v.as_str()).filter(|u| !u.is_empty())) {
         if u.starts_with("http://") || u.starts_with("https://") {
@@ -11143,16 +10830,11 @@ fn apply_detail_to_remote_item(it: &mut valor_ui::shell_state::ServerMediaItem, 
     }
 }
 
-/// Background detail fetch for a Valor peer item. Runs on the caller's
-/// thread (spawned by PlayServerStream); result returns via DetailReady.
-/// Uses the item's detail_path/stream_url origin + saved session token.
 fn fetch_remote_detail(
     item: &valor_ui::shell_state::ServerMediaItem,
     token: &str,
 ) -> Option<serde_json::Value> {
     let detail_path = item.detail_path.as_deref()?;
-    // stream_url is absolute (http://host:port/api/valor/stream/...);
-    // derive the origin from it so /detail hits the same peer.
     let origin_end = item.stream_url.find("/api/valor/")?;
     let url = format!("{}{}", &item.stream_url[..origin_end], detail_path);
     let mut headers: Vec<(&str, &str)> = Vec::new();
@@ -11398,8 +11080,6 @@ fn poll_valor_peer(srv: &mut valor_core::settings::MediaServerConfig, pass: &str
     }
 }
 
-/// Use the same classification and confirmed matches as the local library.
-/// No provider calls or host artwork paths belong in the peer catalog.
 fn library_match(item: &valor_core::models::MediaItem, state: &valor_ui::shell_state::ShellState)
     -> Option<crate::valor_share::LibraryMatch>
 {
@@ -11642,7 +11322,6 @@ fn connect_and_browse_server(
         });
     }
 
-    // Jellyfin / Emby
     if srv.token.trim().is_empty() {
         if srv.username.trim().is_empty() {
             return Err("Enter a Jellyfin username or API token.".to_string());
@@ -11750,7 +11429,6 @@ fn fetch_server_library_items(
                 .and_then(|arr| arr.first())
                 .and_then(|p0| p0.get("key"))
                 .and_then(|k| k.as_str());
-            // Nerdy info first (file/metadata), stream resolved after.
             let media0 = m.get("Media").and_then(|med| med.as_array()).and_then(|a| a.first());
             let part0 = media0.and_then(|med0| med0.get("Part")).and_then(|arr| arr.as_array()).and_then(|a| a.first());
             let plex_guid_tmdb = m.get("Guid").and_then(|g| g.as_array()).and_then(|arr| arr.iter().find(|g| {
@@ -11816,7 +11494,6 @@ fn fetch_server_library_items(
         return Ok(items);
     }
 
-    // Jellyfin / Emby
     let items_url = if srv.user_id.is_empty() {
         format!(
             "{base}/Items?ParentId={lib_id}&IncludeItemTypes=Movie,Episode,Video&Recursive=true&Fields=MediaSources,RunTimeTicks,ProductionYear,ProviderIds&Limit=300"
@@ -11863,7 +11540,6 @@ fn fetch_server_library_items(
             "{base}/Videos/{id}/stream?static=true&MediaSourceId={source_id}&api_key={}",
             srv.token
         );
-        // Nerdy info first (file/metadata), stream resolved above stays cached.
         let jf_src = it.get("MediaSources").and_then(|ms| ms.as_array()).and_then(|a| a.first());
         let jf_file = jf_src.and_then(|src| src.get("Path")).and_then(|v| v.as_str()).map(str::to_string);
         let jf_container = jf_src.and_then(|src| src.get("Container")).and_then(|v| v.as_str()).map(str::to_string);
@@ -11990,17 +11666,14 @@ mod tmdb_metadata_tests {
 
     #[test]
     fn canonical_resume_key_matches_different_urls_and_ignores_generic_names() {
-        // Two different filenames/releases for the same episode must produce the same canonical key.
         let key_a = ValorShellApp::format_canonical_key(None, "Show.Name", Some(1), Some(16));
         let key_b = ValorShellApp::format_canonical_key(None, "show name", Some(1), Some(16));
         assert_eq!(key_a.as_deref(), Some("title:show name:s1e16"));
         assert_eq!(key_a, key_b);
-        // When a TMDB ID is known, it takes precedence over title text across mirrors.
         let tmdb_a = ValorShellApp::format_canonical_key(Some(999), "Show Alt Title", Some(1), Some(16));
         let tmdb_b = ValorShellApp::format_canonical_key(Some(999), "Show Name", Some(1), Some(16));
         assert_eq!(tmdb_a.as_deref(), Some("tmdb:999:s1e16"));
         assert_eq!(tmdb_a, tmdb_b);
-        // Opaque hex hashes and generic stream names must never collide on resume state.
         assert!(ValorShellApp::format_canonical_key(None, "stream", None, None).is_none());
         assert!(ValorShellApp::format_canonical_key(None, "index", None, None).is_none());
         assert!(ValorShellApp::format_canonical_key(None, "3d65a1bc66d96ea694107ac2edbf047d", None, None).is_none());

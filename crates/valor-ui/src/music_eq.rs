@@ -118,7 +118,6 @@ pub fn controls(ui: &mut Ui, eq: &mut MusicEq, t: &ShellTokens) -> bool {
         );
         points.push(pos2(x, zero - *value as f32 * unit));
     }
-    // Interpolate the band handles without overshooting the selected gains.
     let mut curve = vec![points[0]];
     for pair in points.windows(2) {
         for n in 1..=18 {

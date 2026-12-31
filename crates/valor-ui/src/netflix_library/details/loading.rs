@@ -1,6 +1,5 @@
 use super::*;
 
-/// Pending remote inspection uses the same surface and dismiss target as the title.
 pub fn show_loading(ctx: &Context, reduced: bool, status: Option<&str>) -> bool {
     loading_modal(ctx, reduced, status, None, None)
 }

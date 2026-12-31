@@ -1,7 +1,6 @@
 #import <IOKit/pwr_mgt/IOPMLib.h>
 #import <Foundation/Foundation.h>
 
-// Owned by the Rust playback guard. Keep sleep policy independent.
 void *valor_begin_playback_priority(void) {
     id activity = [NSProcessInfo.processInfo beginActivityWithOptions:
         NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical

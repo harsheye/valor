@@ -535,7 +535,6 @@ fn rename_exclusive(src: &Path, dest: &Path) -> io::Result<()> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
     let from = CString::new(src.as_os_str().as_bytes())?;
     let to = CString::new(dest.as_os_str().as_bytes())?;
-    // Both nul-terminated strings remain alive throughout the syscall.
     #[cfg(target_os = "macos")]
     let result = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
     #[cfg(target_os = "linux")]
@@ -565,7 +564,6 @@ fn rename_exclusive(src: &Path, dest: &Path) -> io::Result<()> {
             .collect::<Vec<_>>()
     };
     let (src, dest) = (wide(src), wide(dest));
-    // MoveFileW fails if the destination exists.
     unsafe { MoveFileW(PCWSTR(src.as_ptr()), PCWSTR(dest.as_ptr())) }
         .map_err(|e| io::Error::from_raw_os_error(e.code().0 & 0xffff))
 }

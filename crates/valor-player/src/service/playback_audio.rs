@@ -14,7 +14,6 @@ pub(super) fn matrix_needed(settings: &AudioEffectsSettings, tracks: &[crate::Pl
 }
 
 pub(super) fn set_matrix(mpv: &Mpv, enabled: bool, token: u64) -> Result<(), String> {
-    // Passive Lt/Rt matrix: sum to center and send the difference to a mono rear channel.
     let filters = if enabled {
         vec!["pan=4.0|FL=0.707*FL|FR=0.707*FR|FC=0.5*FL+0.5*FR|BC=0.5*FL-0.5*FR".into()]
     } else { Vec::new() };
@@ -27,7 +26,6 @@ fn eq_parts(settings: &AudioEffectsSettings, bands: [f32; 10]) -> Vec<String> {
     let mut parts = crate::audio_graph::equalizer_filters_with_preamp(settings.preamp_db, [0.; 10]);
     if fx.equalizer {
         let passes = if fx.two_pass { 2 } else { 1 };
-        // Split the gain between cascaded filters instead of doubling the boost.
         let half = bands.map(|db| db.clamp(-12., 12.) / passes as f32);
         for _ in 0..passes {
             parts.extend(crate::audio_graph::equalizer_filters(half));
@@ -66,7 +64,6 @@ fn filters(settings: &AudioEffectsSettings) -> Vec<String> {
 }
 
 fn replace(mpv: &Mpv, label: &str, parts: Vec<String>, token: u64) -> Result<(), String> {
-    // A missing filter is expected on the first restore.
     let _ = mpv.command("af", &["remove", label]);
     if parts.is_empty() { return Ok(()); }
     let chain = format!("{label}:lavfi=[{}]", parts.join(","));

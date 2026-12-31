@@ -1,4 +1,3 @@
-// Mobile history is isolated from the host's personal watch history.
 use super::*;
 
 #[derive(Deserialize)]

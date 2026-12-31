@@ -51,7 +51,7 @@ fn text_w(ui: &Ui, t: &str, font: &egui::FontId) -> f32 {
 }
 
 pub(super) fn history_menu<'a>(button: &'a egui::Response) -> egui::Popup<'a> {
-    egui::Popup::menu(button).gap(7.).frame(crate::more::frame())
+    egui::Popup::menu(button).gap(7.).frame(crate::more::menu_frame(&button.ctx))
 }
 
 pub(super) fn menu_item(ui: &mut Ui, icon: &'static str, label: &str, selected: bool) -> bool {
@@ -109,8 +109,6 @@ pub fn render_history_page(
         state.history_ui.trakt.confirmed_marks.len() + state.history_ui.trakt.watched_keys.len(),
         state.tmdb_series_cache.len(),
     );
-    // Session counts stay unchanged while playback updates an existing record.
-    // Include values so returning to History never displays stale progress.
     use std::hash::{Hash, Hasher};
     let mut revision = std::collections::hash_map::DefaultHasher::new();
     state.data_revision.hash(&mut revision);
@@ -147,7 +145,6 @@ pub fn render_history_page(
     let days = activity_days(state.history_ui.range, &snapshot.day_stats, Local::now().date_naive());
     let most_watched = most_watched_in_range(&snapshot.day_groups, days);
 
-    // Counts across ALL items (unique media) for tabs
     let mut count_all: HashSet<String> = HashSet::new();
     let mut count_shows: HashSet<String> = HashSet::new();
     let mut count_movies: HashSet<String> = HashSet::new();
@@ -172,7 +169,6 @@ pub fn render_history_page(
 
     let total_w = available.width();
     let pad_x = if total_w < 760.0 { 12.0 } else { 32.0 };
-    // Width already excludes the navigation sidebar.
     let show_rail = total_w >= 1080.0 && available.height() >= 580.0;
     let rail_w = if show_rail {
         336.
@@ -181,7 +177,6 @@ pub fn render_history_page(
     };
     let rail_gap = if show_rail { 48.0 } else { 0.0 };
     let main_w = (total_w - pad_x * 2.0 - rail_w - rail_gap).max(1.0);
-    // Give the scrollbar its own gutter. Keep the header and cards aligned.
     let gutter = if show_rail { rail_gap * 0.5 } else { pad_x };
     let header = Rect::from_min_size(available.min + vec2(pad_x, 0.), vec2(main_w, available.height()));
     let x = header.left();
@@ -191,13 +186,13 @@ pub fn render_history_page(
         let ui = &mut *outer_ui;
         let p = ui.painter().clone();
         let avail = header.width();
-        p.text(
-            pos2(x, top_y + 20.0),
-            Align2::LEFT_CENTER,
-            if state.history_ui.analytics_open && !show_rail { "Activity" } else { "Watch history" },
+        let title = p.layout_no_wrap(
+            if state.history_ui.analytics_open && !show_rail { "Activity" } else { "Watch history" }.into(),
             f(if compact { 21.0 } else { 28.0 }, true),
             TEXT,
         );
+        let title_pos = pos2(x, top_y + 20.0 - title.size().y * 0.5);
+        crate::motion::paint_text_reveal(ui, title, title_pos, TEXT, 0.);
         let sync_label = if state.history_ui.trakt.syncing {
             "Syncing…"
         } else {
@@ -219,7 +214,6 @@ pub fn render_history_page(
         let sp = ui.painter();
         sp.rect_filled(sync_rect, crate::more::CONTROL_RADIUS, if sresp.hovered() { HOVER } else { CONTROL });
         sp.rect_stroke(sync_rect, crate::more::CONTROL_RADIUS, Stroke::new(1.0, BORDER), StrokeKind::Inside);
-        // refresh icon (16px, 8px icon-to-text gap)
         let ic = pos2(sync_rect.min.x + if compact { 17. } else { 20. }, sync_rect.center().y);
         crate::icons::paint_asset(sp, Rect::from_center_size(ic, vec2(19., 19.)), "arrows-clockwise", TEXT);
         if !compact {
@@ -390,7 +384,6 @@ pub fn render_history_page(
             ui.allocate_space(vec2(avail, 90.0));
         }
 
-        // ---- Toolbar ----
         let toolbar_y = ui.cursor().min.y;
         let tabs: [(MediaFilter, String); 4] = [
             (MediaFilter::All, format!("All ({})", count_all.len())),
@@ -477,7 +470,6 @@ pub fn render_history_page(
         } else {
             x + avail - fixed_controls - search_w
         };
-        // Filters button
         let filt_rect = Rect::from_min_size(pos2(rx, toolbar_y), vec2(filt_w, ctrl_h));
         let fres = ui.interact(
             filt_rect,
@@ -494,7 +486,6 @@ pub fn render_history_page(
         fp.rect(filt_rect, crate::more::CONTROL_RADIUS, if fres.hovered() { HOVER } else { CONTROL },
             Stroke::new(1., BORDER), StrokeKind::Inside);
         let filter_color = if filt_active || fres.hovered() { ACCENT_PRIMARY } else { TEXT };
-        // funnel icon (18px)
         let fc = pos2(filt_rect.min.x + 17.0, filt_rect.center().y);
         crate::icons::paint_asset(fp, Rect::from_center_size(fc, vec2(19., 19.)), "sliders", filter_color);
         fp.text(
@@ -514,7 +505,11 @@ pub fn render_history_page(
         egui::Popup::from_response(&fres)
             .open_bool(&mut open)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .frame(crate::dialog_style::panel().corner_radius(10).inner_margin(8))
+            .frame(if crate::more::netflix(ui.ctx()) {
+                crate::more::menu_frame(ui.ctx()).inner_margin(8)
+            } else {
+                crate::dialog_style::panel().corner_radius(10).inner_margin(8)
+            })
             .gap(5.)
             .show(|ui| {
                 ui.set_width(avail.min(274.).min(ui.ctx().content_rect().width()-36.));
@@ -556,7 +551,6 @@ pub fn render_history_page(
         state.history_ui.filters_open=open;
         rx += filt_w + gap8;
 
-        // Sort dropdown (context menu)
         let sort_rect = Rect::from_min_size(pos2(rx, toolbar_y), vec2(sort_w, ctrl_h));
         let sores = ui.interact(
             sort_rect,
@@ -607,7 +601,6 @@ pub fn render_history_page(
         crate::ui_helpers::slim_vscroll(ui, "history_entries_scroll", |ui| {
                 ui.set_width(main_w);
                 let avail = main_w;
-                // ---- Filter + group ----
                 let media_filter = state.history_ui.media_filter;
                 let status_filter = state.history_ui.status_filter;
                 let min_dur = state.history_ui.min_duration_secs;
@@ -622,7 +615,6 @@ pub fn render_history_page(
                         .items
                         .iter()
                         .filter(|item| {
-                            // legacy pill still honored
                             let seg_ok = match state.history_filter {
                                 crate::view_models::HistoryFilterPill::StoppedEarly => {
                                     !item.marked_done && item.progress < 0.90
@@ -662,7 +654,6 @@ pub fn render_history_page(
                         filtered.push((g, matched));
                     }
                 }
-                // Oldest sort reverses day order display
                 if state.history_ui.sort == SortKind::Oldest {
                     filtered.reverse();
                 }
@@ -719,7 +710,6 @@ pub fn render_history_page(
                     }
                     ui.allocate_space(vec2(avail, eh + 12.0));
                 } else {
-                    // Virtualized flat list
                     enum Flat<'a> {
                         Header {
                             group: &'a DayGroup,
@@ -813,13 +803,11 @@ pub fn render_history_page(
             });
     }
 
-    // ---- Export popover ----
     if state.history_ui.export_menu_open {
         if let Some(act) = render_export_popover(outer_ui, state, available, 1.0) {
             action = act;
         }
     }
-    // ---- Clear confirm popover ----
     if state.history_ui.clear_confirm_open {
         let anchor = Rect::from_min_size(
             pos2(available.min.x + pad_x + main_w - 240.0, available.min.y + 56.0),
@@ -953,7 +941,6 @@ fn render_day_header(
     let ds = group.date.format("%d %b %Y").to_string();
     p.text(pos2(x, cy), Align2::LEFT_CENTER, &ds, f(15.0, true), TEXT);
     x += text_w(ui, &ds, &f(15.0, true)) + 10.0;
-    // right meta
     let item_word = if filtered_videos == 1 { "item" } else { "items" };
     let right = format!("{filtered_videos} {item_word} · {}", format_duration_short(total_secs));
     if rect.right() - x > text_w(ui, &right, &f(12.0, false)) + 2.0 {
@@ -1138,7 +1125,6 @@ mod layout_tests {
                     render_history_page(&mut content, &mut textures, &mut state, &[], &[]);
                 },
             );
-            // Popups measure their bounds on the first pass.
             render().textures_delta.clear();
             let mut output = render();
             output.textures_delta.clear();
@@ -1202,7 +1188,6 @@ mod layout_tests {
             let mut action = ShellAction::None;
             for frame in 0..4 {
                 let mut input = egui::RawInput {
-                    // Let the 190 ms menu reveal finish across the two layout frames before pressing.
                     predicted_dt: 0.1,
                     screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 960.))),
                     ..Default::default()
@@ -1226,7 +1211,6 @@ mod layout_tests {
                         if t.galley.text() == label && (label != "Activity" || t.pos.y < 70.) {
                             point = Some(t.pos + t.galley.size() * 0.5);
                         } else if label == "Row menu" && t.galley.text().contains("Winter") {
-                            // The analytics rail repeats the title in the top titles list.
                             if point.is_none_or(|pos: egui::Pos2| t.pos.y < pos.y - 4. && t.pos.x < width * 0.55) {
                                 point = Some(t.pos + vec2(4., 4.));
                             }

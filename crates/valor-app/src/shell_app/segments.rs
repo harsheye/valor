@@ -1,4 +1,3 @@
-//! Public timestamp providers. Keep the numbering system of the source ID.
 use serde_json::Value;
 use valor_core::models::Bookmark;
 
@@ -162,7 +161,6 @@ fn merge(
         if confirmed_absent {
             continue;
         }
-        // Keep all intervals from one source. Split credits may surround a scene.
         let key = if field == "outro" { "credits" } else { field };
         let entries = v4.and_then(|v| v[key].as_array()).into_iter().flatten();
         let fallback = intro

@@ -1,5 +1,3 @@
-//! One cold run in a dedicated child process. Only read from the local
-//! playback proxy so helper traffic and cached islands cannot inflate results.
 use crate::{
     disk_cache::Session,
     remote_zip::{self, InspectedSource, Source, Stream},

@@ -7,7 +7,6 @@ fn window(frame: &eframe::Frame) -> Option<Retained<NSWindow>> {
     let _main = MainThreadMarker::new()?;
     let handle = frame.window_handle().ok()?;
     let RawWindowHandle::AppKit(appkit) = handle.as_raw() else { return None };
-    // The borrowed handle keeps eframe's NSView alive for this main-thread call.
     let view = unsafe { appkit.ns_view.cast::<NSView>().as_ref() };
     view.window()
 }

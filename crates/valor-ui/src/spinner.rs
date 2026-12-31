@@ -1,13 +1,10 @@
 use egui::{Color32, Pos2, Ui};
 use std::f32::consts::PI;
 
-/// Keep startup and in-player buffering at the same logical size on Retina displays.
 pub fn cinema_radius(viewport: egui::Rect) -> f32 {
     (viewport.size().min_elem() / 21.).clamp(26., 46.)
 }
 
-// Rotate a single antialiased mask. The clockwise leading end is rounded,
-// and the trailing stroke narrows and fades continuously around the circle.
 fn ring_mask(radius: usize) -> egui::ColorImage {
     let r = radius as f32;
     let head = (r * 0.072).max(1.5);
@@ -71,8 +68,6 @@ pub fn buffering_loader(ui: &Ui, viewport: egui::Rect, color: Color32, reduced: 
 pub fn playback_spinner(ui: &Ui, center: Pos2, radius: f32, color: Color32, reduced: bool) {
     ui.ctx().request_repaint();
     let raw = ui.input(|i| i.time);
-    // Keep buffering/loading visibly alive across all themes even when Reduce motion is on;
-    // calm slow spin instead of a frozen static frame.
     let time = if crate::playback_dialog::vlc_theme(ui.ctx()).is_some() {
         raw * if reduced { 0.65 } else { 1.25 }
     } else if reduced { raw * 0.18 } else { raw };

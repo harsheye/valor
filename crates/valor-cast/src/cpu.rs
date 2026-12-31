@@ -1,6 +1,3 @@
-//! CPU-only H.264 policy for Share, pipe streaming and casting.
-//! FFmpeg otherwise sizes the decoder, every filter graph and each x264
-//! output independently for the entire host.
 use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Copy)]
@@ -32,7 +29,6 @@ impl CpuBudget {
         }
     }
 
-    /// Only browser Auto needs a ladder. Leave room for decoding and audio.
     pub fn can_run_ladder(self, height: u32, fps: f64) -> bool {
         let needed = match height {
             0..=480 => 6,
@@ -58,7 +54,6 @@ impl CpuBudget {
         ]
     }
 
-    /// A second, lower rendition uses one thread from the same budget.
     pub fn output_args(self, height: u32, variant: Option<usize>) -> [String; 4] {
         let desired = match height {
             0..=480 => 3,

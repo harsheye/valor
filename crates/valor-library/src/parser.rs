@@ -8,17 +8,9 @@ static RE_TV: LazyLock<Regex> = LazyLock::new(|| {
 });
 static RE_EP_STANDALONE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(?:(?:episode|ep)[\s-]*|e)(\d{1,3})\b").unwrap());
-/// Bare season-only packs, e.g. `Show.S01.1080p.WEB-DL...E03.mkv` or
-/// `Show.S02.1080p...mkv`. The episode number often sits at the very end
-/// of the filename (`...Com.E01`), long after the quality tags, or is
-/// missing entirely (whole-season single file). RE_TV only matches
-/// `S01E01` packed together, so these fell through to the movie branch
-/// and every episode became a standalone "Made in Korea" movie card.
 static RE_SEASON_PACK: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\bseason\s*(\d{1,2})\b|\bs(\d{1,2})\b").unwrap()
 });
-/// Trailing episode tag searched for *after* a bare-season match, e.g.
-/// the final `E03` in `Show.S01.1080p.WEB-DL...E03.mkv`.
 static RE_TRAILING_EP: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\be(\d{1,3})\b").unwrap());
 static RE_ANIME: LazyLock<Regex> =
@@ -169,8 +161,6 @@ pub fn parse_media_filename(file_path: &str) -> ParsedFilename {
         }
     }
 
-    // A release site can be glued to the show name. Strip domain tags
-    // before normalizing dots, keeping bracketed titles such as [REC].
     let mut name = clean_without_group.as_str();
     while let Some((tag, rest)) = name.strip_prefix('[').and_then(|s| s.split_once(']')) {
         let rest = rest.trim_start_matches([' ', '.', '_', '-']);
@@ -232,14 +222,6 @@ pub fn parse_media_filename(file_path: &str) -> ParsedFilename {
         };
     }
 
-    // Bare-season packs with a separated/trailing episode tag, e.g.
-    // `Made.in.Korea.S01.1080p.DSNP.WEB-DL.DDP5.1.H.264-E01.mkv` (the
-    // `E01` survives extract_release_group as a trailing token) and
-    // `Show.S02.1080p...E03.mkv`. RE_TV needs `S01E03` packed together,
-    // so without this every episode of such a pack was parsed as a
-    // movie named after the folder-cleaned title ("Made in Korea" x8).
-    // A bare `S02`/`Season 2` with quality tags means a TV pack, never
-    // a movie — no real movie filename carries a standalone season token.
     if let Some(caps) = RE_SEASON_PACK.captures(&clean) {
         let season = caps
             .get(1)
@@ -249,11 +231,6 @@ pub fn parse_media_filename(file_path: &str) -> ParsedFilename {
             let match_start = caps.get(0).unwrap().start();
             let match_end = caps.get(0).unwrap().end();
             let raw_title = clean[..match_start].trim();
-            // Episode tag may trail the whole filename (after the
-            // quality tags) — search only after the season token so a
-            // title word can't be mistaken for one. extract_release_group
-            // usually eats a trailing `-E01`/`-4kHdHub.Com.E01` suffix,
-            // so also scan the raw stem and take its last `E##` token.
             let episode = RE_TRAILING_EP
                 .captures(&clean[match_end..])
                 .and_then(|c| c.get(1))
@@ -1151,10 +1128,6 @@ mod tests {
     }
     #[test]
     fn test_bare_season_pack_with_trailing_episode() {
-        // Screenshot regression: `Made.in.Korea.S01.1080p...Com.E01.mkv`
-        // packs carry the season bare and the episode as a trailing
-        // token after the quality tags. They used to parse as movies
-        // ("Made in Korea" x every episode in Recently Scanned).
         let cases = [
             (
                 "Made.in.Korea.S01.1080p.DSNP.WEB-DL.DDP5.1.H.264-4kHdHub.Com.E01.mkv",
@@ -1174,8 +1147,6 @@ mod tests {
                 Some(1),
                 Some(2),
             ),
-            // Whole-season single file: season known, episode unknown —
-            // still TV, never a movie.
             (
                 "Made.in.Korea.S02.1080p.DSNP.WEB-DL.mkv",
                 "Made in Korea",
@@ -1195,7 +1166,6 @@ mod tests {
             assert_eq!(parsed.season, exp_season, "season for {input}");
             assert_eq!(parsed.episode, exp_episode, "episode for {input}");
         }
-        // Movies must not be swallowed by the season-pack branch.
         for movie in [
             "Troy.2004.2160p.UHD.BluRay.x265.mkv",
             "300.Rise.of.an.Empire.2014.2160p.mkv",

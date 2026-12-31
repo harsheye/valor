@@ -77,7 +77,6 @@ struct Session {
     ctx: Context,
 }
 
-// Bound the complete handshake and header read even for a trickling peer.
 struct TimedSocket(TcpStream, Instant);
 
 impl Read for TimedSocket {
@@ -126,8 +125,6 @@ impl Session {
     }
 
     fn handle(&self, socket: TcpStream, config: Arc<rustls::ServerConfig>) -> io::Result<()> {
-        // A BSD accept can inherit the listener's nonblocking mode. The TLS
-        // worker uses bounded blocking reads throughout the handshake.
         socket.set_nonblocking(false)?;
         socket.set_read_timeout(Some(Duration::from_secs(3)))?;
         socket.set_write_timeout(Some(Duration::from_secs(3)))?;
@@ -274,7 +271,6 @@ mod tests {
             assert_eq!(host, addr.to_string());
             assert_eq!(fingerprint.len(), 64);
             assert!(previous != token);
-            // Loopback only. Feed the ephemeral credential through stdin, never argv.
             let post = |credential: &str| {
                 use std::process::{Command, Stdio};
                 let mut child = Command::new("curl").args(["-q", "--silent", "--show-error", "--insecure", "--noproxy", "*",

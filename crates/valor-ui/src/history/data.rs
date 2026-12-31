@@ -19,7 +19,6 @@ pub enum MediaKind {
     Video,
 }
 
-/// One playback session retained for analytics after same-day aggregation.
 #[derive(Debug, Clone)]
 pub struct HistorySessionRow {
     pub session_id: String,
@@ -29,10 +28,6 @@ pub struct HistorySessionRow {
     pub end_pos_secs: u32,
 }
 
-/// Watch-history entry aggregated per media fingerprint within one day.
-/// `watched_secs` is accumulated playback duration this day;
-/// `paused_at_secs` / `progress` come from the saved playback position
-/// (latest session end), never from accumulated watch time.
 #[derive(Debug, Clone)]
 pub struct HistoryItem {
     pub id: u64,
@@ -72,7 +67,6 @@ pub struct HistoryItem {
 }
 
 impl HistoryItem {
-    // Rows can outlive the library snapshot when a file is deleted externally.
     pub fn playback_unavailable(&self) -> Option<&'static str> {
         if self.fingerprint.starts_with("torrent-") {
             self.file_path.as_os_str().is_empty().then_some("Torrent")
@@ -85,9 +79,6 @@ impl HistoryItem {
         }
     }
 
-    /// Resolves the playable target for Resume/Replay, keeping in-memory
-    /// temporary stream links resumable until expiry and persisted torrent
-    /// magnets/`.torrent` links resumable across restarts.
     pub fn resolve_resume_target(
         &self,
         live_temp_links: &HashMap<String, (String, Option<i64>)>,
@@ -98,8 +89,6 @@ impl HistoryItem {
             return Ok(self.file_path.clone());
         }
         if saved_torrent_links.contains_key(&self.fingerprint) {
-            // Multiple files share a magnet. Preserve the file index until the
-            // shell has resolved the saved source into a live proxy URL.
             if let Some((hash, id)) = self.fingerprint.strip_prefix("torrent-")
                 .and_then(|s| s.rsplit_once('-'))
                 .filter(|(hash, id)| !hash.is_empty() && hash.bytes().all(|b| b.is_ascii_hexdigit())
@@ -206,7 +195,6 @@ pub fn parent_folder(path: &Path) -> PathBuf {
         .and_then(|e| e.to_str())
         .is_some_and(|ext| VIDEO_EXTENSIONS.iter().any(|v| v.eq_ignore_ascii_case(ext)));
     if is_video_file {
-        // A remote server may report Windows paths to a Unix client.
         #[cfg(unix)]
         if let Some((parent, _)) = path.to_str().filter(|s| !s.contains('/'))
             .and_then(|s| s.rsplit_once('\\'))
@@ -419,9 +407,6 @@ fn classify_kind(
     }
 }
 
-/// Legacy sessions store positions, not an elapsed-playback counter. Bound the
-/// forward position delta by elapsed time so rewinds and seeks do not become
-/// hours of watched time. This remains an estimate for paused/sped-up playback.
 fn session_watch_secs(session: &WatchSession, since: chrono::DateTime<chrono::Utc>) -> f64 {
     let forward = (session.end_pos_secs - session.start_pos_secs).max(0.0);
     let elapsed = (session.end_time - since).num_milliseconds().max(0) as f64 / 1000.0;
@@ -498,9 +483,6 @@ pub(super) fn snapshot_with_durations(
         })
         .collect();
 
-    // A progress save shares its opening timestamp with every other save
-    // in that playback. Sum only the time since the previous checkpoint, and
-    // drop the entire play if any checkpoint in it was removed.
     active_sessions.sort_by(|a,b| (&a.fingerprint, a.start_time, a.end_time)
         .cmp(&(&b.fingerprint, b.start_time, b.end_time)));
     let mut seconds = HashMap::new();
@@ -627,7 +609,6 @@ pub(super) fn snapshot_with_durations(
         let network = valor_core::network_history::is_network(&s.fingerprint)
             || s.fingerprint.starts_with("zip-")
             || s.fingerprint.starts_with("torrent-");
-        // A title alone cannot identify a deleted episode or a replacement file.
         let media = item_by_fp.get(s.fingerprint.as_str()).copied();
         let (title, episode) = parse_title_and_episode(&s.item_title, media);
         let watched = watched_time(s);

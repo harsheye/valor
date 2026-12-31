@@ -295,9 +295,11 @@ pub enum LeaveChoice {
     Leave,
 }
 
-/// Netflix-style warning shown when the user tries to leave or close a
-/// sequential-only remote stream that cannot resume from a byte-range offset.
 pub fn confirm_sequential_leave(ctx: &Context, netflix: bool, quitting: bool) -> Option<LeaveChoice> {
+    sequential_leave(ctx, netflix, false, quitting)
+}
+
+pub fn sequential_leave(ctx: &Context, netflix: bool, vlc: bool, quitting: bool) -> Option<LeaveChoice> {
     let title = "This link doesn’t support resume";
     let body = if quitting {
         "This URL streams sequentially and can’t pause or resume from the server. If you close Valor and reopen after the cache expires, it will download from the start again."
@@ -306,6 +308,24 @@ pub fn confirm_sequential_leave(ctx: &Context, netflix: bool, quitting: bool) ->
     };
     let leave_label = if quitting { "Close anyway" } else { "Leave anyway" };
     let mut choice = None;
+    if vlc {
+        let pal = crate::skins::vlc::palette_from_ctx(ctx);
+        let response = Modal::new(Id::unique("valor_sequential_leave_warn"))
+            .frame(Frame::new().fill(pal.panel).stroke(Stroke::new(1., pal.border)).corner_radius(8).inner_margin(16))
+            .show(ctx, |ui| {
+                ui.set_width((ctx.content_rect().width() - 64.).clamp(160., 360.));
+                ui.label(RichText::new(title).size(16.).strong().color(pal.text_primary));
+                ui.add_space(8.);
+                ui.label(RichText::new(body).size(13.).color(pal.text_secondary));
+                ui.add_space(12.);
+                ui.horizontal(|ui| {
+                    if ui.add(Button::new(RichText::new("Stay").color(pal.on_accent)).fill(pal.accent))
+                        .on_hover_cursor(CursorIcon::PointingHand).clicked() { choice = Some(LeaveChoice::Stay); }
+                    if ui.button(leave_label).on_hover_cursor(CursorIcon::PointingHand).clicked() { choice = Some(LeaveChoice::Leave); }
+                });
+            });
+        return choice.or_else(|| response.should_close().then_some(LeaveChoice::Stay));
+    }
     let backdrop = if netflix { Color32::from_black_alpha(232) } else { Color32::from_black_alpha(180) };
     let frame = if netflix {
         Frame::NONE

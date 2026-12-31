@@ -176,10 +176,6 @@ pub fn setting_row<R>(
         ui.clip_rect().width().max(220.0)
     };
     let inner_w = (full_w - ROW_PAD_X * 2.0).max(160.0);
-    // Stack when the right-hand control needs the full row width. The old
-    // 520px threshold let a 250px field + Paste button (or a 200px field +
-    // Connected chip) share a row with the label column, spilling past the
-    // card edge — that was the Integrations tab rendering out of bounds.
     let should_stack = stack_control || inner_w < 640.0;
 
     Frame::new()
@@ -192,8 +188,6 @@ pub fn setting_row<R>(
                     ui.set_width(inner_w);
                     render_row_text(ui, tokens, label, description, search_query, inner_w);
                     ui.add_space(12.0);
-                    // horizontal_wrapped inside the clamped width: controls
-                    // wrap onto the next line instead of overflowing.
                     ui.horizontal_wrapped(|ui| add_control(ui)).inner
                 })
                 .inner

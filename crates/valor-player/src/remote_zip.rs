@@ -77,8 +77,6 @@ pub fn is_cached_fresh(cached: &CachedCollection, retention_minutes: i32, now_ep
         && now_epoch_secs >= cached.saved_at_epoch_secs
         && (now_epoch_secs - cached.saved_at_epoch_secs) < i64::from(retention_minutes) * 60
 }
-// Some ZIP writers align the end of the file with zero padding. Only allow
-// a short zero suffix after the complete comment, never arbitrary trailing data.
 const MAX_PADDING: usize = 4096;
 
 fn directory_footer(tail: &[u8]) -> Result<usize> {
@@ -106,8 +104,6 @@ impl Archive {
             _ => self.fetch(self.len - n, n)?,
         };
         let tail_start = self.len.checked_sub(tail.len() as u64).ok_or(BAD)?;
-        // Small directories and the ZIP64 record often fit in the suffix
-        // already fetched. Avoid another round trip for each of those ranges.
         let read_directory = |offset: u64, len: u64| -> Result<std::borrow::Cow<'_, [u8]>> {
             if let Some(start) = offset.checked_sub(tail_start) {
                 let end = start.checked_add(len).filter(|&end| end <= tail.len() as u64).ok_or(BAD)?;
@@ -283,7 +279,6 @@ pub fn probe_speed(url: &str) -> Result<(u32, u32)> {
     Ok((kbps.max(1), latency_ms))
 }
 
-/// Only single-file share pages have a corresponding direct file endpoint.
 pub fn pixeldrain_file(input: &str) -> Option<String> {
     let url = url::Url::parse(input.trim()).ok()?;
     if !matches!(url.scheme(), "http" | "https")
@@ -306,7 +301,6 @@ pub fn pixeldrain_file(input: &str) -> Option<String> {
     let id = if let Some(rest) = path.strip_prefix("u/") {
         rest
     } else if path.starts_with("api/file/") {
-        // An explicit API URL already identifies the user's chosen host and query.
         return None;
     } else if is_mirror && !path.contains('/') {
         path
@@ -332,7 +326,6 @@ pub fn detect(input: String) -> Result<Source> {
     loop {
         match detect_once(&normalized) {
             Err(error @ (RANGE | CONNECTION)) => {
-                // Keep retries on the supplied origin, including signed download URLs.
                 attempt += 1;
                 if attempt >= 3 {
                     return Err(error);
@@ -376,7 +369,6 @@ fn check_probe(p: &origin::ProbeResponse) -> Result<()> {
     }
 }
 
-/// Only offer public file pages. Never forward signed query parameters.
 pub fn provider_page(input: &str) -> Option<String> {
     let u = url::Url::parse(input.trim()).ok()?;
     let (base, id) = match u.host_str()? {
@@ -395,14 +387,10 @@ pub fn provider_page(input: &str) -> Option<String> {
         .then(|| format!("{base}{id}"))
 }
 
-/// Inspect any pasted link (ZIP archive or normal direct remote media URL),
-/// seeding direct prefix bytes and extracting filename/size metadata when available.
 pub fn inspect_source(input: String) -> Result<InspectedSource> {
     inspect_with_archive_hint(input, || {})
 }
 
-/// Signal archive layout as soon as the prefix identifies a ZIP, before
-/// downloading its directory. Each paste owns its own callback.
 pub fn inspect_with_archive_hint(input: String, archive: impl Fn()) -> Result<InspectedSource> {
     inspect_events(input, archive, PreviewCancel::new(), Arc::new(|_| {}))
 }
@@ -451,8 +439,6 @@ fn inspect_direct_media(url: String, archive: &dyn Fn(), stop: PreviewCancel, se
     }
     let startup_range = "bytes=0-";
     let mut last_error = CONNECTION;
-    // Allow a cold host one more chance after quick transient failures.
-    // Don't extend a pair of slow timeouts with another full request.
     let started = std::time::Instant::now();
     for (attempt, delay) in [0u64, 250, 1000].into_iter().enumerate() {
         if attempt >= 2 && started.elapsed() >= Duration::from_secs(5) {
@@ -512,7 +498,6 @@ fn probe_is_zip(probe: &origin::ProbeResponse) -> bool {
 
 fn direct_preview(url: String, mut probe: origin::ProbeResponse, archive: &dyn Fn(), stop: &PreviewCancel) -> Result<InspectedSource> {
     if stop.is_cancelled() { return Err(CANCELLED); }
-    // A video-looking URL can still serve an archive. Reuse the prefix probe.
     if !matches!(probe.status, 200 | 206) { return Err(CONNECTION); }
     if probe_is_zip(&probe) {
         archive();
@@ -563,34 +548,27 @@ fn direct_preview(url: String, mut probe: origin::ProbeResponse, archive: &dyn F
     }))
 }
 
-/// Check whether a URL points to a ZIP archive by path, wrapper host, or query filename hints
-/// (such as S3/R2 `response-content-disposition=attachment; filename="...zip"`).
 pub fn url_hints_zip(input: &str) -> bool {
     let trimmed = input.trim();
-    // Parse with the `url` crate so percent-encoded query strings are decoded cleanly.
     let Ok(u) = url::Url::parse(trimmed) else {
         return false;
     };
     if !matches!(u.scheme(), "http" | "https") {
         return false;
     }
-    // Treat known online ZIP viewer wrappers as archive links.
     if matches!(
         u.host_str(),
         Some("onlinezipviewer.com" | "www.onlinezipviewer.com")
     ) {
         return true;
     }
-    // Check the URL path extension first (fast path for standard `.zip` URLs).
     if u.path().to_ascii_lowercase().ends_with(".zip") {
         return true;
     }
-    // Inspect query parameters for signed storage filenames (e.g. R2/S3 content-disposition).
     u.query_pairs().any(|(key, value)| {
         let k = key.to_ascii_lowercase();
         let v = value.to_ascii_lowercase();
         if k == "response-content-disposition" || k == "content-disposition" || k == "filename" {
-            // Strip quotes/whitespace around filenames inside header-like values.
             return v
                 .split([';', '='])
                 .map(|part| part.trim().trim_matches('"').trim_matches('\''))
@@ -600,7 +578,6 @@ pub fn url_hints_zip(input: &str) -> bool {
     })
 }
 
-/// Check whether a raw HTTP Content-Disposition header advertises a `.zip` filename.
 fn header_hints_zip(value: &str) -> bool {
     value
         .to_ascii_lowercase()
@@ -609,9 +586,6 @@ fn header_hints_zip(value: &str) -> bool {
         .any(|part| part.ends_with(".zip"))
 }
 
-/// Split pasted input into individual links without breaking a single signed URL
-/// that contains literal spaces inside its query string (for example,
-/// `response-content-disposition=attachment%3B filename%3D%22...zip%22`).
 pub fn split_links(input: &str) -> Vec<String> {
     let mut out = Vec::new();
     for line in input.lines() {
@@ -619,8 +593,6 @@ pub fn split_links(input: &str) -> Vec<String> {
         if trimmed.is_empty() {
             continue;
         }
-        // Only split a single line on whitespace when multiple tokens look like URLs
-        // (contain `://`) or when spaces appear before the query string.
         let parts: Vec<&str> = trimmed.split_whitespace().collect();
         let has_extra_scheme = parts.iter().skip(1).any(|p| p.contains("://"));
         let space_in_query = parts.len() > 1 && parts[0].contains('?');
@@ -633,8 +605,6 @@ pub fn split_links(input: &str) -> Vec<String> {
     out
 }
 
-/// Returns true when a URL is definitely a direct stream/playlist rather than a ZIP
-/// archive and does not require an HTTP detection probe before opening playback.
 pub fn is_direct_stream_fast_path(input: &str) -> bool {
     let trimmed = input.trim();
     if url_hints_zip(trimmed) {
@@ -652,7 +622,6 @@ pub fn is_direct_stream_fast_path(input: &str) -> bool {
 }
 
 fn detect_once(input: &str) -> Result<Source> {
-    // Use query-aware splitting so single signed URLs with spaces stay intact.
     let links = split_links(input);
     if links.len() <= 1 {
         let single_input = links.into_iter().next().unwrap_or_else(|| input.to_owned());
@@ -665,15 +634,12 @@ fn detect_once(input: &str) -> Result<Source> {
         archives: vec![],
         entries: vec![],
     };
-    // Probe all archive parts in parallel and merge in input order; cancel
-    // siblings immediately if any part fails fatally or is not a ZIP.
     let mut seen = std::collections::HashSet::new();
     let links: Vec<_> = links.into_iter().filter(|url| seen.insert(url.clone())).collect();
     let cancel = tokio_util::sync::CancellationToken::new();
     let results = {
         let queue = parking_lot::Mutex::new(links.into_iter().enumerate());
         let mut results = Vec::new();
-        // The queue must outlive every scoped worker.
         std::thread::scope(|workers| {
             let handles: Vec<_> = (0..seen.len().min(16)).map(|_| workers.spawn(|| {
                 let mut done = Vec::new();
@@ -743,8 +709,6 @@ fn served_as_media(probe: &origin::ProbeResponse) -> bool {
         })
 }
 
-// A signed link can advertise its byte length. Treat it only as a seek hint:
-// the server's Content-Range and the received body must still prove the tail.
 fn zip_tail_range(url: &url::Url, limit: u64) -> String {
     let size = url.query_pairs().find(|(name, _)| name == "bytes")
         .and_then(|(_, value)| value.parse::<u64>().ok())
@@ -780,8 +744,6 @@ fn single(input: String, stop: Option<&tokio_util::sync::CancellationToken>) -> 
         }
     }
     let path = u.path().to_ascii_lowercase();
-    // Detect ZIP archives from wrapper host, path suffix, or query filename hints
-    // (such as S3/R2 signed URLs with response-content-disposition).
     let known = wrapper || path.ends_with(".zip") || url_hints_zip(u.as_str());
     if !known
         && (!matches!(u.scheme(), "http" | "https")
@@ -793,7 +755,6 @@ fn single(input: String, stop: Option<&tokio_util::sync::CancellationToken>) -> 
         return Ok(Source::Direct(input));
     }
     let suffix = if known {
-        // Single-video ZIPs usually contain the entire directory in one small read.
         let limit = if path.strip_suffix(".zip").is_some_and(video) {
             4096
         } else {
@@ -950,8 +911,6 @@ fn list_archive(url: String, len: u64, tag: Option<String>, tail: Option<Vec<u8>
     })
 }
 const PAGE: u64 = 512 * 1024;
-// Reserve a quarter of the RAM budget for compressed-container pages.
-// Leave at least 1 MiB per direction for mpv's packet queues.
 pub(crate) fn ram_budget(config: NetworkCache) -> (usize, i32, i32) {
     let (ahead, back) = config.ram_split();
     let pages = ((ahead + back) / 8).max(2);
@@ -1028,9 +987,6 @@ impl Media {
         }
     }
 
-    // Share in-flight reads across demuxer probes, seeks and playback.
-    // Evict the page farthest from the active playhead instead of FIFO so
-    // distant probes/prefetches never punch holes near the current position.
     #[cfg(test)]
     fn page(&self, base: u64) -> Result<Page> {
         if let Some((_, page)) = self.cache.lock().iter().find(|(b, _)| *b == base) {
@@ -1071,8 +1027,6 @@ impl Media {
         let mut cache = self.cache.lock();
         if !cache.iter().any(|(b, _)| *b == base) {
             if self.prefetch.hold.lock().active() && cache.len() + reserved >= ram_budget(config).0 {
-                // Demand readers still own their page. Do not evict the old
-                // window for speculation while waiting for a decoded frame.
                 return;
             }
             self.trim_ram(&mut cache, config, focus, 1 + reserved);
@@ -1080,8 +1034,6 @@ impl Media {
         }
     }
 
-    // Distant disk writes must not displace the active RAM window. A decoder
-    // arriving mid-fetch joins the same page and can retry a failed prefetch.
     fn fetch_page(&self, base: u64, epoch: Option<u64>) -> Result<Page> {
         self.fetch_for_reader(base, epoch, None)
     }
@@ -1091,8 +1043,11 @@ impl Media {
         let demand = !speculative
             && (self.prefetch.owner.get().is_none()
                 || self.prefetch.promoted.load(Ordering::Acquire));
+        let mut retry_batch_gap = false;
         for delay in [0, 250, 750, 1500, 2500] {
-            for _ in 0..delay / 50 {
+            let wait = if retry_batch_gap && delay == 250
+                && self.meter.cooldown(std::time::Instant::now()).is_none() { 0 } else { delay };
+            for _ in 0..wait / 50 {
                 if self.prefetch.retired.load(Ordering::Acquire)
                     || reader.is_some_and(|id| self.prefetch.reader.load(Ordering::Acquire) != id)
                 {
@@ -1132,6 +1087,7 @@ impl Media {
             }
             let result = if let Some(sig) = batch {
                 sig.wait();
+                retry_batch_gap = demand;
                 page.get().ok_or(RANGE).and_then(|r| r.as_ref().map(|_| ()).map_err(|e| *e))
             } else {
                 page.get_or_init(|| {
@@ -1189,8 +1145,6 @@ impl Media {
         Err(RANGE)
     }
 
-    // Pending entries own pages. Batches keep weak references so completed
-    // pages can be evicted while the rest of a 32 MiB range is in flight.
     fn fetch_page_batch(
         self: &Arc<Self>,
         bases: &[u64],
@@ -1391,8 +1345,6 @@ impl Media {
             && !slot.as_ref().is_some_and(|n| n.matches(self))
     }
 
-    // The owner slot serializes staged reads/writes with lease transfer.
-    // Never wait for a page or an origin connection while holding it.
     fn staged_read(&self, base: u64) -> Result<Option<Vec<u8>>> {
         let Some(owner) = self.prefetch.owner.get() else {
             return Ok(None);
@@ -1487,7 +1439,6 @@ impl Media {
         if self.e.method == 0 {
             return self.archive.fetch_metered(self.start + pos, n, Some(self), request);
         }
-        // Only accept a regular sequence of byte-aligned stored DEFLATE blocks.
         let first = pos / BLOCK;
         let last = (pos + n - 1) / BLOCK;
         let from = first * (BLOCK + 5);
@@ -1576,7 +1527,6 @@ impl Stream {
         let current = self.playlist.current.try_lock()?;
         url.ends_with(&current.0).then(|| {
             let mut stats = current.1.meter.stats();
-            // Keep cumulative bytes attributed to their own episode.
             if let Some(speed) = current.1.prefetch.next.try_lock()
                 .and_then(|s| s.as_ref()?.media.as_ref().map(|m| m.meter.stats().bytes_per_second)) {
                 stats.bytes_per_second += speed;
@@ -1585,10 +1535,6 @@ impl Stream {
         })
     }
 
-    // Approximate byte-offset time spans for verified ZIP pages. Linear byte->time
-    // scaling drifts from real PTS on VBR media, so do not mix these into mpv's
-    // PTS-aligned seekbar ram_ranges. Merge contiguous byte ranges in integer math
-    // first so IEEE 754 rounding cannot introduce phantom gaps.
     pub fn buffered(&self, url: &str, duration: f64) -> Vec<(f64, f64)> {
         let Some(current) = self.playlist.current.try_lock() else {
             return vec![];
@@ -1628,9 +1574,6 @@ impl Stream {
         self.playlist.cache_changed.store(true, Ordering::Release);
     }
 
-    // Fetch around the estimated landing point, including keyframe preroll.
-    // Only the demuxer decides the actual seek offset. Use the same bounded
-    // cache and pending reads as the decoder, including in RAM-only mode.
     pub fn warm_skip(&self, url: &str, end: f64, duration: f64) {
         let Some(current) = self.playlist.current.try_lock() else { return };
         if !url.ends_with(&current.0) || !(0. < end && end < duration) { return; }
@@ -1686,8 +1629,6 @@ impl Stream {
         let low = buffered < 10. || pressure;
         media.prefetch.low.store(low, Ordering::Release);
         if low { media.prefetch.landing.lock().take(); }
-        // Only a terminal skip shortens the episode. Never warm a queue
-        // neighbor in place of a recap, intro or post-credits scene.
         let remaining = if terminal { until_skip.unwrap_or(duration - snapshot.position_secs) }
             else { duration - snapshot.position_secs };
         let candidate = (auto_next && !snapshot.shuffle
@@ -1699,17 +1640,12 @@ impl Stream {
             .and_then(|path| path.strip_prefix(url.strip_suffix(&current.0)?))
             .filter(|route| *route != current.0 && self.playlist.routes.contains_key(*route));
         let Some(mut next) = media.prefetch.next.try_lock() else { return };
-        // Once Next has been sent the UI consumes the credits marker. A
-        // final frame of the old episode must not discard the warmed entry
-        // while mpv is opening the new URL, even for unusually long credits.
         if candidate.is_none() && auto_next && !snapshot.shuffle
             && snapshot.repeat != crate::queue::RepeatMode::One
             && next.as_ref().is_some_and(|n| n.handoff.is_some_and(|t| t.elapsed() < Duration::from_secs(3)))
         {
             return;
         }
-        // mpv can drop the reported packet window at EOF. Fully resident
-        // entries no longer compete with the next episode for bandwidth.
         let can_start = ready && snapshot.state == PlaybackState::Playing
             && buffered >= 30. && !snapshot.remote_starving
             && (remaining <= 0.1
@@ -1739,8 +1675,6 @@ impl Stream {
         }
         drop(next);
         media.near_skip.store(!ready || until_skip.is_some_and(|s| s <= buffered + 20.), Ordering::Relaxed);
-        // During a seek the UI clock can still refer to the old playback window.
-        // Refill only from a live decoder read, never from that estimated clock.
         if snapshot.seek_in_progress {
             if media.prefetch.streaming.load(Ordering::Relaxed) {
                 let rate = if duration.is_finite() && duration > 1. { media.e.size as f64 / duration } else { 0. };
@@ -1754,7 +1688,7 @@ impl Stream {
         if !ready && media.prefetch.streaming.load(Ordering::Relaxed)
             && matches!(snapshot.state, PlaybackState::Loading | PlaybackState::Buffering)
         {
-            return; // Keep the bounded initial GET window until duration arrives.
+            return;
         }
         *media.prefetch.window.lock() = ready.then(|| {
             let rate = media.e.size as f64 / duration;
@@ -1780,8 +1714,6 @@ impl Stream {
         });
     }
 
-    /// Called when leaving video for the Library. Keep completed pages and
-    /// the loopback listener, but no active origin downloads.
     pub fn pause_prefetch(&self) {
         if let Some(current) = self.playlist.current.try_lock() {
             *current.1.prefetch.window.lock() = None;
@@ -1888,14 +1820,9 @@ impl Archive {
             start,
             e,
         });
-        // A validated local header plus retained pages for this exact archive
-        // already establish the layout. Each uncached read still checks every
-        // DEFLATE block. Avoid three synchronous origin probes on warm reopen.
         let verified = warm && cached_start.is_some()
             && media.archive.tag.as_deref().is_some_and(|tag| !tag.is_empty() && !tag.starts_with("W/"));
         if media.e.method == 8 && !verified {
-            // Validate independent stored-DEFLATE blocks under the same
-            // origin permit limit and cancellation token.
             let mut blocks = [0, media.e.size / 2 / BLOCK, (media.e.size - 1) / BLOCK].to_vec();
             blocks.dedup();
             std::thread::scope(|scope| {
@@ -1949,7 +1876,6 @@ impl Playlist {
         let Some((archive, entry)) = self.routes.get(&next.route).cloned() else {
             return;
         };
-        // Reserve the header first. It provides the next entry's own time scale.
         let config = *current.config.lock();
         let mut cache = current.cache.lock();
         if cache.len() >= ram_budget(config).0 {
@@ -2002,8 +1928,6 @@ impl Playlist {
                 let _ = media.prefetch.owner.set(Arc::downgrade(&owner));
                 n.media = Some(media.clone());
             }
-            // Publish before reading so an immediate switch joins this page.
-            // Speculation gets one attempt, leaving retries to the decoder.
             if let Ok(page) = media.fetch_page(0, Some(media.epoch())) {
                 let duration = opening::duration(page.get().unwrap().as_ref().unwrap());
                 if let Some(owner) = owner.upgrade() {
@@ -2113,8 +2037,6 @@ impl Collection {
             routes.insert(route, (archive, e));
         }
         let selected_media = selected.ok_or(BAD)?;
-        // Warm page 0 asynchronously right away so container header bytes overlap
-        // UI state transitions and mpv startup instead of waiting sequentially.
         if selected_media.1.disk.lock().as_ref().is_none_or(|d| !d.contains(0)) {
             let preload = selected_media.1.clone();
             let epoch = preload.epoch();
@@ -2143,16 +2065,12 @@ impl Collection {
             let mut last_retry = std::time::Instant::now();
             let mut retry: Option<thread::JoinHandle<()>> = None;
             while !stop.load(Ordering::Relaxed) {
-                // Coalesce slider edits off the UI thread. Serialize disk
-                // lease changes with episode switches.
                 if media.cache_changed.swap(false, Ordering::Acquire) {
                     let current = media.current.lock();
                     let config = *media.cache.lock();
                     current.1.update_cache(config);
                 }
                 if let Some(current) = media.current.try_lock() {
-                    // A previous stream can own the lease until the UI installs
-                    // this one. Never wait for the lease on the proxy listener.
                     if last_retry.elapsed() >= Duration::from_secs(5)
                         && retry.as_ref().is_none_or(thread::JoinHandle::is_finished)
                         && current.1.prefetch.window.lock().is_some()
@@ -2184,8 +2102,6 @@ impl Collection {
                 }
                 thread::sleep(Duration::from_millis(15));
             }
-            // The UI can drop a stream during an episode switch. Finish
-            // cancellation here even if its nonblocking cleanup missed the lock.
             let current = media.current.lock();
             current.1.retire();
             prefetch::Next::cancel(&mut current.1.prefetch.next.lock());
@@ -2257,7 +2173,6 @@ impl Playlist {
             active.archive.tag.as_deref().unwrap_or(""), PAGE, config,
         ) else { return };
 
-        // Preserve pages fetched during fallback without requesting them again.
         let focus = active.disk_focus();
         let pages = active.cache.lock().clone();
         for (base, page) in pages {
@@ -2267,7 +2182,6 @@ impl Playlist {
                 if !disk.contains(base) && !disk.write(base, bytes, focus) { return; }
             }
         }
-        // Serialize publication with route switches and settings changes.
         let current = self.current.lock();
         if stop.load(Ordering::Relaxed) || !Arc::ptr_eq(&current.1, active)
             || *active.config.lock() != config || *self.cache.lock() != config { return; }
@@ -2309,26 +2223,19 @@ impl Playlist {
         }
         if current.0 != route {
             let cache_cfg = *self.cache.lock();
-            // Release the previous episode's disk cache lease before opening the next one.
             *current.1.prefetch.window.lock() = None;
             current.1.retire();
             *current.1.prefetch.landing.lock() = None;
             let old = current.1.clone();
-            // Keep the same order as staged_read, store_staged and Next::advance:
-            // playlist current -> owner next -> owner disk. Never invert it.
             let mut slot = old.prefetch.next.lock();
             if slot.as_ref().is_some_and(|n| n.route != route) {
                 prefetch::Next::cancel(&mut slot);
             }
             let candidate = slot.take();
-            // Only an already published Media needs serialization across
-            // lease transfer. Never hold this guard across an origin open.
             let transfer = candidate
                 .as_ref()
                 .is_some_and(|n| n.media.is_some())
                 .then_some(slot);
-            // If an early Next races the local ZIP header probe, join that
-            // same open. Its initializer never acquires the owner slot.
             let warm = candidate.and_then(|n| {
                 if n.media.is_some() {
                     return n.media;
@@ -2368,7 +2275,6 @@ impl Playlist {
 }
 
 fn serve(mut socket: TcpStream, playlist: &Playlist, stop: &AtomicBool) -> std::io::Result<()> {
-    // Bound loopback buffering so a paused demuxer also slows the origin.
     let _ = socket2::SockRef::from(&socket).set_send_buffer_size(128 * 1024);
     socket.set_nonblocking(false)?;
     socket.set_read_timeout(Some(Duration::from_secs(4)))?;
@@ -2418,18 +2324,12 @@ fn serve(mut socket: TcpStream, playlist: &Playlist, stop: &AtomicBool) -> std::
     if verb == "HEAD" {
         return Ok(());
     }
-    // A tiny suffix ending at EOF is often an index probe. It must not
-    // supersede the main reader, even though its last byte is at EOF.
     let streaming_read = pos == 0 && end + 1 == size || end - pos + 1 >= PAGE;
-    // Only the newest long read owns the cursor. Short probes and standby
-    // decoders must never interrupt a playback socket.
     let reader = (streaming_read && generation.is_none()).then(|| {
         m.prefetch.reader.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
     });
     let superseded = || reader.is_some_and(|id| m.prefetch.reader.load(Ordering::Acquire) != id);
     if reader.is_some() && size >= 128 * PAGE && end - pos + 1 >= 4 * PAGE {
-        // The actual decoder offset supersedes any old time estimate. Claim
-        // the entire first batch before the reader can issue a tiny page GET.
         let rate = m.prefetch.window.lock().map_or(0., |w| w.rate);
         m.cancel_reads();
         let focus = pos / PAGE * PAGE;
@@ -2440,7 +2340,6 @@ fn serve(mut socket: TcpStream, playlist: &Playlist, stop: &AtomicBool) -> std::
         });
         m.fill();
     } else if reader.is_some() && end + 1 == size && size - pos > 4 * PAGE {
-        // MPV has requested a real stream. Do not download on preview or index probes.
         m.prefetch.window.lock().get_or_insert(prefetch::Window {
             focus: pos / PAGE * PAGE, rate: 0., until_skip: None, updated: std::time::Instant::now(),
         });
@@ -2451,12 +2350,10 @@ fn serve(mut socket: TcpStream, playlist: &Playlist, stop: &AtomicBool) -> std::
     while pos <= end && !stop.load(Ordering::Relaxed) && !m.prefetch.retired.load(Ordering::Acquire) {
         let base = pos / PAGE * PAGE;
         if superseded() { break; }
-        if streaming_read {
+        if streaming_read && (reader.is_some() || m.prefetch.promoted.load(Ordering::Acquire)) {
             m.active_pos.store(base, Ordering::Relaxed);
             m.prefetch.streaming.store(true, Ordering::Relaxed);
         }
-        // fetch_page already retries transient failures with backoff. A
-        // second loop here kept obsolete sockets retrying the same gap.
         let page = match m.fetch_for_reader(base, None, reader) {
             Err(CANCELLED) if superseded() => break,
             result => result.map_err(std::io::Error::other)?,
@@ -2481,9 +2378,6 @@ fn serve(mut socket: TcpStream, playlist: &Playlist, stop: &AtomicBool) -> std::
         if pos > end || stop.load(Ordering::Relaxed) {
             break;
         }
-        // The disk scheduler owns read-ahead once an active window is established.
-        // During initial loading (before FileLoaded) allow a 1-page head start
-        // on page 0 so page 1 pipelines while mpv reads headers.
         if generation.is_some() && !m.prefetch.promoted.load(Ordering::Acquire) { continue; }
         let disk_active = m.disk.try_lock().is_some_and(|g| g.is_some());
         if m.prefetch.window.lock().is_some() || (disk_active && (base > 0 || !streaming_read)) {
@@ -2763,7 +2657,6 @@ mod tests {
 
     fn prepared_zip_transition(outro: bool, cancel: bool) {
         use crate::{PlaybackState, PlayerCommand, PlayerService};
-        // Four seconds at 20 fps with two-second GOPs. 1.25s needs preroll.
         let fixture = include_bytes!("remote_zip/opening.mkv");
         let size = fixture.len() as u64;
         let (media, seen, stop, server) =
@@ -2808,8 +2701,6 @@ mod tests {
         let start = std::time::Instant::now();
         let (decoder, token) = loop {
             player.pump();
-            // This four-second fixture exercises decoder handoff. Supply the
-            // eligibility signal separately from the short fixture timeline.
             let mut snapshot = player.snapshot().read().clone();
             snapshot.ram_ranges = vec![(0., 40.)];
             snapshot.remote_starving = false;
@@ -3110,7 +3001,6 @@ mod tests {
                     let (a, b): (u64, u64) = (a.parse().unwrap(), b.parse().unwrap());
                     seen_conn.lock().push(a);
                     if a == 0 {
-                        // Never send headers: simulate a stalled origin until the client closes.
                         let mut buf = [0u8; 1];
                         while !stop_conn.load(Ordering::Relaxed) {
                             match s.read(&mut buf) {
@@ -3251,7 +3141,6 @@ mod tests {
                     let (a, b) = range.trim().split_once('-').unwrap();
                     let (a, b): (u64, u64) = (a.parse().unwrap(), b.parse().unwrap());
                     let len = b - a + 1;
-                    // Local ZIP header for ep3 responds immediately; page reads stall forever.
                     if len == 30 {
                         let mut body = vec![0u8; 30];
                         body[..4].copy_from_slice(&0x04034b50u32.to_le_bytes());
@@ -3431,17 +3320,13 @@ mod tests {
                 });
                 media.fill();
                 let offsets = media.disk.lock().as_ref().unwrap().offsets();
-                // Increasing the forward budget evicts pages behind the playhead.
-                // Check the requested window independently of retained history.
                 if (focus / PAGE..expected as u64).all(|i| offsets.contains(&(i * PAGE))) { break; }
                 assert!(start.elapsed() < Duration::from_secs(6), "{offsets:?}");
                 thread::sleep(Duration::from_millis(10));
             }
         };
         fill(0, None, 12);
-        // The first two connections prioritize the earliest missing pages.
         assert_eq!(&seen.lock()[..2], &[0, PAGE]);
-        // Prefetch can retain hot pages in RAM. Drop those to exercise disk reuse.
         {
             let mut hot = media.cache.lock();
             assert!(hot.iter().all(|(offset, _)| *offset < 12 * PAGE));
@@ -3603,7 +3488,6 @@ mod tests {
         };
         let stop = AtomicBool::new(false);
 
-        // 1) Short single-page range must NOT spawn any ahead prefetch.
         let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
         let paddr = proxy.local_addr().unwrap();
         let client = TcpStream::connect(paddr).unwrap();
@@ -3616,7 +3500,6 @@ mod tests {
         thread::sleep(Duration::from_millis(50));
         assert_eq!(*seen.lock(), vec![0]);
 
-        // 2) Full multi-page range starting at PAGE must fetch PAGE before 2*PAGE.
         seen.lock().clear();
         let client = TcpStream::connect(paddr).unwrap();
         let (server_sock, _) = proxy.accept().unwrap();
@@ -4060,7 +3943,6 @@ mod tests {
         *media.config.lock() = config;
         let id = Media::disk_identity(&media.archive, &media.e);
         *media.disk.lock() = crate::disk_cache::PageCache::open(&id, media.e.size, "test", PAGE, config);
-        // Simulate active playback at 2 * PAGE while linear/drifted window.focus jumps ahead to 6 * PAGE.
         media.active_pos.store(2 * PAGE, Ordering::Relaxed);
         media.prefetch.streaming.store(true, Ordering::Relaxed);
         *media.prefetch.window.lock() = Some(prefetch::Window {
@@ -4121,7 +4003,6 @@ mod tests {
             assert!(started.elapsed() < Duration::from_secs(5));
             thread::sleep(Duration::from_millis(10));
         }
-        // Every requested offset must stay contiguous within the leading window, never scattered 60s ahead.
         let max_seen = seen.lock().iter().copied().max().unwrap_or(0);
         assert!(max_seen <= 15 * PAGE, "prefetch jumped ahead instead of filling contiguously: {:?}", seen.lock());
         media.disk.lock().as_mut().unwrap().discard_on_drop();
@@ -4237,7 +4118,6 @@ mod tests {
                         let _ = write!(s, "HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                         return;
                     }
-                    // Reject suffix requests (`bytes=-N`) just like servers/CDNs that refuse negative ranges.
                     if range.starts_with('-') {
                         let _ = write!(
                             s,
@@ -4313,7 +4193,6 @@ mod tests {
                         }
                         req.push_str(&line);
                     }
-                    // Simulate 250ms per archive origin latency.
                     thread::sleep(Duration::from_millis(250));
                     let _ = write!(
                         s,
@@ -4520,7 +4399,6 @@ mod tests {
             url: url.into(),
             stop: stop.clone(),
         };
-        // Playhead is at 300s (30% of 1000s) while VBR byte position is at 5 * PAGE (50% of 10 * PAGE).
         let snap = crate::PlayerSnapshot {
             state: crate::PlaybackState::Playing,
             duration_secs: 1000.,
@@ -4564,7 +4442,6 @@ mod tests {
             assert!(started.elapsed() < Duration::from_secs(6), "timed out waiting for {target_end}: {offsets:?}");
             thread::sleep(Duration::from_millis(10));
         }
-        // Pages 0 and PAGE fetch individually, then pages 2..14 coalesce into batches instead of 12 separate GETs.
         let reqs = seen.lock().clone();
         assert!(reqs.len() <= 7, "expected coalesced multi-page requests, got {}: {reqs:?}", reqs.len());
         media.page(6 * PAGE).unwrap();

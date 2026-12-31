@@ -27,16 +27,12 @@ pub struct VideoStreamInfo {
     pub is_hdr: bool,
     pub color_trc: String,
     pub pix_fmt: String,
-    /// BT.2020 primaries = wide-gamut HDR-style source even when trc is odd.
     #[serde(default)]
     pub color_primaries: String,
-    /// Full vs limited range matters for correct black levels after conversion.
     #[serde(default)]
     pub color_range: String,
-    /// Dolby Vision profile (0 = none / not signalled).
     #[serde(default)]
     pub dolby_vision_profile: u32,
-    /// Peak mastering-display luminance in nits (0 = unknown).
     #[serde(default)]
     pub peak_nits: u32,
 }
@@ -49,7 +45,6 @@ pub struct SourceProbe {
     pub size_bytes: u64,
     pub total_bitrate_bps: u64,
     pub video: Option<VideoStreamInfo>,
-    /// Channel counts in audio stream order. Zero means unknown.
     #[serde(default)]
     pub audio_channels: Vec<u32>,
     #[serde(default)]
@@ -66,10 +61,6 @@ static PROBE_CACHE: OnceLock<Mutex<ProbeCache>> = OnceLock::new();
 static BINARY_CACHE: OnceLock<Mutex<HashMap<String, Option<PathBuf>>>> = OnceLock::new();
 
 pub fn find_binary(name: &str) -> Option<PathBuf> {
-    // Filesystem + PATH scan on every call was surprisingly hot: plan_cast_route,
-    // every subtitle fetch, every transcode start all re-stat'ed PATH dirs.
-    // Cache the resolved path for the process lifetime (binaries don't move
-    // mid-session in any way that matters here).
     let cache = BINARY_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(hit) = cache.lock().get(name) {
         return hit.clone();
@@ -122,9 +113,6 @@ fn find_binary_uncached(name: &str) -> Option<PathBuf> {
         }
     }
 
-    // macOS: Homebrew (Apple Silicon /opt/homebrew, Intel /usr/local) and
-    // the app-bundle Contents/MacOS + Resources/tools locations. Without
-    // this, a bundled .app on Apple Silicon finds no ffmpeg at all.
     #[cfg(target_os = "macos")]
     {
         for extra in [
@@ -138,7 +126,6 @@ fn find_binary_uncached(name: &str) -> Option<PathBuf> {
             }
         }
         if let Ok(cur) = std::env::current_exe() {
-            // .../Valor.app/Contents/MacOS/valor -> .../Resources/tools/<bin>
             if let Some(contents) = cur.parent().and_then(|p| p.parent()) {
                 for cand in [
                     contents.join("Resources").join("tools").join(&exe_name),
@@ -176,8 +163,6 @@ pub fn probe_media(path: &Path, fallback_duration: f64, fallback_tracks: &[CastT
 
     let cache = PROBE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let key = (path.to_path_buf(), size_bytes, mtime);
-    // A detail request and playback commonly arrive together. Share one
-    // ffprobe run for this version of the file, without blocking other files.
     let cell = {
         let mut guard = cache.lock();
         if guard.len() >= 256 && !guard.contains_key(&key) {
@@ -188,7 +173,6 @@ pub fn probe_media(path: &Path, fallback_duration: f64, fallback_tracks: &[CastT
         guard.entry(key).or_default().clone()
     };
     cell.get_or_init(|| {
-        // Serialize probes on one mount without holding the global metadata cache lock.
         static LANES: OnceLock<[Mutex<()>;32]>=OnceLock::new();
         let mut components=path.components();
         let source=components.find(|p|p.as_os_str()=="mounts" || p.as_os_str()=="Volumes")
@@ -336,9 +320,6 @@ pub(crate) fn parse_ffprobe_json(path: &Path, size_bytes: u64, json_str: &str) -
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .to_ascii_lowercase();
-                    // HDR if: PQ/HLG transfer, BT.2020 primaries at 10-bit,
-                    // or Dolby Vision side data. Catches files whose trc tag
-                    // is missing but which are clearly HDR10 masters.
                     let is_10bit = pix_fmt.contains("10le")
                         || pix_fmt.contains("10be")
                         || pix_fmt.contains("p010")
@@ -437,9 +418,6 @@ fn parse_rate(rate: &str) -> Option<f64> {
     if d > 0.0 { Some(n / d) } else { None }
 }
 
-/// Best-effort mastering-display peak from ffprobe side_data (max_luminance
-/// is in 0.0001 cd/m² units per SMPTE ST 2086). Returns 0 when unknown —
-/// callers must not treat 0 as "0 nits".
 fn parse_mastering_peak_nits(stream: &serde_json::Value) -> u32 {
     let Some(arr) = stream.get("side_data_list").and_then(|v| v.as_array()) else {
         return 0;
@@ -453,8 +431,6 @@ fn parse_mastering_peak_nits(stream: &serde_json::Value) -> u32 {
         if !t.contains("mastering") && !t.contains("content_light") {
             continue;
         }
-        // ffprobe exposes max_luminance as a string like "10000000" (×1e-4 nit)
-        // or as max_content_light_level in nit-like units; try both.
         for key in ["max_luminance", "max_content_light_level", "max_cll"] {
             if let Some(v) = sd.get(key) {
                 let raw = v
@@ -463,7 +439,6 @@ fn parse_mastering_peak_nits(stream: &serde_json::Value) -> u32 {
                     .or_else(|| v.as_f64())
                     .unwrap_or(0.0);
                 if raw > 10_000.0 {
-                    // stored ×10⁴ → nits
                     return (raw / 10_000.0).round() as u32;
                 }
                 if raw >= 50.0 {

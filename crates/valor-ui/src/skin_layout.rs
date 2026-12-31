@@ -1,4 +1,3 @@
-//! Resolve component references after merging embedded and local sheets.
 use parking_lot::RwLock;
 use serde::Deserialize;
 use std::{collections::HashMap, sync::LazyLock};
@@ -520,7 +519,6 @@ fn load(id: &str, overlay: &str) -> Layout {
 
 const MAX_BYTES: u64 = 64 * 1024;
 
-// Only fixed, built-in IDs reach the filesystem. Bundles cannot choose a path.
 fn read_override(path: &Path, builtin: &str) -> Result<Layout, String> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
@@ -537,8 +535,6 @@ fn read_override(path: &Path, builtin: &str) -> Result<Layout, String> {
     if data.len() as u64 > MAX_BYTES {
         return Err("global.json exceeds 64 KiB".into());
     }
-    // Sheet sections are flat maps. Merge their fields independently, including
-    // tokens, so a local token can change an inherited component reference.
     type Sections = HashMap<String, serde_json::Map<String, serde_json::Value>>;
     let local: Sections = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
     let mut merged: serde_json::Value = serde_json::from_str(builtin).map_err(|e| e.to_string())?;
@@ -588,7 +584,6 @@ fn refresh(root: &Path, id: &str, builtin: &str, active: &RwLock<Layout>) -> boo
     }
 }
 
-/// Called on startup and focus gain. An invalid sheet leaves its last good layout active.
 pub fn reload_skin_layouts() -> bool {
     let Some(dirs) = directories::ProjectDirs::from("com", "valor", "Valor") else {
         tracing::warn!("Cannot locate the skin configuration directory");
@@ -625,8 +620,6 @@ pub(crate) fn for_skin(id: &str) -> Layout {
     }
 }
 
-/// Returns the effective `global.json` sheet text for export (local override if present,
-/// otherwise the bundled sheet for built-in skins, or `base/global.json`).
 pub(crate) fn global_sheet_json(id: &str) -> String {
     let key = if id.eq_ignore_ascii_case("vlc") {
         Some(("vlc", CLASSIC))

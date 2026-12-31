@@ -1,5 +1,3 @@
-//! Choose work by progress of the first missing byte, including bytes already
-//! consumed by the reader. Out-of-order traffic never advances this clock.
 mod switching;
 pub(crate) use switching::{Policy, Selector};
 use std::time::{Duration, Instant};
@@ -26,8 +24,6 @@ pub fn gap_limit(first: u64, end: u64) -> u64 {
 }
 
 impl Plan {
-    // A fast helper must not keep running farther ahead of a blocked
-    // landing. Bound all outstanding work to one adjacent recovery wave.
     pub fn recovery_end(&self, first: u64, end: u64) -> u64 {
         let extra = self.workers.saturating_sub(1).min(3) as u64 * self.length.min(8 * MIB);
         end.min(first.saturating_add(MAX_REQUEST + extra))
@@ -47,7 +43,6 @@ impl Frontier {
         let elapsed = now.saturating_duration_since(at).as_secs_f64();
         if elapsed >= 1. {
             let speed = gap.saturating_sub(prev) as f64 / elapsed;
-            // A connection waiting for headers gets one hedge, not a wave of helpers.
             if speed > 0. && speed < rate * 1.5 {
                 self.slow = (self.slow + 1).min(3);
             } else if speed >= rate * 1.5 {
@@ -139,7 +134,6 @@ async fn first(req: reqwest::RequestBuilder) -> Result<Started, ()> {
     if matches!(response.status().as_u16(), 403 | 429 | 503) {
         eprintln!("origin_status={}", response.status().as_u16());
     }
-    // Return errors immediately so a throttle cannot trigger a duplicate.
     let first = if response.status().as_u16() == 206 {
         Some(response.chunk().await.map_err(|_| ())?.ok_or(())?.to_vec())
     } else {
@@ -148,8 +142,6 @@ async fn first(req: reqwest::RequestBuilder) -> Result<Started, ()> {
     Ok(Started { response, first })
 }
 
-// Both futures live inside the caller's cancellation scope. Only the winner
-// reaches the validator and cache writer. Drop the losing response immediately.
 pub async fn start<P>(
     req: reqwest::RequestBuilder,
     permit: impl FnOnce() -> Option<P>,

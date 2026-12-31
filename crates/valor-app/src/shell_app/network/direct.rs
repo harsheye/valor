@@ -1,8 +1,6 @@
 use super::*;
 use valor_ui::media_stats::MediaSourceOption;
 
-// Treat provider IDs as metadata aliases only. A CDN host, path and query
-// always stay attached to the actual URL the user selected.
 fn file_id(link: &str) -> Option<String> {
     let url = url::Url::parse(link).ok()?;
     let host = url.host_str()?;

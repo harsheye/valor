@@ -31,7 +31,6 @@ void valor_playback_badge(unsigned char state) {
     NSApp.dockTile.badgeLabel = state == 1 ? @"▶" : (state == 2 ? @"Ⅱ" : nil);
 }
 
-// Deliver one Finder selection as a single queue, including on cold launch.
 typedef void (*WindowRestored)(void);
 typedef void (*OpenDocuments)(const char *const *, size_t);
 
@@ -50,12 +49,10 @@ typedef void (*OpenDocuments)(const char *const *, size_t);
 - (void)didRestore:(NSNotification *)note {
     if (note.object != self.minimizedWindow) return;
     self.minimizedWindow = nil;
-    // Wake the logic pass so egui clears its cached minimized flag as well.
     self.restored();
 }
 
 - (void)reactivate:(NSNotification *)note {
-    // Command-Tab can activate the app without restoring its minimized window.
     NSWindow *window = self.minimizedWindow;
     if (window.miniaturized && !NSApp.keyWindow && !NSApp.modalWindow) {
         [window deminiaturize:nil];
@@ -104,7 +101,6 @@ void valor_install_documents(OpenDocuments callback, WindowRestored restored) {
 
 #import <ServiceManagement/ServiceManagement.h>
 
-// Query on launch, change registration only on an explicit preference change.
 int valor_login_item(int requested) {
     @autoreleasepool {
         if (@available(macOS 13.0, *)) {
@@ -124,8 +120,6 @@ int valor_login_item(int requested) {
     }
 }
 
-// Finder drags suppress ordinary mouse-moved events. Return content coordinates
-// in Cocoa points, measured from the top left like egui's viewport.
 bool valor_finder_position(double *x, double *y) {
     @autoreleasepool {
         for (NSWindow *window in NSApp.orderedWindows) {
@@ -141,7 +135,6 @@ bool valor_finder_position(double *x, double *y) {
     }
 }
 
-// Only handle transport keys delivered to Valor while it is active.
 static int pendingTransportKey;
 int valor_transport_key(bool enabled) {
     static id monitor;
@@ -167,8 +160,6 @@ int valor_transport_key(bool enabled) {
 }
 
 
-// The player shares the main window with the library. Only change its
-// Spaces membership while pinned, and never target a key dialog instead.
 static __weak NSWindow *playerWindow;
 static NSWindowCollectionBehavior originalBehavior;
 static NSWindowLevel originalLevel;
@@ -196,8 +187,6 @@ void valor_set_window_pinned(bool enabled) {
         behavior &= ~(NSWindowCollectionBehaviorPrimary | NSWindowCollectionBehaviorAuxiliary);
         behavior |= NSWindowCollectionBehaviorCanJoinAllApplications;
     }
-    // AppKit evaluates eligibility for other apps' full-screen Spaces when
-    // assigning the behavior. Restore the Dock and Cmd-Tab role immediately.
     BOOL restoreRegular = NSApp.activationPolicy == NSApplicationActivationPolicyRegular &&
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
     window.level = NSFloatingWindowLevel;
@@ -205,8 +194,6 @@ void valor_set_window_pinned(bool enabled) {
     if (restoreRegular) [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
 }
 
-// Keep AppKit's own buttons, tracking areas, keyboard behavior and zoom menu.
-// The full-size content view draws underneath the transparent title bar.
 void valor_position_window_buttons(void *viewPtr, double x, double y, bool hidden) {
     NSView *view = (__bridge NSView *)viewPtr;
     NSWindow *window = view.window;
@@ -229,7 +216,6 @@ void valor_position_window_buttons(void *viewPtr, double x, double y, bool hidde
     NSView *container = bar.superview;
     if (!container || !container.superview) return;
 
-    // Keep the button hit areas inside their parent when moving the row down.
     CGFloat height = 2 * y;
     NSRect frame = container.frame;
     if (fabs(frame.size.height - height) > 0.25) {

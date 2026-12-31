@@ -1,5 +1,3 @@
-//! Compare delivery policies within a single source. Never manufacture traffic
-//! to estimate available bandwidth, or treat a cache hit as network capacity.
 use std::time::{Duration, Instant};
 
 const WINDOW: Duration = Duration::from_secs(4);
@@ -70,7 +68,6 @@ impl Selector {
         } else { self.chosen.other() }
     }
 
-    /// A seek or enforced wait invalidates the comparison, not the confirmed policy.
     pub fn interrupt(&mut self) {
         self.sample = None;
         self.slow_count = 0;
@@ -105,8 +102,6 @@ impl Selector {
             self.sample = Some((now, bytes, gap));
         } else if elapsed >= WINDOW {
             self.sample = Some((now, bytes, gap));
-            // Count useful progress, bounded by actual payload. Later ranges
-            // past a hole and jumps over already-cached pages cannot inflate it.
             let speed = (bytes - prev_bytes).min(gap - prev_gap) as f64 / elapsed.as_secs_f64();
             self.record(now, speed, rate);
         }
@@ -137,8 +132,6 @@ impl Selector {
             return;
         }
 
-        // A recent four-second sustained rate on this source is evidence of
-        // headroom, not a guarantee that the current route is still fast.
         let high = self
             .capacity
             .filter(|(at, _)| now.duration_since(*at) <= Duration::from_secs(120))
@@ -159,7 +152,6 @@ impl Selector {
         self.slow_count += 1;
         self.slow_sum += speed;
         if self.slow_count == 5 {
-            // Keep a cooldown even if a seek interrupts this trial.
             self.hold_until = Some(now + HOLD);
             self.trial = Some(Trial {
                 baseline: self.slow_sum / 5.,

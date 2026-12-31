@@ -3,7 +3,6 @@ use std::collections::HashSet;
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::time::Duration;
 
-// AudioHardware.h: AudioObjectPropertyAddress, global scope, main element.
 #[repr(C)]
 struct Address {
     selector: u32,
@@ -26,8 +25,6 @@ fn read(object: u32, property: &[u8; 4], output: &mut [u32]) -> Result<usize, i3
         element: 0,
     };
     let mut bytes = std::mem::size_of_val(output) as u32;
-    // SAFETY: the selectors below return UInt32 arrays, UInt32 or pid_t (32 bits).
-    // Core Audio receives the exact writable capacity and retains no pointers.
     let status = unsafe {
         AudioObjectGetPropertyData(object, &address, 0, std::ptr::null(), &mut bytes,
             output.as_mut_ptr().cast())
@@ -43,8 +40,6 @@ fn outputs() -> Result<HashSet<u32>, i32> {
     let mut active = HashSet::new();
     for &object in &objects[..count] {
         let mut value = [0];
-        // A process can disappear during enumeration. Discard incomplete
-        // samples so a transient lookup failure cannot create a false start.
         if read(object, b"piro", &mut value)? != 1 { return Err(-1); }
         if value[0] == 0 { continue; }
         if read(object, b"ppid", &mut value)? != 1 { return Err(-1); }
@@ -84,7 +79,6 @@ impl Monitor {
             return target.is_some() && self.pending.swap(false, Ordering::Acquire);
         }
         self.target = target;
-        // Replacing the signal retires the old worker and any late pause.
         self.pending = Arc::default();
         let Some(token) = target else { return false };
         let signal = Arc::downgrade(&self.pending);

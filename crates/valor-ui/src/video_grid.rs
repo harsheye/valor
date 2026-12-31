@@ -40,8 +40,6 @@ fn pc_grid(width: f32) -> (usize, f32, f32) {
     (cols, cell, cell * 9. / 16.)
 }
 
-// Choose the row break closest to the preferred height. The final row
-// stays left-aligned instead of stretching a lone clip across the page.
 fn row(aspects: &[f32], width: f32, target: f32, gap: f32) -> (usize, f32) {
     let mut sum = 0.;
     let mut height = target;

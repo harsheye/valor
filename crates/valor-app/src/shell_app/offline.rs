@@ -1,5 +1,3 @@
-//! One sequential, resumable original-file download. Credentials live only
-//! in the current request. Never append unless the server proves continuity.
 use ring::digest::{Context, SHA256};
 use std::{
     fs::{File, OpenOptions},
@@ -106,8 +104,6 @@ pub(crate) fn transfer(
         .spawn()?;
     let mut input = child.stdin.take().unwrap();
     let mut body = BufReader::new(child.stdout.take().unwrap());
-    // A remote disk can spend minutes hashing a large file before sending headers.
-    // Interrupt the pipe read on pause, including during that initial wait.
     std::thread::scope(|scope| {
         let (done, rx) = std::sync::mpsc::channel();
         scope.spawn(move || {
@@ -203,8 +199,6 @@ pub(crate) fn transfer(
                     ));
                 }
                 if draining() {
-                    // Release the network connection while buffering, then reauthorize
-                    // and validate the saved prefix before reading any further.
                     return Err(io::Error::from(io::ErrorKind::WouldBlock));
                 }
                 let n = body.read(&mut buf)?;
@@ -217,7 +211,6 @@ pub(crate) fn transfer(
             }
             file.sync_all()?;
             drop(file);
-            // Verify exactly the bytes staged at the destination in one pass.
             let mut output = tempfile::Builder::new()
                 .suffix(".part")
                 .tempfile_in(dest.parent().ok_or_else(|| invalid("Choose a folder"))?)?;
@@ -642,7 +635,6 @@ mod media_download_tests {
                 assert_eq!(request(&mut probe),Some((0,0)));
                 write!(probe,"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/{total}\r\nContent-Length: 1\r\nConnection: close\r\n\r\n\0").unwrap();
                 drop(probe);
-                // Hold all four requests until they are concurrently in flight.
                 let mut pending = Vec::new();
                 for _ in 0..4 {
                     let mut s=accept(&listener);

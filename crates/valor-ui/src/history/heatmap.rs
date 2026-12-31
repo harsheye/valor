@@ -1,12 +1,3 @@
-// Analytics rail for the History page.
-//
-// Layout (Phase 3 target):
-//   - One continuous top surface: Activity heatmap, a subtle separator, then
-//     the Watch time section with its smooth area chart.
-//   - Most watched card (3 visible rows, 62x36 thumbs, relative bars).
-//   - History tools card (icon tiles, separators, chevrons).
-// All values are computed from `day_stats` / `most_watched` — nothing is
-// hardcoded to the reference screenshot's example numbers.
 use crate::history::data::{format_duration_short, HistoryDayStat, MostWatchedItem};
 use crate::history::row::{HOVER, MUTED, TEXT};
 use crate::texture_cache::LruTextureCache;
@@ -22,7 +13,6 @@ pub const HEAT_MEDIUM: Color32 = Color32::from_rgb(0x78, 0x23, 0x2E);
 pub const HEAT_HIGH: Color32 = Color32::from_rgb(0xB7, 0x23, 0x36);
 pub const HEAT_MAX: Color32 = Color32::from_rgb(0xFF, 0x30, 0x45);
 
-// Phase 3 analytics-local palette (scoped to this rail; shared row tokens untouched).
 const AN_CARD: Color32 = Color32::from_rgb(0x14, 0x14, 0x16);
 const AN_BORDER: Color32 = Color32::from_rgb(0x27, 0x27, 0x2B);
 const AN_SEP: Color32 = Color32::from_rgba_premultiplied(18,18,18,18);
@@ -58,7 +48,6 @@ impl RangeKind {
             RangeKind::Days30 => 30,
             RangeKind::Days90 => 90,
             RangeKind::Year => 365,
-            // Practical cap for the "all time" window (~10 years of daily buckets).
             RangeKind::AllTime => 3650,
         }
     }
@@ -180,7 +169,6 @@ fn paint_tooltip(ui: &mut Ui, tip: &HoverTip, bounds: Rect) {
     }
 }
 
-/// One period selector controls the full Activity view.
 fn range_dropdown(ui: &mut Ui, rect: Rect, current: RangeKind) -> Option<RangeKind> {
     let resp = ui.allocate_rect(rect, Sense::click());
     let options: Vec<_> = RangeKind::all().into_iter().map(|opt| (opt.label(), opt)).collect();
@@ -189,8 +177,6 @@ fn range_dropdown(ui: &mut Ui, rect: Rect, current: RangeKind) -> Option<RangeKi
 }
 
 
-/// Number of days to render in the heatmap for `range`, bounded by the
-/// actual data span so All Time never invents empty years of cells.
 pub(super) fn activity_days(range: RangeKind, stats: &HashMap<NaiveDate, HistoryDayStat>, today: NaiveDate) -> i64 {
     if range == RangeKind::AllTime {
         stats.keys().min().map_or(1, |first| (today - *first).num_days() + 1).max(1)
@@ -218,9 +204,6 @@ pub fn rail_card_height(range: RangeKind, most_count: usize, has_trakt: bool) ->
         + tools_height(has_trakt)
 }
 
-/// Content-driven Activity height. Standard calendar ranges share one
-/// compact height (heading + 7 rows + date labels);
-/// Last 7 days uses a dedicated horizontal strip and is shorter.
 pub fn heatmap_height(range: RangeKind) -> f32 {
     match range {
         RangeKind::Days7 => 188.0,
@@ -228,7 +211,6 @@ pub fn heatmap_height(range: RangeKind) -> f32 {
     }
 }
 
-/// Watch time section: heading + value + comparison + 84px chart.
 pub fn chart_height() -> f32 {
     178.0
 }
@@ -238,16 +220,13 @@ pub fn most_height(count: usize) -> f32 {
     if visible == 0 {
         return 72.0;
     }
-    // header (36) + rows (44h 16:9 thumbs, 8 gap) + bottom pad (12)
     36.0 + visible as f32 * 44.0 + (visible - 1) as f32 * 8.0 + 12.0
 }
 
 pub fn tools_height(_has_trakt: bool) -> f32 {
-    // header (34) + 3 rows (52 pitch) + bottom pad (12)
     34.0 + 3.0 * 52.0 + 12.0
 }
 
-/// Columns cover whole Monday-aligned weeks. Short ranges use a single row.
 #[derive(Debug, Clone, Copy)]
 pub struct HeatPlan {
     pub cols: usize,
@@ -336,9 +315,6 @@ pub fn render_analytics_panel(
     let end = today;
     let start = today - Duration::days(days - 1);
 
-    // =====================================================================
-    // Shared top surface: Activity + separator + Watch time
-    // =====================================================================
     let hm_h = activity_height(days);
     let wt_h = chart_height();
     let top_h = hm_h + wt_h;
@@ -346,7 +322,6 @@ pub fn render_analytics_panel(
     card_frame(ui, top_rect);
     let p = ui.painter().clone();
 
-    // ----- Activity -----
     p.text(
         pos2(inner_x, top_rect.min.y + 20.0),
         Align2::LEFT_CENTER,
@@ -431,7 +406,6 @@ pub fn render_analytics_panel(
         if single && resp.clicked() { outcome = RailOutcome::ToggleDay(day); }
     }
 
-    // ----- Separator between Activity and Watch time -----
     let wt_top = top_rect.min.y + hm_h;
     let wt_rect = Rect::from_min_size(pos2(top_rect.min.x, wt_top), vec2(top_rect.width(), wt_h));
     p.line_segment(
@@ -439,7 +413,6 @@ pub fn render_analytics_panel(
         Stroke::new(1.0, AN_SEP),
     );
 
-    // ----- Watch time -----
     p.text(
         pos2(inner_x, wt_top + 20.0),
         Align2::LEFT_CENTER,
@@ -484,9 +457,6 @@ pub fn render_analytics_panel(
         );
     }
 
-    // Chart points: daily, or weekly buckets for very long ranges so "All
-    // time" stays renderable. Values are accumulated watch seconds (already
-    // seek/replay-safe in the snapshot builder) — never playback position.
     let chart_w = (inner_r - inner_x).max(1.0);
     let target_points = (chart_w / 5.0).ceil().max(7.0) as i64;
     let bucket: i64 = if days <= target_points { 1 } else { ((days + target_points - 1) / target_points).max(1) };
@@ -525,8 +495,6 @@ pub fn render_analytics_panel(
     let sampled = monotone_samples(&values, x_of);
     let line_pts: Vec<egui::Pos2> = sampled.iter().map(|s| pos2(s.x, y_of(s.y))).collect();
 
-    // Gradient area fill following the curve (3-row strips: strong under the
-    // curve, fainter mid-way, ~transparent at the baseline).
     if line_pts.len() >= 2 {
         let mut mesh = egui::epaint::Mesh::default();
         let top_c = Color32::from_rgba_unmultiplied(0xFF, 0x30, 0x45, 84);
@@ -560,7 +528,6 @@ pub fn render_analytics_panel(
     }
     if let Some(tip) = tip { paint_tooltip(ui, &tip, top_rect); }
 
-    // Hover: nearest data point, subtle guide + dot + compact tooltip.
     let chart_rect = Rect::from_min_max(pos2(inner_x, chart_top), pos2(inner_r, chart_bot));
     if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
         if chart_rect.contains(pos) && n >= 1 {
@@ -591,9 +558,6 @@ pub fn render_analytics_panel(
         }
     }
 
-    // =====================================================================
-    // Most watched
-    // =====================================================================
     let mw_h = most_height(most_watched.len());
     let mw_rect = Rect::from_min_size(
         pos2(rect.min.x, top_rect.max.y + 10.0),
@@ -617,10 +581,6 @@ pub fn render_analytics_panel(
             MUTED,
         );
     } else {
-        // Relative metric: each item's accumulated watch time normalised
-        // against the top item in the selected period (not a completion %).
-        // Zero-watch items cannot appear here (filtered upstream), and a zero
-        // ratio draws no fill — no artificial minimum.
         let max_w = most_watched.iter().map(|m| m.watched_secs).max().unwrap_or(1).max(1) as f32;
         let mut ry = mw_rect.min.y + 36.0;
         for m in most_watched.iter().take(3) {
@@ -643,7 +603,6 @@ pub fn render_analytics_panel(
             let title_disp = ellipsize(ui, &m.title, &title_f, title_max);
             p.text(pos2(tx, ry + 10.0), Align2::LEFT_CENTER, title_disp, title_f, TEXT);
             p.text(pos2(inner_r, ry + 10.0), Align2::RIGHT_CENTER, &dur, dur_f, MUTED);
-            // Relative progress indicator directly beneath title/duration.
             let bw = (inner_r - tx).max(20.0);
             let bar_rect = Rect::from_min_size(pos2(tx, ry + 27.0), vec2(bw, 5.0));
             p.rect_filled(bar_rect, r(2.5), AN_TRACK);
@@ -660,9 +619,6 @@ pub fn render_analytics_panel(
         }
     }
 
-    // =====================================================================
-    // History tools
-    // =====================================================================
     let th_h = tools_height(trakt_connected);
     let th_rect = Rect::from_min_size(
         pos2(rect.min.x, mw_rect.max.y + 10.0),
@@ -748,16 +704,12 @@ fn paint_small_thumb(ui: &mut Ui, textures: &mut LruTextureCache, rect: Rect, m:
         m.backdrop_path.as_ref().or(m.poster_path.as_ref())) {
         crate::design_tokens::paint_cover_image(ui, &h, rect, r(5.));
     } else {
-        // Dark neutral fallback — never a bright placeholder.
         p.rect_filled(rect, r(5.0), Color32::from_rgb(0x1E, 0x1E, 0x22));
         p.rect_stroke(rect, r(5.0), Stroke::new(1.0, AN_BORDER), StrokeKind::Inside);
         crate::icons::paint_asset(&p, Rect::from_center_size(rect.center(), vec2(21., 21.)), "image", MUTED);
     }
 }
 
-/// Period comparison label. A percentage is only shown when the previous
-/// period is non-zero; otherwise the change is mathematically undefined and
-/// we fall back to "New vs previous period".
 pub fn delta_label(cur: u32, prev: u32) -> (String, Color32) {
     if prev == 0 {
         if cur == 0 {

@@ -57,8 +57,6 @@ pub struct ValorRemoteItemDto {
     pub thumb_path: String,
     pub position_secs: f64,
     pub completed: bool,
-    // Nerdy/file-info fields (first thing the client asks for before
-    // resolving any stream). defaulted for wire compat.
     #[serde(default)]
     pub file_name: Option<String>,
     #[serde(default)]
@@ -153,7 +151,6 @@ pub struct ShareHlsSession {
     pub begin_secs: f64,
     pub handle: Arc<valor_cast::transcode::HlsTranscodeSession>,
     pub started: std::time::Instant,
-    /// True when this session is the multi-rendition ABR ladder (fMP4).
     pub abr: bool,
     pub last_access: std::time::Instant,
     pub profile: String,
@@ -168,9 +165,6 @@ pub struct ShareHlsSession {
     pace: runtime::Pace,
 }
 
-// A desktop sends its random viewer id on every stream open. Keep the
-// normal idle timeout for browsers and older peers that cannot signal a
-// switch. A viewer id is never used to authorize a media request.
 #[derive(Default)]
 struct Viewers {
     desktop: std::collections::HashSet<u128>,
@@ -263,9 +257,6 @@ pub struct ValorShareSnapshot {
     pub recent_clients: Arc<Mutex<HashMap<String, i64>>>,
     pub rate_window: Arc<Mutex<std::collections::VecDeque<(std::time::Instant, u64)>>>,
     pub active_stream_detail: Arc<Mutex<Option<ActiveStreamDetail>>>,
-    /// Live Valor Share HLS transcode sessions by session id. Guest
-    /// players get `.../stream/<fp>?t&quality` → redirect to
-    /// `/api/valor/hls/<id>/master.m3u8`; segments are disk-cached.
     pub hls_sessions: Arc<Mutex<HashMap<String, ShareHlsSession>>>,
     #[cfg(test)]
     segment_dir: tempfile::TempDir,
@@ -407,8 +398,6 @@ impl ValorShareManager {
         }
         let local = items.iter().filter(|it| !it.is_missing
             && !it.file_path.starts_with("http://") && !it.file_path.starts_with("https://"));
-        // A change to playback history should not clone every title, path
-        // and thumbnail in the library. Only local items affect the feed.
         let same_catalog = {
             let snap = self.snapshot.read();
             snap.settings == *settings && snap.items.iter().eq(local.clone())
@@ -464,12 +453,10 @@ impl ValorShareManager {
             }
             if snap.settings.rules != settings.rules {
                 snap.sessions.clear();
-                // Retire old capability URLs immediately, even if a rule is later restored.
                 let retired=std::mem::take(&mut *snap.hls_sessions.lock());
                 if !retired.is_empty(){
                     std::thread::spawn(move||drop(retired));
                 }
-                // Revoke previously signed media URLs when the access policy changes.
                 ring::rand::SecureRandom::fill(&SystemRandom::new(), &mut snap.hmac_secret)
                     .expect("system random source unavailable");
             }
@@ -492,7 +479,6 @@ impl ValorShareManager {
             return;
         }
 
-        // Loopback tests can ask the OS for a free port without a probe/rebind race.
         let desired_port = if cfg!(test) && settings.port == 0 { 0 } else { settings.port.max(1024) };
         if self.running_port != Some(desired_port) {
             self.stop();
@@ -504,8 +490,6 @@ impl ValorShareManager {
                 Ok((stop_flag, desired_port)) => {
                     self.shutdown = Some(stop_flag);
                     self.running_port = Some(desired_port);
-                    // Populate the same process-wide cache used by stream opens.
-                    // Explicit CPU preferences skip hardware initialization.
                     if has_active_rule && settings.allow_transcoding {
                         let prefs = share_prefs(settings, settings.max_stream_height);
                         let _ = std::thread::Builder::new()
@@ -670,20 +654,17 @@ pub fn discover_valor_peers(
     discover_on_interfaces(timeout, self_instance_id, self_port, &ifaces).0
 }
 
-// Binding a source address alone does not select the multicast adapter on Windows.
 fn multicast_probe(socket: &UdpSocket, ip: std::net::Ipv4Addr) {
     let bytes = ip.octets();
     #[cfg(windows)]
     let result = {
         use std::os::windows::io::AsRawSocket;
         use windows_sys::Win32::Networking::WinSock::{setsockopt, IPPROTO_IP, IP_MULTICAST_IF};
-        // SAFETY: the socket and the four network-order address bytes live through the call.
         unsafe { setsockopt(socket.as_raw_socket() as _, IPPROTO_IP, IP_MULTICAST_IF, bytes.as_ptr(), 4) }
     };
     #[cfg(unix)]
     let result = {
         use std::os::fd::AsRawFd;
-        // SAFETY: IP_MULTICAST_IF accepts a four-byte in_addr in network order.
         unsafe { libc::setsockopt(socket.as_raw_fd(), libc::IPPROTO_IP, libc::IP_MULTICAST_IF,
             bytes.as_ptr().cast(), 4) }
     };
@@ -721,7 +702,6 @@ pub(crate) fn discover_on_interfaces(
         }
     }
 
-    // Local send success does not mean a directed broadcast was forwarded.
     {
         if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
             let _ = sock.set_broadcast(true);
@@ -830,8 +810,6 @@ fn start_share_server(
     std::thread::spawn(move || {
         let mut ticks = 0;
         while !stopping.load(Ordering::Acquire) {
-            // Fast hosts can encode more than a minute between maintenance
-            // ticks. Check the playback lead more often while serving HLS.
             let checks = if sessions.lock().is_empty() { 1 } else { 4 };
             for _ in 0..checks {
                 std::thread::sleep(Duration::from_millis(1000 / checks));
@@ -883,7 +861,6 @@ fn start_share_server(
         std::thread::Builder::new()
             .name("valor-share-discovery".into())
             .spawn(move || {
-                // The previous listener may still be leaving recv_from after a restart.
                 let udp = loop {
                     if flag_udp.load(Ordering::Relaxed) { return; }
                     match UdpSocket::bind(("0.0.0.0", VALOR_DISCOVERY_PORT)) {
@@ -1105,8 +1082,6 @@ pub fn verify_stream_url_token(hmac_secret: &[u8; 32], fp: &str, token: &str, no
     hmac::verify(&key, msg.as_bytes(), &sig).is_ok()
 }
 
-// Send a virtual path only. Never include a drive, home path or ancestors
-// above the explicitly shared folder or configured scan root.
 fn shared_folder(file: &str, rule: &ValorShareRule, roots: &[PathBuf]) -> String {
     let Some(parent) = Path::new(file).parent() else { return String::new() };
     let root = match rule.scope_kind.as_str() {
@@ -1125,7 +1100,6 @@ fn shared_folder(file: &str, rule: &ValorShareRule, roots: &[PathBuf]) -> String
     })).map(|n| n.to_string_lossy()).collect::<Vec<_>>().join("/")
 }
 
-// Parse [imdb-tt...] / {imdb-tt...} and [tvdb-...] / {tvdb-...} tags from a filename or folder.
 fn parse_external_ids(text: &str) -> (Option<String>, Option<u64>) {
     let mut imdb = None;
     let mut tvdb = None;
@@ -1156,7 +1130,6 @@ fn parse_external_ids(text: &str) -> (Option<String>, Option<u64>) {
     (imdb, tvdb)
 }
 
-/// Build `/usr/bin/dns-sd` registration arguments for `_valor._tcp` Bonjour discovery.
 #[cfg(any(target_os = "macos", test))]
 fn bonjour_register_args(server_name: &str, instance_id: &str, port: u16) -> Vec<String> {
     let clean_name: String = server_name
@@ -1220,7 +1193,6 @@ fn shared_folders_keep_hierarchy_without_host_paths() {
     assert_eq!(shared_folder(file, &rule, &[]), "");
 }
 
-// Resolve only indexed local files. Never accept a filesystem path from a client.
 fn file_rule_index(settings: &ValorShareSettings, items: &[MediaItem]) -> HashMap<String, usize> {
     let mut rules = HashMap::new();
     for rule in settings.rules.iter().filter(|r| r.scope_kind == "item") {
@@ -1307,8 +1279,6 @@ fn shared_match(snap: &ValorShareSnapshot, item: &MediaItem) -> LibraryMatch {
     result.metadata.tmdb_id = result.metadata.tmdb_id
         .or_else(|| snap.telemetry.get(&item.fingerprint).and_then(|t| t.tmdb_id))
         .or_else(|| parsed.tmdb_id.map(u64::from)).filter(|id| *id > 0);
-    // Older scan rows may have only the filename. Preserve the host match,
-    // and fill in missing coordinates before the catalog and detail paths split.
     if !snap.matches.contains_key(&item.fingerprint) && parsed.episode.is_some() {
         result.metadata.category = MediaCategory::Series;
     }
@@ -1333,7 +1303,6 @@ fn shared_match(snap: &ValorShareSnapshot, item: &MediaItem) -> LibraryMatch {
 }
 
 fn catalog_revision(snap: &ValorShareSnapshot, now: i64) -> String {
-    // Time-based rules can change visibility without a settings write.
     let active: String = snap.settings.rules.iter()
         .map(|r| if r.is_active_at(now) { '1' } else { '0' }).collect();
     format!("{}-{active}", snap.revision)
@@ -1476,9 +1445,6 @@ fn decode_base64_str(input: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-/// Strict percent-decoding for URI *path* segments (fingerprints and
-/// route ids): `%XX` sequences decode, everything else — including `+`
-/// — stays literal, as in RFC 3986 and VLC's URL parsing.
 fn percent_decode(s: &str) -> String {
     let mut out = Vec::with_capacity(s.len());
     let b = s.as_bytes();
@@ -1497,9 +1463,6 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
-/// Form-style decoding for query values only (`application/x-www-form-
-/// urlencoded`): `+` means space and `%XX` decodes. Path segments must
-/// use `percent_decode` instead.
 fn percent_decode_form(s: &str) -> String {
     let plus_as_space = s.replace('+', " ");
     percent_decode(&plus_as_space)
@@ -1645,7 +1608,6 @@ fn handle_http_client(
         }
     }
     body.truncate(content_len);
-    // Sync peers gzip their JSON request bodies; decompress transparently.
     if headers
         .get("content-encoding")
         .map(|v| v.to_ascii_lowercase().contains("gzip"))
@@ -1860,7 +1822,6 @@ fn handle_http_client(
             (req.username, req.password)
         };
 
-        // Password verification can be slow. Allow concurrent segment reads.
         let rules = snapshot.read().settings.rules.clone();
         let has_pwd_rules = rules
             .iter()
@@ -1982,7 +1943,6 @@ fn handle_http_client(
         }
         let revision = catalog_revision(&snap, now_unix);
         let since = query.get("since").map(String::as_str);
-        // Only incremental clients need a per-session list of visible files.
         let mut history = session.as_ref().filter(|_| headers.contains_key("x-valor-delta") || since.is_some())
             .map(|s| s.catalog.lock());
         if let Some(h) = history.as_mut() { h.last_poll = Some(std::time::Instant::now()); }
@@ -2109,8 +2069,6 @@ fn handle_http_client(
         };
         if headers.get("x-valor-enc").is_some_and(|v| v.contains("chacha20")) {
             if let Some(sess) = session {
-                // Compress repetitive metadata before encryption. The negotiated
-                // format is authenticated separately from the original v1 payload.
                 let pack = headers.get("x-valor-pack").is_some_and(|v| v == "gzip") && bytes.len() >= 1024;
                 let (payload, packed) = if pack { gzip_request_body(&bytes) } else { (bytes, false) };
                 let aad: &[u8] = if packed { b"valor-items-gzip-v1" } else { b"valor-items-v1" };
@@ -2144,8 +2102,6 @@ fn handle_http_client(
         };
         match found {
             Some((secret, settings, item, rule, tele, pos, folder, info)) => {
-                // ffprobe can wait for a sleeping disk. Release the catalog
-                // lock before any filesystem access or response writes.
                 let payload = build_detail_json(
                     ItemDetails { info: &info, it: &item, tele: tele.as_ref(), pos: pos.as_ref() },
                     &folder,
@@ -2168,7 +2124,6 @@ fn handle_http_client(
             valor_player::download::lan_link::watch_path(id, cinema) == path_only
         });
         let id = ids.next()?;
-        // Never pick an arbitrary file if two aliases collide.
         ids.next().is_none().then(|| (id.clone(), cinema))
     });
     if watch.is_some() && watch_rule.is_none() {
@@ -2230,8 +2185,6 @@ fn handle_http_client(
         if std::env::var_os("VALOR_REMOTE_TRACE").is_some() {
             eprintln!("remote access_us={} preparing={preparing}",auth_start.elapsed().as_micros());
         }
-        // Leave workers available for playlist, segment and control requests,
-        // even if multiple opens are waiting for the same cold encoder.
         let opens = snapshot.read().stream_opens.clone();
         let Some(_open) = StreamCounterGuard::try_enter(&opens, SHARE_WORKERS - 3) else {
             write_simple(&mut stream, "503 Service Unavailable", "text/plain", b"Stream capacity reached");
@@ -2245,7 +2198,6 @@ fn handle_http_client(
             .unwrap_or_else(|_| "LAN peer".to_string());
         let quality = query.get("quality").map(|s| s.as_str()).unwrap_or("original");
         let bw_kbps = query.get("bw_kbps").and_then(|s| s.parse::<u32>().ok());
-        // Optional explicit track picks from the client player; -1/absent = default.
         let want_audio = query.get("aid").and_then(|s| s.parse::<usize>().ok());
         let want_sub = query.get("sid").and_then(|s| s.parse::<usize>().ok());
         let start_secs = query
@@ -2295,7 +2247,6 @@ fn handle_http_client(
                 && query.get("hdr").is_some_and(|v| v == "1");
             let target = explicit.or_else(|| resolve_transcode_height(quality, None, bw_kbps))
                 .map(|h| if share_cfg.max_stream_height > 0 { h.min(share_cfg.max_stream_height) } else { h })
-                // AVPlayer may need a codec change even without downscaling.
                 .and_then(|h| share_rendition(h, src_height,
                     quality.eq_ignore_ascii_case("auto") && (
                         query.get("client").is_some_and(|c| c == "avplayer")
@@ -2313,9 +2264,6 @@ fn handle_http_client(
                     format!("Transcode ({})", share_cfg.stream_encoder),
                     std::time::Instant::now(),
                 )); }
-                // Preferred: cached HLS session (seekable, resumable,
-                // segments survive for replay). The legacy Matroska pipe
-                // remains as fallback when session start fails.
                 if share_cfg.stream_method != "pipe" {
                     let start_hls = |stream: &mut TcpStream, cfg: &ValorShareSettings| serve_hls_transcoded(
                         stream,
@@ -2366,15 +2314,6 @@ fn handle_http_client(
         if method == "GET" {
             if let Some(id) = viewer { detach_viewer(&mut snapshot.read().hls_sessions.lock(), id); }
         }
-        // Original / direct play with a resume offset: a 302 to the same
-        // stream URL without `t` (and without `quality`, which would
-        // re-resolve to a transcode) stops infinite redirect loops while
-        // the client starts the plain file at byte 0 and applies its own
-        // resume seek. Serving the file range directly here previously
-        // restarted playback at 0 with no seek signal at all. The signed
-        // `st` stream token (password rules) is carried over: dropping it
-        // made the follow-up request 403 and resume dead on protected
-        // shares. `resume=1` marks the URL so the redirect only fires once.
         if start_secs > 0.5 && quality.eq_ignore_ascii_case("original") && !query.contains_key("resume") {
             let st_suffix = query
                 .get("st")
@@ -2404,8 +2343,6 @@ fn handle_http_client(
             write_simple(&mut stream, "403 Forbidden", "text/plain", b"Original unavailable for offline use");
             return;
         }
-        // Reuse only unambiguous, explicitly persistent bodyless range reads.
-        // Re-enter request parsing and authorization on every request.
         static POOL:AtomicUsize=AtomicUsize::new(0);
         let persistent=reuse_left>0 && !offline && range_hdr.is_some()
             && headers.get("connection").is_some_and(|v|v.eq_ignore_ascii_case("keep-alive"))
@@ -2437,8 +2374,6 @@ fn handle_http_client(
 
     if (method == "GET" || method == "HEAD") && path_only.starts_with("/api/valor/hls/") {
         let rest = &path_only["/api/valor/hls/".len()..];
-        // file_part keeps the FULL remainder (not split_once) so ABR nested
-        // paths like "v720/seg_00001.m4s" survive intact.
         if let Some((sid, file_part)) = rest.split_once('/') {
             let range_hdr = headers.get("range").map(|s| s.as_str());
             let offset = query.get("offset").and_then(|s| s.parse::<f64>().ok())
@@ -2597,8 +2532,6 @@ pub(crate) fn accepts_gzip(headers: &HashMap<String, String>) -> bool {
     headers.get("accept-encoding").is_some_and(|v| valor_cast::http_gzip::accepts_gzip(v))
 }
 
-/// Gzip `body` when the client accepts it and the payload is worth it
-/// (>= 256 bytes, compressible type). Returns (bytes, was_gzipped).
 pub(crate) fn maybe_gzip(
     body: &[u8],
     content_type: &str,
@@ -2624,9 +2557,6 @@ fn write_simple(stream: &mut TcpStream, status: &str, content_type: &str, body: 
     write_simple_gz(stream, status, content_type, body, false);
 }
 
-/// Like `write_simple` but negotiates gzip + proper cache headers.
-/// HLS playlists: short-lived cache (segments are immutable but the
-/// playlist advances); JSON/catalog: no-store (auth-scoped).
 fn write_simple_gz(
     stream: &mut TcpStream,
     status: &str,
@@ -2643,8 +2573,6 @@ fn write_simple_gz(
     let _ = stream.shutdown(std::net::Shutdown::Write);
 }
 
-/// Decompress a gzipped request/response body. Returns None on any
-/// error (caller falls back to the raw bytes).
 pub(crate) fn gunzip_body(body: &[u8]) -> Option<Vec<u8>> {
     gunzip_limited(body, 8 * 1024 * 1024)
 }
@@ -2655,8 +2583,6 @@ pub(crate) fn gunzip_limited(body: &[u8], limit: usize) -> Option<Vec<u8>> {
     (decoded.len() <= limit).then_some(decoded)
 }
 
-/// Gzip a JSON request body for sync peers (>= 256 bytes only; tiny
-/// payloads are sent plain). Returns (bytes, gzipped).
 pub(crate) fn gzip_request_body(body: &[u8]) -> (Vec<u8>, bool) {
     maybe_gzip(body, "application/json", true)
 }
@@ -2687,7 +2613,6 @@ fn transcode_limit(cfg: &ValorShareSettings) -> u32 {
     else if cfg.max_stream_height == 0 { 1080 } else { cfg.max_stream_height.min(1080) }
 }
 
-// Same-resolution Auto requests can still need a bitrate reduction.
 fn exceeds_auto_budget(bytes: u64, seconds: f64, height: u32, configured: u32) -> bool {
     seconds > 0.0 && bytes as f64 * 8.0 > seconds * 1_000_000.0 * auto_video_cap(height, configured) as f64
 }
@@ -2822,8 +2747,6 @@ pub fn auto_quality_height(bw_kbps: u32, src_height: Option<u32>) -> u32 {
     valor_player::service::auto_height_for_bw(bw_kbps, src_height.unwrap_or(1080))
 }
 
-/// Insert (or refresh) `#EXT-X-START:TIME-OFFSET=<begin>` in an HLS
-/// playlist. Idempotent: an existing EXT-X-START line is replaced.
 pub fn stamp_hls_start_offset(playlist: &[u8], begin_secs: f64) -> String {
     let text = String::from_utf8_lossy(playlist);
     let tag = format!("#EXT-X-START:TIME-OFFSET={:.3}", begin_secs.max(0.0));
@@ -3095,8 +3018,6 @@ fn share_prefs(cfg: &ValorShareSettings, target_height: u32) -> valor_core::sett
     }
 }
 
-/// Start (or reuse) a cached HLS session and redirect the player to its
-/// playlist. Returns true when the response was fully handled.
 #[allow(clippy::too_many_arguments)]
 fn serve_hls_transcoded(
     stream: &mut TcpStream,
@@ -3127,8 +3048,6 @@ fn serve_hls_transcoded(
         .filter(|&a| a < probe.audio_tracks.len())
         .unwrap_or(0);
     let sel_sub = want_sub.filter(|&si| si < probe.subtitle_tracks.len());
-    // Use AirPlay profile (HDR + up to 4K) for HDR-capable AVPlayer clients
-    // when the server hasn't forced SDR; keep WebReceiver for browsers.
     let target_protocol = if hdr_capable && !cfg.stream_force_sdr {
         valor_cast::CastProtocol::AirPlay
     } else {
@@ -3142,7 +3061,6 @@ fn serve_hls_transcoded(
         &prefs,
         &avail,
     );
-    // FFmpeg subtitle ordinals include image tracks, which WebVTT cannot encode.
     if !plan.burn_subtitles && plan.selected_subtitle_idx.is_none() {
         plan.selected_subtitle_idx = probe.subtitle_tracks.iter()
             .find(|track| !track.is_image && track.external_path.is_none())
@@ -3158,16 +3076,10 @@ fn serve_hls_transcoded(
         && (matches!(plan.ffmpeg_encoder, "h264_nvenc" | "h264_qsv" | "h264_amf" | "h264_videotoolbox")
             || (cpu && !plan.force_sdr && budget.can_run_ladder(target_height, plan.source_fps)))
         && !plan.burn_subtitles && plan.subtitle_track_count == 0;
-    // A native-height bitrate conversion has no scale filter in the base
-    // plan. Give the ladder its actual top instead of defaulting to 1080p.
     if use_abr && plan.scale_height.is_none() {
         plan.scale_height = Some(target_height);
     }
     let root = share_segment_cache_root(snapshot);
-    // Profile excludes the seek time. A single writer owns each output
-    // directory and all clients in its encoded range may share the files.
-    // Decoder warm-up can complete between simultaneous opens. It does
-    // not change the encoded format, so it must not split a live session.
     let mut profile_plan = plan.clone();
     profile_plan.nvdec = false;
     let policy = format!("v4/{target_protocol:?}/{sel_audio}/{sel_sub:?}/{profile_plan:?}/{use_abr}/{target_height}/{}/{:?}", probe.size_bytes, cfg.stream_encoder);
@@ -3179,7 +3091,6 @@ fn serve_hls_transcoded(
         .and_then(|key| archives.find(&root, key)).filter(|dir| runtime::valid(dir, probe.duration_secs));
     let sessions = snapshot.read().hls_sessions.clone();
     let pipes = snapshot.read().cpu_pipes.clone();
-    // Terminating an old FFmpeg process can block. Release the map first.
     let mut retired = None;
     let (session_id, handle, offset, reused, encoder) = {
         let mut map = sessions.lock();
@@ -3227,8 +3138,6 @@ fn serve_hls_transcoded(
                 return true;
             }
             if cpu_full || busy >= MAX_HLS_ENCODERS {
-                // Rapid seeks may fill all slots during the grace period.
-                // Only reclaim an abandoned encoder with no in-flight readers.
                 let stale = map.iter().filter(|(_, s)| (!cpu_full || s.cpu) && s.viewers.abandoned()
                     && Arc::strong_count(&s.handle) == 1 && s.handle.is_alive() && !s.handle.progress.lock().finished)
                     .min_by_key(|(_, s)| s.last_access).map(|(id, _)| id.clone());
@@ -3245,7 +3154,6 @@ fn serve_hls_transcoded(
                 Some(key) if eligible && start_secs == 0.0 => root.join(format!("{key}_{id}")),
                 _ => root.join(&id),
             };
-            // Only complete, public, non-expiring zero-based variants may survive the session.
             let temporary=if !eligible || start_secs>0. {
                 if std::fs::create_dir_all(&root).is_err(){return false;}
                 let Ok(tmp)=tempfile::Builder::new().prefix("transient-").tempdir_in(&root) else {return false};
@@ -3284,8 +3192,6 @@ fn serve_hls_transcoded(
     drop(retired);
     let master = handle.output_dir.join("master.m3u8");
     if preparing {
-        // FFmpeg publishes the playlist after atomically renaming its independent TS segments.
-        // Wait for the segment covering the advancing playhead, not just a playlist header.
         let mut ready=None;
         while started.elapsed()<Duration::from_secs(4) {
             let frontier=offset+started.elapsed().as_secs_f64()+0.25;
@@ -3309,7 +3215,6 @@ fn serve_hls_transcoded(
     }
     let deadline = std::time::Instant::now() + Duration::from_secs(25);
     while !master.is_file() && std::time::Instant::now() < deadline && handle.is_alive() {
-        // FFmpeg progress reports can trail the atomic playlist rename by 250 ms.
         handle.wait_for_next_segment(Duration::from_millis(50));
     }
     if !master.is_file() {
@@ -3318,7 +3223,6 @@ fn serve_hls_transcoded(
         return false;
     }
     tracing::info!(elapsed_ms = started.elapsed().as_millis(), reused, target_height, encoder, use_abr, "HLS ready");
-    // The response is committed even if the client disconnects mid-write.
     let _ = write_hls_redirect(stream, &session_id, offset);
     true
 }
@@ -3335,8 +3239,6 @@ fn write_hls_redirect(stream: &mut TcpStream, session_id: &str, within_secs: f64
     stream.write_all(hdr.as_bytes()).is_ok()
 }
 
-/// Present a cached seek as a new media timeline without modifying another
-/// client's playlist. Use the actual EXTINF durations, including fractional GOPs.
 fn seek_playlist(bytes: &[u8], offset: f64) -> String {
     let text = String::from_utf8_lossy(bytes);
     if offset <= 0.0 || text.contains("#EXT-X-STREAM-INF") { return text.into_owned(); }
@@ -3374,8 +3276,6 @@ fn serve_share_hls_file(
     accept_gzip: bool,
     offset: f64,
 ) -> bool {
-    // ABR ladder files nest one level deep: /v720/seg_00001.m4s and
-    // /v720.m3u8. Allow exactly one safe sub-directory component.
     let safe_part = |p: &str| -> bool {
         !p.is_empty()
             && !p.contains("..")
@@ -3408,7 +3308,6 @@ fn serve_share_hls_file(
             None => return false,
         }
     };
-    // Resolve nested variant paths without allowing escape from dir.
     let mut target = dir;
     for comp in file_part.split('/') {
         if comp.is_empty() || comp == "." {
@@ -3420,9 +3319,6 @@ fn serve_share_hls_file(
         target.push(comp);
     }
     if !target.is_file() {
-        // First segment of a cold transcode can lag the playlist;
-        // 6s was short enough to 404 healthy slow starts. Wait on the
-        // session condvar (segment-ready notifications) instead of polling.
         if !sess_handle.is_alive() { return false; }
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
         while !target.is_file() && std::time::Instant::now() < deadline {
@@ -3444,8 +3340,6 @@ fn serve_share_hls_file(
             ));
         }
     }
-    // Throttle bookkeeping: serving seg_N implies the playhead is near
-    // N*2s; feed it to the throttler so ffmpeg pauses once >60s ahead.
     if let Some(n) = file_part
         .rsplit('/')
         .next()
@@ -3550,11 +3444,6 @@ fn serve_transcoded_stream(
         .arg("-c:s")
         .arg("copy");
 
-    // Colour/scale policy shared with cast (valor-cast::color): share
-    // clients are browsers/TVs of unknown HDR ability, so the safe default
-    // is SDR tonemap for HDR sources — but only when the source actually
-    // IS HDR (probed, cached; probe_media is path+size+mtime cached).
-    // Previously force_sdr blindly applied hable even to SDR sources.
     let probe = valor_cast::probe_media(path, 0.0, &[]);
     let caps = valor_cast::color::ScreenCaps::sdr_browser();
     let do_tonemap = valor_cast::color::needs_tonemap(&probe, caps, cfg.stream_force_sdr);
@@ -3563,7 +3452,6 @@ fn serve_transcoded_stream(
     let scale_plan = valor_cast::color::ScalePlan::Down(fast_height);
     let src_fps = probe.video.as_ref().map(|v| v.fps).unwrap_or(0.0);
 
-    // Native fps preserved (no fps=30 force); GOP aligned to probed fps.
     let mut vf_parts: Vec<String> = Vec::new();
     if src_fps > 60.0 {
         vf_parts.push("fps=60".to_string());
@@ -3715,8 +3603,6 @@ fn serve_file_range(
     let total = file.metadata().map(|m| m.len()).unwrap_or(0);
     let mime = mime_for_path(path);
 
-    // Hash the same file handle we serve. Never read an entire movie just
-    // to start playback. Offline requests opt into a strong validator.
     let mut cache_hdr = String::from("Cache-Control: private, no-store\r\n");
     let mut tag = None;
     if offline {
@@ -3747,7 +3633,6 @@ fn serve_file_range(
         persistent,active_streams,bytes_sent,start_time)
 }
 
-// A size-preserving DV reader uses exactly the same range semantics as a file.
 #[allow(clippy::too_many_arguments)]
 fn serve_reader_range(
     stream:&mut TcpStream, mut file:impl Read+Seek,total:u64,mime:&str,head_only:bool,
@@ -4390,7 +4275,6 @@ pub(crate) mod tests {
         assert!(packet.stdout.starts_with(b"K"));
         play(&format!("{next}&t=4.5"));
         assert_eq!(sessions.lock().len(), 1);
-        // Keep the listener up while revoking this item's access.
         settings.rules[0].scope_kind = "item".into();
         settings.rules[0].target_path = "other-file".into();
         manager.update_data(&settings, &[item], &HashMap::new());
@@ -4524,7 +4408,6 @@ pub(crate) mod tests {
         eprintln!("Share bench {encoder} -> {actual}, clients={clients}, cold={cold:?}, cached_seek={warm:?}, requests={}, p95={:?}, bytes={bytes}, elapsed={:?}",
             times.len(), times[times.len() * 95 / 100], start.elapsed());
         assert_eq!(sessions.lock().len(), 2);
-        // Simulate a cold server losing its in-memory index and session IDs.
         sessions.lock().clear();
         manager.snapshot.write().archives = Default::default();
         let restored = redirect(link);
@@ -4872,7 +4755,6 @@ pub(crate) mod tests {
         mgr.update_data(&settings, &[item], &HashMap::new());
         std::thread::sleep(Duration::from_millis(80));
 
-        // Opt in to exercising the iPhone wire client against this live fixture.
         #[cfg(target_os = "macos")]
         if std::env::var_os("VALOR_TEST_SWIFT").is_some() {
             let dir = tempfile::tempdir().unwrap();
@@ -4988,10 +4870,8 @@ pub(crate) mod tests {
 
     #[test]
     fn path_percent_decode_keeps_plus_literal() {
-        // Path segments: '+' is a literal plus (RFC 3986).
         assert_eq!(percent_decode("abc+def"), "abc+def");
         assert_eq!(percent_decode("a%20b"), "a b");
-        // Query values: form decoding, '+' means space.
         assert_eq!(percent_decode_form("a+b"), "a b");
         assert_eq!(percent_decode_form("a%2Bb"), "a+b");
     }

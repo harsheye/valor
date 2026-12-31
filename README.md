@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-1.3.0-E50914" alt="Valor v1.3.0">
+  <img src="https://img.shields.io/badge/Version-1.3.1-E50914" alt="Valor v1.3.1">
   <img src="https://img.shields.io/badge/Rust-2021-orange?logo=rust" alt="Rust 2021">
   <img src="https://img.shields.io/badge/UI-eframe%20%2F%20egui-blue" alt="eframe / egui">
   <img src="https://img.shields.io/badge/Video-libmpv-green" alt="libmpv">
@@ -19,17 +19,28 @@
 </p>
 
 <p align="center">
-  <a href="https://raw.githubusercontent.com/harsheye/valor/v1.3.0/dist/macos/Valor.dmg"><strong>Download v1.3.0</strong></a> ·
-  <a href="docs/releases/v1.3.0.md">Release Notes</a> ·
+  <a href="https://github.com/harsheye/valor/releases/tag/v1.3.1"><strong>Download v1.3.1</strong></a> ·
+  <a href="docs/releases/v1.3.1.md">Release Notes</a> ·
+  <a href="docs/skin-studio.md">Make a skin</a> ·
   <a href="#-how-to-use">How to Use</a> ·
   <a href="#-quick-start">Build from Source</a>
 </p>
 
 ---
 
-## What’s new in 1.3.0 for macOS
+## Play a GoFile video from your browser
 
-The VLC skin includes compact settings, in-player controls and picture-in-picture playback. Valor also adds disc menu support and directional subtitle shadows.
+On macOS, open Valor and click **Download** on a GoFile video you can access. The optional [Valor Handoff extension](extensions/valor-handoff/README.md) passes the authorized request to the running player so playback can start before the whole file downloads. Turn off automatic handoff to choose **Send latest download** yourself. GoFile still controls access.
+
+## Make Valor yours
+
+Open **Settings → Appearance → Export theme** to get an editable ZIP called `.valorskin`. Change the palette in `skin.json`, or try layout changes on a built-in skin by editing its local override. [The skin guide](docs/skin-studio.md) includes seven starting points, a working layout example, and a prompt you can give a coding agent.
+
+| Default library | Netflix library |
+| --- | --- |
+| ![Default theme preview](docs/screenshots/theme-default.png) | ![Netflix theme preview](docs/screenshots/theme-netflix.png) |
+
+These earlier previews illustrate the two layouts. See [v1.3.1 changes by skin](docs/releases/v1.3.1.md#skin-by-skin) for the current details, including VLC Classic’s smoother volume gestures, percentage overlay, compact settings and picture-in-picture controls.
 
 ## Previous highlights from 1.2.1
 
@@ -90,8 +101,9 @@ Captured in Valor 1.2.0 on macOS with a sample library. Select any screenshot to
 ## 🧭 How to Use
 
 ### 1. Download &amp; Install
-- **Apple Silicon Mac** — [Download Valor v1.3.0](https://raw.githubusercontent.com/harsheye/valor/v1.3.0/dist/macos/Valor.dmg). Open the DMG and drag Valor into Applications. The app is signed locally and has not been notarized by Apple.
-- **Windows x64** — [Download the v1.2.0 installer or portable ZIP](https://github.com/harsheye/valor/releases/tag/v1.2.0). Quit Valor from the system tray before updating. For the portable build, extract the whole archive and run `valor-app.exe`.
+- **Apple Silicon Mac** — [Download the DMG](https://github.com/harsheye/valor/releases/download/v1.3.1/Valor.dmg). Drag Valor into Applications. The app is signed locally and has not been notarized by Apple.
+- **Windows x64** — [Installer](https://github.com/harsheye/valor/releases/download/v1.3.1/Valor-Setup.exe) or [portable ZIP](https://github.com/harsheye/valor/releases/download/v1.3.1/Valor-Windows-x64-Portable.zip). Quit Valor from the system tray before updating. Extract the entire portable archive before running `valor-app.exe`.
+- **Optional downloads** — [Browser extension for macOS](https://github.com/harsheye/valor/releases/download/v1.3.1/Valor-Handoff.zip) and [skin starter kit](https://github.com/harsheye/valor/releases/download/v1.3.1/Valor-Skins.zip).
 - Verify downloads using the `SHA256SUMS` file attached to the corresponding release.
 
 ### 2. Enable the Netflix Theme &amp; Cinema Player
@@ -244,7 +256,7 @@ CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs formatting, cli
 
 ## 📖 Documentation
 
-- [`docs/releases/v1.3.0.md`](docs/releases/v1.3.0.md) — latest release notes.
+- [`docs/releases/v1.3.1.md`](docs/releases/v1.3.1.md) — latest release notes.
 - [`docs/REMOTE_ZIP_PLAYBACK.md`](docs/REMOTE_ZIP_PLAYBACK.md) — remote ZIP archive streaming architecture and tests.
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — toolkit decisions, database schema, HDR analysis, benchmarks.
 - [`docs/SHELL_SPEC.md`](docs/SHELL_SPEC.md) — shell layout, surfaces, typography, and spacing tokens.

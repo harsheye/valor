@@ -5,7 +5,6 @@ use valor_core::settings::{AudioEffectsSettings, PictureSettings, Settings, Vide
 use valor_player::{PlaybackState, PlayerSnapshot};
 use valor_ui::skins::vlc::FileView;
 
-// Explicit allowlist. Never serialize Settings, which also contains credentials.
 macro_rules! playback_fields {
     ($($name:ident: $ty:ty),+ $(,)?) => {
         #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -350,7 +349,6 @@ impl Active {
                 }
                 prefs.mono_font.clone_from(&global.vlc_mono_font);
                 player.set_video_preferences((&local).into());
-                // Only pass application-wide changes to the global settings handler.
                 let mut global_changes = global.clone();
                 prefs.apply(&mut global_changes);
                 Playback::read(global).apply(&mut global_changes);

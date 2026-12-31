@@ -1,4 +1,3 @@
-//! Last.fm Web Auth. Only the two opt-in flags go into Valor settings.
 use ring::rand::{SecureRandom, SystemRandom};
 use security_framework::passwords::{delete_generic_password, get_generic_password, set_generic_password};
 use serde_json::Value;
@@ -59,7 +58,6 @@ fn saved_session() -> Result<Value> {
 }
 
 fn signature(params: &BTreeMap<&str, &str>, secret: &str) -> String {
-    // Last.fm requires MD5 over the sorted, unescaped UTF-8 fields.
     let mut digest = md5::Context::new();
     for (key, value) in params {
         digest.consume(key.as_bytes());
@@ -170,7 +168,6 @@ fn authorize(api: &str, cancelled: &AtomicBool) -> Result<String> {
         .map_err(|_| SETUP)?;
     extern "C" { fn valor_open_lastfm(address: *const std::ffi::c_char) -> bool; }
     if cancelled.load(Ordering::Acquire) { return Err(CANCELLED); }
-    // SAFETY: NSWorkspace copies the valid, NUL-terminated URL during the call.
     if !unsafe { valor_open_lastfm(address.as_ptr()) } { return Err("Could not open the browser."); }
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(300) {

@@ -10,6 +10,18 @@ pub(crate) fn frame() -> Frame {
         .corner_radius(CONTROL_RADIUS)
         .inner_margin(6)
 }
+pub(crate) fn netflix(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp(egui::Id::unique("netflix_menus")).unwrap_or(false))
+}
+
+pub(crate) fn menu_frame(ctx: &egui::Context) -> Frame {
+    if netflix(ctx) {
+        frame().fill(crate::ui_kit::palette(ctx).bg).stroke(Stroke::NONE).corner_radius(12)
+    } else {
+        frame()
+    }
+}
+
 pub(crate) fn begin(ui: &mut Ui, width: f32, height: f32) {
     ui.set_width(width);
     ui.spacing_mut().item_spacing = vec2(0., 2.);
@@ -85,7 +97,6 @@ pub(crate) fn at(ui: &mut Ui, rect: Rect, label: &str) -> bool {
 }
 
 
-/// A measured single-choice list shared by page controls and modal forms.
 pub(crate) fn select<T: Copy + PartialEq>(
     ui: &mut Ui, trigger: &egui::Response, current: T, choices: &[(&str, T)],
 ) -> Option<T> {

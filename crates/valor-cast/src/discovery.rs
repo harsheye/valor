@@ -143,8 +143,6 @@ fn discover_ssdp(bind_ip: Ipv4Addr, timeout: Duration) -> Vec<CastDevice> {
         }
     }
 
-    // Resolve descriptors concurrently, keeping the number of outstanding
-    // requests bounded even on networks with many UPnP responders.
     let pending = std::sync::Mutex::new(seen_locations.into_iter());
     let result = std::sync::Mutex::new(Vec::new());
     std::thread::scope(|scope| {

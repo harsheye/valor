@@ -28,7 +28,6 @@ Var FinishTitle
 !insertmacro MUI_LANGUAGE "English"
 
 Function .onInit
-  ; Earlier releases did not write an uninstall key.
   IfFileExists "$INSTDIR\valor-app.exe" update
   StrCpy $Action "Install"
   StrCpy $ProgressTitle "Installing Valor"
@@ -47,8 +46,6 @@ Function ShowAction
   SendMessage $0 ${WM_SETTEXT} 0 "STR:$Action"
 FunctionEnd
 
-; Test write access without truncating files. A background cache worker can
-; keep the executable open even after the player window has closed.
 Function CheckFile
   IfFileExists "$0" 0 done
 retry:
@@ -64,7 +61,6 @@ FunctionEnd
 
 Section "Valor"
   SetShellVarContext current
-  ; Check all destinations before replacing any part of the old installation.
   StrCpy $0 "$INSTDIR\valor-app.exe"
   Call CheckFile
   StrCpy $0 "$INSTDIR\libmpv-2.dll"

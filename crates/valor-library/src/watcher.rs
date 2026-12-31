@@ -173,8 +173,6 @@ impl ActiveWatcher {
         self.pending_writes = still_pending;
 
         for (path, size_bytes) in ready_to_ingest {
-            // Same 5 MiB floor as the scanner: samples/clips dropped
-            // by watchers never re-enter the library.
             if !passes_size_floor(std::path::Path::new(&path), size_bytes) {
                 continue;
             }
@@ -261,8 +259,6 @@ impl ActiveWatcher {
     }
 }
 
-/// Coalesce filesystem changes into requests for the regular incremental
-/// scanner. It owns exclusions, metadata, deduplication and audio detection.
 pub struct RootWatch {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     wake: std::sync::mpsc::SyncSender<()>,
@@ -300,14 +296,11 @@ impl RootWatch {
                     watcher.watch(&root, RecursiveMode::Recursive)?;
                     Ok(watcher)
                 });
-                // Register before asking for the first scan so a file arriving
-                // during enumeration always schedules a follow-up pass.
                 if initial || root.is_dir() {
                     changed();
                     initial = false;
                 }
                 if watcher.is_err() {
-                    // Unmounted drive or a filesystem without native events.
                     let _ = rx.recv_timeout(Duration::from_secs(30));
                     continue;
                 }

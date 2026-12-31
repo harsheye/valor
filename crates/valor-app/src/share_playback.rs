@@ -1,5 +1,3 @@
-//! Jellyfin playback negotiation. Keep original bytes when the device accepts
-//! them. Caramel handles seekable DV metadata rewriting and fMP4 segment work.
 use super::*;
 use caramel_streamer::remux::video_transcode::VideoTranscodeTarget;
 use caramel_streamer::remux::{
@@ -22,7 +20,6 @@ impl Registry {
     fn put(&mut self, key: String, play: Playback) -> bool {
         self.0
             .retain(|_, v| v.used.lock().elapsed() < Duration::from_secs(1800));
-        // Never evict a different viewer just because one client polls PlaybackInfo.
         if self.0.len() >= 16 {
             let old = self
                 .0
@@ -52,7 +49,6 @@ pub(super) struct Playback {
     modified: Option<SystemTime>,
     used: Mutex<Instant>,
     engine: Engine,
-    // Keep the current and next fragment only, sharing work across retries.
     fragments: Mutex<std::collections::VecDeque<(u32, Arc<Vec<u8>>)>>,
     requested: std::sync::atomic::AtomicU32,
 }
@@ -531,8 +527,6 @@ pub(super) fn send(
     let play = generate_random_hex(16);
     let plex_profile;
     let body = if plex {
-        // PlexAPI's universal HLS request carries no Jellyfin DeviceProfile.
-        // Use a conservative browser target and copy compatible H.264/AAC.
         plex_profile = json!({"EnableDirectPlay":false,"MaxAudioChannels":2,"DeviceProfile":{
             "CodecProfiles":[{"Type":"Video","Conditions":[
                 {"Property":"Height","Condition":"LessThanEqual","Value":if max_height>0{max_height.to_string()}else{"2160".to_string()}},

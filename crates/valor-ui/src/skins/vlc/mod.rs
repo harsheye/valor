@@ -31,9 +31,6 @@ use std::time::{Duration, Instant};
 
 const ORANGE: Color32 = Color32::from_rgb(211, 121, 24);
 
-/// Per-skin transient state, stored in egui's temp data (same pattern as
-/// the Cinema skin) so it survives frames without touching the shared
-/// `PlayerUiState`.
 #[derive(Clone, Default)]
 struct VlcState {
     active_view: Option<(u64, Id, bool)>,
@@ -46,6 +43,7 @@ struct VlcState {
     last_mouse_move: Option<Instant>,
     pending_click: Option<(u64, Instant)>,
     wheel_delta: Vec2,
+    wheel_volume: Option<(u64, f64, Instant)>,
     fs_top_bar_last_hover: Option<Instant>,
     playlist_open: bool,
     right_panel_tab: u8,
@@ -67,6 +65,7 @@ struct VlcState {
     sidebar_section: u8,
     sidebar_folder: Option<std::path::PathBuf>,
     sidebar_playlist: Option<(String, String)>,
+    properties_playlist_id: Option<String>,
     sidebar_music_view: Option<u8>,
     sidebar_music_group: Option<String>,
     sidebar_nav_back: Vec<(u8, Option<std::path::PathBuf>, Option<u8>)>,
@@ -120,6 +119,26 @@ impl VlcState {
         self.osd = Some((text.into(), Instant::now()));
     }
 
+    fn scroll_volume(&mut self, c: &mut PlayerController<'_>, amount: f32) {
+        if !amount.is_finite() || amount == 0. { return; }
+        let prefs = &c.ui_state().vlc_preferences;
+        let direction = if prefs.input.reverse { -1. } else { 1. };
+        let delta = f64::from(amount).clamp(-120., 120.) / 24.
+            * f64::from(prefs.input.volume_step) * direction;
+        let token = c.snapshot().token;
+        // Player snapshots can lag several frames behind a trackpad gesture.
+        let base = self.wheel_volume
+            .filter(|(id, _, at)| *id == token && at.elapsed() < Duration::from_millis(200))
+            .map_or(c.volume, |(_, v, _)| v);
+        let target = (base + delta).clamp(0., f64::from(prefs.volume_limit).min(valor_player::MAX_VOLUME));
+        let now = Instant::now();
+        self.wheel_volume = Some((token, target, now));
+        self.shortcut_osd = prefs.sub_style.osd_shortcuts
+            .then(|| (format!("Volume {target:.0}%"), now));
+        if target != base { c.set_volume(target); }
+        if c.muted && target > 0. { c.set_muted(false); }
+    }
+
     fn active_controls(&self) -> Vec<String> {
         let mut controls = self
             .custom_controls
@@ -127,8 +146,6 @@ impl VlcState {
             .filter(|list| !is_legacy_partial_controls(list))
             .cloned()
             .unwrap_or_else(bar::default_custom_controls);
-        // Always keep the timeline inline in the single 54px row (matching VLC redesign)
-        // by inserting "seek" before "mute" (or at midpoint) if a saved layout omits it.
         if !controls.iter().any(|id| id == "seek") {
             let pos = controls
                 .iter()
@@ -143,9 +160,6 @@ impl VlcState {
     }
 }
 
-/// Old saved `vlc_custom_controls` only held left-side extras (e.g. pip, speed,
-/// back10, fwd10, quit) because transport/volume/utility buttons were hardcoded.
-/// Detect those partial lists so users don't lose Play/Pause/Volume/etc.
 fn is_legacy_partial_controls(list: &[String]) -> bool {
     if list.is_empty() {
         return true;
@@ -185,7 +199,7 @@ impl PlayerSkin for VlcSkin {
 
 use super::fmt_time;
 
-pub(super) fn palette_from_ctx(ctx: &egui::Context) -> VlcPalette {
+pub(crate) fn palette_from_ctx(ctx: &egui::Context) -> VlcPalette {
     ctx.data(|data| data.get_temp(Id::unique("vlc_palette")))
         .unwrap_or_else(|| VlcPalette::resolve(ctx, "dark", ORANGE))
 }
@@ -411,17 +425,18 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
             if delta != Vec2::ZERO {
                 let horizontal = delta.x.abs() > delta.y.abs();
                 let amount = if horizontal { -delta.x } else { delta.y };
-                let acc = if horizontal { &mut state.wheel_delta.x } else { &mut state.wheel_delta.y };
-                *acc += amount;
-                let steps = (*acc / 24.).trunc().clamp(-5., 5.);
-                *acc %= 24.;
-                if steps != 0. {
-                    let steps = f64::from(steps) * if input.reverse { -1. } else { 1. };
-                    if if horizontal { !input.horizontal_volume } else { input.wheel_seek } {
+                let seek = if horizontal { !input.horizontal_volume } else { input.wheel_seek };
+                if seek {
+                    let acc = if horizontal { &mut state.wheel_delta.x } else { &mut state.wheel_delta.y };
+                    *acc += amount;
+                    let steps = (*acc / 24.).trunc().clamp(-5., 5.);
+                    *acc %= 24.;
+                    if steps != 0. {
+                        let steps = f64::from(steps) * if input.reverse { -1. } else { 1. };
                         trigger_skip(controller, &mut state, steps * controller.ui_state().skip_secs.max(1.));
-                    } else {
-                        controller.set_volume(controller.volume + steps * f64::from(input.volume_step));
                     }
+                } else {
+                    state.scroll_volume(controller, amount);
                 }
             }
         } else {
@@ -647,7 +662,6 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         );
     }
 
-    // Keyboard shortcuts
     if !menu_open
         && !ctx.egui_wants_keyboard_input()
         && ctx.memory(|m| m.top_modal_layer().is_none())
@@ -660,8 +674,6 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         }
     }
 
-    // Fullscreen top bar appears when cursor reaches the top edge, stays while hovered,
-    // and hides shortly after the cursor leaves.
     let top_bar_rect = Rect::from_min_size(win_rect.min, Vec2::new(win_rect.width(), 40.));
     let fs_top_bar_visible = if fullscreen && !state.hide_chrome {
         let hover_pos = ctx.input(|i| i.pointer.hover_pos());
@@ -686,11 +698,9 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
     let previous_opacity = ui.opacity();
     if fullscreen { ui.multiply_opacity(f32::from(window.controls_opacity.clamp(10, 100)) / 100.); }
     if fs_top_bar_visible {
-        ctx.set_cursor_icon(CursorIcon::Default);
         bar::header(ui, top_bar_rect, controller, &mut state, &mut opened);
     }
 
-    // Header + Bottom bar + Seek bar
     if chrome_visible {
         ui.painter().rect(
             bar_rect,
@@ -713,7 +723,6 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
             );
         }
 
-        // Reserve space before laying out the seek bar, including compact layouts.
         let mut bar_rect = bar_rect;
         if controller.snapshot().path.as_deref().is_some_and(valor_player::is_network_source) {
             let button = Rect::from_center_size(bar_rect.right_center() - egui::vec2(24., 0.), Vec2::splat(32.));
@@ -775,7 +784,6 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         f32::from(style.feedback_half_seconds.clamp(1, 10)) / 2.
     } else { 0. };
     let filename = if style.osd_filename { f32::from(style.filename_seconds.clamp(1, 10)) } else { 0. };
-    // Track play/pause transitions for the crisp VLC-redesign play/pause triangle OSD.
     if let Some(prev_playing) = state.last_playing {
         if prev_playing != controller.playing && controller.snapshot().token != 0 {
             state.play_osd = Some((controller.playing, Instant::now()));
@@ -783,7 +791,6 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
     }
     state.last_playing = Some(controller.playing);
 
-    // Top-right timestamp OSD during seeking / skipping (matches VLC redesign: "02:46 / 12:42")
     let top_y = canvas.top() + if fullscreen { 18. } else { 14. };
     let mut osd_y = top_y;
     let show_time_osd = state.is_dragging_seek
@@ -845,7 +852,6 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         }
     }
 
-    // Unified top-right text OSD for track changes, speed, volume, etc. (old dark pill OSD removed)
     for (slot, lifetime) in [
         (&mut state.filename_osd, filename),
         (&mut state.shortcut_osd, feedback),
@@ -883,7 +889,6 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         }
     }
 
-    // Brief play/pause icon OSD on toggle (matches VLC redesign triangle overlay)
     if let Some((is_playing, ts)) = state.play_osd {
         let age = ts.elapsed().as_secs_f32();
         if age < feedback {
@@ -905,7 +910,6 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         }
     }
 
-    // Suppress buffering spinner for short skips landing inside cached RAM/disk ranges.
     let cached_skip = state
         .skipped
         .is_some_and(|(_, t)| t.elapsed() < Duration::from_millis(1200))
@@ -1136,6 +1140,8 @@ fn vlc_remote_download_opens_and_dispatches() {
                 }
                 pos = ctx.read_response(Id::unique(("vlc_stats_action", label)))
                     .expect("missing header download control").rect.center();
+            } else if frame == 6 {
+                assert_eq!(out.platform_output.cursor_icon, CursorIcon::PointingHand);
             }
         }
         assert!(clicked, "{label} did not dispatch");
@@ -1308,6 +1314,33 @@ fn header_and_context_menus_expose_all_eight_categories() {
             );
         }
     }
+}
+
+#[test]
+fn vlc_volume_scroll_feedback() {
+    let tokens = crate::shell_tokens::ShellTokens::from_skin_id("vlc");
+    let snapshot = valor_player::PlayerSnapshot { volume: 50., ..Default::default() };
+    let mut ui = crate::player_ui::PlayerUiState::default();
+    ui.vlc_preferences.input.volume_step = 6;
+    ui.vlc_preferences.volume_limit = 100;
+    ui.vlc_preferences.sub_style.osd_shortcuts = true;
+    let mut state = VlcState::default();
+    let mut values = vec![];
+    let mut send = |cmd| {
+        if let valor_player::PlayerCommand::SetVolume { volume, .. } = cmd {
+            values.push(volume);
+        }
+    };
+    let mut c = PlayerController::new(&snapshot, &tokens, None, &mut ui, None, &mut send);
+    state.scroll_volume(&mut c, 2.);
+    state.scroll_volume(&mut c, 2.);
+    assert_eq!(state.shortcut_osd.as_ref().unwrap().0, "Volume 51%");
+    c.ui_state_mut().vlc_preferences.input.reverse = true;
+    c.ui_state_mut().vlc_preferences.sub_style.osd_shortcuts = false;
+    state.scroll_volume(&mut c, -120.);
+    state.scroll_volume(&mut c, -120.);
+    assert!(state.shortcut_osd.is_none());
+    assert_eq!(values, [50.5, 51., 81., 100.]);
 }
 
 #[test]
@@ -1526,7 +1559,6 @@ fn vlc_settings_and_playlist_send_player_commands() {
         }
         if settings {
             assert_eq!(opened, None);
-            // The quick panel opens the matching page in the searchable player modal.
             let expected = match tab {
                 "Playback" => "Playback Preferences",
                 "Video" => "Video Defaults",
@@ -1534,12 +1566,40 @@ fn vlc_settings_and_playlist_send_player_commands() {
                 "Subtitles" => "Subtitle Defaults",
                 _ => unreachable!(),
             };
-            assert!(targets.contains_key(expected), "Expected {expected} in {targets:?}");
+            assert!(!targets.contains_key(expected), "Redundant page heading: {expected}");
             assert!(targets.contains_key("Search settings…"));
-            assert!(targets.contains_key("Open full settings"));
+            assert!(targets.contains_key("Back"));
+            assert!(!targets.contains_key("Open full settings"));
             assert!(!targets.contains_key("Open Advanced Settings"));
         } else {
             assert!(commands.iter().any(|cmd| matches!(cmd, valor_player::PlayerCommand::JumpToQueue { index: 1, .. })));
+        }
+    }
+}
+
+#[test]
+fn playlist_properties_show_the_selected_collection() {
+    let ctx = egui::Context::default();
+    let tokens = crate::shell_tokens::ShellTokens::from_skin_id("vlc");
+    let snapshot = valor_player::PlayerSnapshot { path: Some("https://example.org/stream".into()), ..Default::default() };
+    let mut player = crate::player_ui::PlayerUiState::default();
+    player.vlc_library.playlists.push(("mix".into(), "Evening mix".into()));
+    player.vlc_library.playlist_counts.insert("mix".into(), 4);
+    let mut state = VlcState {
+        properties_playlist_id: Some("mix".into()),
+        dialog: Some(menus::Dialog::PlaylistProperties),
+        ..Default::default()
+    };
+    for frame in 0..3 {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |_| {
+            let mut send = |_| {};
+            let mut controller = PlayerController::new(&snapshot, &tokens, None, &mut player, None, &mut send);
+            menus::modal(&ctx, &mut controller, &mut state);
+        });
+        out.textures_delta.clear();
+        if frame == 2 {
+            let has = |label| out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text() == label));
+            assert!(has("Evening mix") && has("4 items") && !has("Stream Stats"));
         }
     }
 }
@@ -1681,7 +1741,6 @@ fn vlc_quick_panel_right_tabs_customize_and_welcome_work() {
         targets
     };
 
-    // 1. Quick panel tabs & EQ preset
     ctx.data_mut(|d| {
         d.insert_temp(
             id,
@@ -1747,7 +1806,6 @@ fn vlc_quick_panel_right_tabs_customize_and_welcome_work() {
     );
     assert!(targets.contains_key("Audio Track Delay"));
 
-    // 2. Right panel Bookmarks & Chapters tabs
     ctx.data_mut(|d| {
         d.insert_temp(
             id,
@@ -1783,7 +1841,6 @@ fn vlc_quick_panel_right_tabs_customize_and_welcome_work() {
     );
     assert!(targets.contains_key("Opening Scene"));
 
-    // 3. Customize Player modal saves custom controls
     ctx.data_mut(|d| {
         d.insert_temp(
             id,
@@ -1822,7 +1879,6 @@ fn vlc_quick_panel_right_tabs_customize_and_welcome_work() {
         Some(vec!["back10".into(), "snapshot".into()])
     );
 
-    // 4. Welcome onboarding modal steps through all 3 screens
     ctx.data_mut(|d| {
         d.insert_temp(
             id,

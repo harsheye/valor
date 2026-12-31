@@ -7,7 +7,6 @@ use std::{
 };
 use valor_ui::video_grid::VideoMetadata;
 
-// Independent of connectivity. Only consider settlements within ~12 km.
 fn nearby_city(lat: f64, lon: f64) -> Option<String> {
     type City = (f64, f64, &'static str);
     static CITIES: std::sync::OnceLock<Vec<City>> = std::sync::OnceLock::new();
@@ -74,7 +73,6 @@ pub fn read(path: &Path, thumbnail: &Path) -> VideoMetadata {
     } else {
         0
     };
-    // Windows' thumbnail provider may have applied the display matrix already.
     let rotate = match (size, thumb) {
         (Some((w, h)), Some((tw, th))) if (w > h) == (tw > th) => turn,
         _ => 0,
@@ -93,8 +91,6 @@ pub fn read(path: &Path, thumbnail: &Path) -> VideoMetadata {
     }
 }
 
-// nom-exif reports encoded dimensions. Inspect only moov/trak/tkhd for
-// camera orientation, skipping media payloads and audio-only tracks.
 fn quarter_turn(
     f: &mut (impl Read + Seek),
     end: u64,

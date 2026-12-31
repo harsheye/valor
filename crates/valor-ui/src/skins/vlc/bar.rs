@@ -3,7 +3,6 @@ use egui::{pos2, vec2};
 
 pub(super) const MAX_CUSTOM_CONTROLS: usize = 24;
 
-/// All customizable controls available in the Figma "Customize Player" / "Edit layout" bar.
 pub(super) const ALL_CUSTOM_CONTROLS: &[(&str, &str, &str, f32)] = &[
     ("spacer", "Spacer", "0", 24.),
     ("divider", "Divider", "divider", 24.),
@@ -107,7 +106,7 @@ pub(super) fn header(
     top.spacing_mut().item_spacing.x = if r.width() > 640. { 6. } else { 3. };
 
     let (logo_r, logo_resp) = top.allocate_exact_size(vec2(38., 28.), Sense::click());
-    crate::shell::vlc::app_icon(&top, logo_r.center());
+    icons::draw_svg_icon(top.painter(), logo_r.center(), 28., Color32::WHITE, "valor-mark");
     if logo_resp
         .on_hover_cursor(CursorIcon::PointingHand)
         .on_hover_text("Home")
@@ -117,7 +116,6 @@ pub(super) fn header(
         c.exit();
     }
 
-    // Sidebar toggle (placed to the left of the three-dots menu button)
     let (sidebar_r, sidebar_resp) = top.allocate_exact_size(vec2(28., 28.), Sense::click());
     sidebar_resp.widget_info(|| {
         egui::WidgetInfo::labeled(egui::Role::Button, true, "Saved playlists sidebar")
@@ -155,7 +153,6 @@ pub(super) fn header(
         s.sidebar_open = !s.sidebar_open;
     }
 
-    // Main "..." menu button (opens Figma page_033 menu + all 8 classic submenus)
     let (more_r, more_resp) = top.allocate_exact_size(vec2(28., 28.), Sense::click());
     more_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "VLC Menu"));
     if more_resp.hovered() {
@@ -183,7 +180,6 @@ pub(super) fn header(
             menus::app_menu(ui, c, s, opened);
         });
 
-    // Folder / Return to library breadcrumb pill (matching Player.png "📁 Videos")
     let is_remote = c.snapshot().path.as_deref().is_some_and(valor_player::is_network_source);
     if !is_remote {
         let (back_r, back_resp) = top.allocate_exact_size(vec2(84., 28.), Sense::click());
@@ -226,7 +222,6 @@ pub(super) fn header(
         }
     }
 
-    // Centered media title (when enabled in Interface settings)
     if r.width() >= 480. && c.ui_state().vlc_preferences.show_file_in_title {
         let title = valor_player::resolve_snapshot_title(
             c.snapshot(),
@@ -294,7 +289,6 @@ pub(super) fn header(
         );
     }
 
-    // Right window controls
     if !c.fullscreen {
         let mut right_ui = ui.new_child(
             egui::UiBuilder::new()
@@ -423,7 +417,6 @@ pub(super) fn menu_style(ui: &mut Ui) {
     ui.spacing_mut().item_spacing.y = 2.;
 }
 
-/// Renders a Figma-styled context/app menu row with left icon and optional right shortcut.
 pub(super) fn icon_menu_item(
     ui: &mut Ui,
     label: &str,
@@ -442,7 +435,6 @@ pub(super) fn icon_menu_item(
     clicked
 }
 
-/// Renders a submenu row matching the Figma right-click menu with left icon and right chevron.
 fn icon_submenu(
     ui: &mut Ui,
     label: &str,
@@ -520,7 +512,6 @@ pub(super) fn context(
         s.toggle_chrome(c);
     }
     icon_submenu(ui, "Playback", VlcIcon::Playback, pal.icon_default, |ui| {
-        // Omit Pause/Stop/Prev/Next/Record already shown directly in this context menu.
         menus::menu_playback_compact(ui, c, s);
     });
     icon_submenu(ui, "Video", VlcIcon::Video, pal.icon_default, |ui| {
@@ -652,8 +643,7 @@ pub(super) fn context(
     }
 }
 
-/// Tapered wedge volume meter matching Figma Player.png & Page 34 (0–200%).
-fn volume_wedge(ui: &mut Ui, track: Rect, c: &mut PlayerController<'_>, pal: &VlcPalette) {
+fn volume_wedge(ui: &mut Ui, track: Rect, c: &mut PlayerController<'_>, s: &mut VlcState, pal: &VlcPalette) {
     let limit = f64::from(c.ui_state().vlc_preferences.volume_limit);
     let hit = ui
         .interact(
@@ -663,12 +653,18 @@ fn volume_wedge(ui: &mut Ui, track: Rect, c: &mut PlayerController<'_>, pal: &Vl
         )
         .on_hover_cursor(CursorIcon::PointingHand)
         .on_hover_text(format!("Volume {:.0}% (0–{limit}%)", c.volume));
+    if hit.hovered() && !hit.dragged() && !egui::Popup::is_any_open(ui.ctx())
+        && ui.input(|i| !i.modifiers.command && !i.modifiers.ctrl)
+    {
+        s.scroll_volume(c, ui.input(|i| i.smooth_scroll_delta.y));
+    }
     if let Some(p) = hit
         .interact_pointer_pos()
         .filter(|_| hit.dragged() || hit.clicked())
     {
         let value =
             ((p.x - track.left()) / track.width()).clamp(0., 1.) as f64 * limit;
+        s.wheel_volume = None;
         c.set_volume(value.round());
         if c.muted {
             c.set_muted(false);
@@ -684,18 +680,15 @@ fn volume_wedge(ui: &mut Ui, track: Rect, c: &mut PlayerController<'_>, pal: &Vl
     let h_max = (track.height() * 0.42).clamp(7.6, 10.5);
     let p = ui.painter();
 
-    // Rounded-corner trapezoid outer track matching Figma `volume` component sheet.
     let segs = 28usize;
     let w = track.width().max(1.);
     let left_x = track.left();
     let r_end = 2.2_f32;
     let mut outline = Vec::with_capacity(segs * 2 + 8);
-    // Top edge left -> right with slight rounded cap
     outline.push(pos2(left_x, cy - (h_min - 1.2)));
     outline.push(pos2(left_x + r_end, cy - h_min));
     outline.push(pos2(track.right() - r_end, cy - h_max));
     outline.push(pos2(track.right(), cy - (h_max - r_end)));
-    // Bottom edge right -> left
     outline.push(pos2(track.right(), cy + (h_max - r_end)));
     outline.push(pos2(track.right() - r_end, cy + h_max));
     outline.push(pos2(left_x + r_end, cy + h_min));
@@ -706,7 +699,6 @@ fn volume_wedge(ui: &mut Ui, track: Rect, c: &mut PlayerController<'_>, pal: &Vl
         Stroke::new(1., pal.border),
     ));
 
-    // Smooth anti-aliased gradient fill strictly clipped inside the rounded wedge.
     if level > 0.005 {
         let inset = 1.0_f32;
         let fill_w = ((w - inset * 2.) * level).max(2.0);
@@ -742,13 +734,11 @@ fn volume_wedge(ui: &mut Ui, track: Rect, c: &mut PlayerController<'_>, pal: &Vl
             let u = i as f32 / steps as f32;
             let x = x0 + (fill_right - x0) * u;
             let global_t = ((x - left_x) / w).clamp(0., 1.);
-            // Smooth slight rounding on the left cap so it doesn't look clipped square.
             let left_cap = ((x - x0) / 2.2).clamp(0., 1.);
             let cap_scale = left_cap.sqrt();
             let hh = ((h_min + (h_max - h_min) * global_t - inset) * cap_scale).max(0.8);
             let col = sample_col(global_t);
             let fade = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 0);
-            // 4 vertices per column: outer-top (AA), inner-top, inner-bottom, outer-bottom (AA).
             mesh.colored_vertex(pos2(x, cy - hh - aa), fade);
             mesh.colored_vertex(pos2(x, cy - hh), col);
             mesh.colored_vertex(pos2(x, cy + hh), col);
@@ -767,7 +757,6 @@ fn volume_wedge(ui: &mut Ui, track: Rect, c: &mut PlayerController<'_>, pal: &Vl
     }
 }
 
-/// Computes the exact seek bar hit rectangle inside `bar_rect`.
 pub(super) fn seek_rect_for(bar_rect: Rect, s: &VlcState) -> Rect {
     if s.compact {
         let (left, right) = (116., 156.);
@@ -796,9 +785,6 @@ pub(super) fn seek_rect_for(bar_rect: Rect, s: &VlcState) -> Rect {
             vec2((bar_rect.width() - 148.).max(60.), 20.),
         );
     } else {
-        // Single-row Figma layout (`Player.png`):
-        // Left cluster: [Prev][Play][Next] + elapsed timestamp
-        // Right cluster: duration + mute + wedge + 5 action buttons + fold
         let w = bar_rect.width();
         let left_pad = if w >= 460. { 192. } else { 116. };
         let right_pad = if w >= 900. {
@@ -887,9 +873,7 @@ pub(super) fn controls(
         icons::draw_svg_icon(
             ui.painter(),
             pt,
-            (if wide { 24. } else { 18. }) * if main {
-                crate::skin_layout::for_skin("vlc").player.play_icon_scale
-            } else { 1. },
+            if wide { 24. } else { 20. },
             if main {
                 pal.on_accent
             } else if active {
@@ -903,7 +887,6 @@ pub(super) fn controls(
     };
 
     if !wide {
-        // Fold / compact chevron on far right
         let fold = Rect::from_center_size(pos2(right - 20., y), vec2(26., 28.));
         let fold_resp = ui
             .interact(fold, Id::unique("vlc_fold"), Sense::click())
@@ -985,11 +968,6 @@ pub(super) fn controls(
         return;
     }
 
-    // Unified draggable bottom bar (ControlBar.qml + PlayerControlLayout.qml):
-    // When `advanced` is active, render the bottom bar strictly from
-    // `s.active_controls()`, with no hardcoded duplicate buttons.
-    // If `"seek"` is in the list (default), it renders inline as a single 54px row
-    // matching PositionWidget.qml; otherwise it uses the 2-row 108px layout.
     if advanced {
         let items = s.active_controls();
         let inline_seek = items.iter().any(|id| id == "seek");
@@ -1066,7 +1044,6 @@ pub(super) fn controls(
             }
         }
 
-        // Right-clicking empty area of the bottom bar offers "Customize Player…"
         let row_y = if inline_seek { r.center().y } else { y };
         let row_pad_x = if wide { 16. } else { 12. };
         let row_rect = Rect::from_min_max(
@@ -1131,7 +1108,6 @@ pub(super) fn controls(
                 continue;
             }
             if item_id == "seek" {
-                // Inline PositionWidget.qml: [TimeBox] [SliderBar 28px] [TimeBox]
                 let time_w = if wide { 76. } else { 52. };
                 let inner_gap = if wide { 8. } else { 4. };
                 let pad_side = if wide { 14. } else { 6. };
@@ -1147,7 +1123,6 @@ pub(super) fn controls(
                 } else {
                     FontId::proportional(11.5)
                 };
-                // Current TimeBox
                 let l_resp = ui.interact(t_left, Id::unique("vlc_time_cur"), Sense::hover());
                 if l_resp.hovered() {
                     ui.painter().rect_filled(t_left, 6, tk.bg_b2);
@@ -1159,12 +1134,10 @@ pub(super) fn controls(
                     time_font.clone(),
                     tk.fg_a2,
                 );
-                // Inline SliderBar.qml
                 let mut vlc_tk = VlcTokens::for_viewport(r, pal.accent);
                 vlc_tk.seek_h = if wide { 28. } else { 20. };
                 let _ = slider_bar::show(ui, track_r, c, s, &pal, &vlc_tk);
 
-                // Duration / Remaining TimeBox
                 let r_resp = ui
                     .interact(t_right, Id::unique("vlc_dur_toggle"), Sense::click())
                     .on_hover_cursor(CursorIcon::PointingHand)
@@ -1197,9 +1170,6 @@ pub(super) fn controls(
         return;
     }
 
-    // Transport cluster:
-    // - Single-row: left-aligned [Prev][Play/Pause][Next]
-    // - 2-row Figma (`page_043.png`): centered [Prev][Play/Pause][Next] on bottom row
     let transport_cx = if wide {
         left + 85.
     } else if advanced {
@@ -1229,7 +1199,6 @@ pub(super) fn controls(
         c.next();
     }
 
-    // Seek timestamps flanking the seek bar
     if wide && !advanced && key(ui, left+180.,VlcIcon::Pip,"Miniplayer",false) {
         c.action_mut().toggle_pip = true;
     }
@@ -1329,7 +1298,6 @@ pub(super) fn controls(
             pal.text_secondary,
         );
     }
-    // Right utility cluster: Fullscreen, Lists/Queue, Settings, Subtitles, Effects, Volume
     if !wide
         && key(
             ui,
@@ -1400,7 +1368,6 @@ pub(super) fn controls(
         }
     }
 
-    // Mute icon + tapered wedge volume meter
     if width >= 680. {
         let mute_x = right - if wide { 312. } else { 294. };
         let vol_icon = if c.muted || c.volume <= 0.5 {
@@ -1421,11 +1388,11 @@ pub(super) fn controls(
                 Rect::from_center_size(pos2(right - 246., y), vec2(62., 16.))
             },
             c,
+            s,
             &pal,
         );
     }
 
-    // Old duplicate strip removed: `advanced` now renders the unified bar above and returns early.
 }
 
 fn render_unified_control(
@@ -1445,7 +1412,7 @@ fn render_unified_control(
                 slot.center(),
                 if wide { vec2(88., 28.) } else { vec2(62., 16.) },
             );
-            volume_wedge(ui, track, c, pal);
+            volume_wedge(ui, track, c, s, pal);
             return;
         }
         "file_name" | "folder_name" => {
@@ -1565,9 +1532,7 @@ fn render_unified_control(
     icons::draw_svg_icon(
         ui.painter(),
         btn_rect.center(),
-        (if wide { 24. } else { 20. }) * if is_play {
-            crate::skin_layout::for_skin("vlc").player.play_icon_scale
-        } else { 1. },
+        if wide { 24. } else { 20. },
         if is_play {
             pal.on_accent
         } else if active {

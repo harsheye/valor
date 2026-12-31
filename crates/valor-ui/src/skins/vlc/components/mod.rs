@@ -11,7 +11,6 @@ use super::fonts;
 use super::icons::{draw_svg_icon, is_spacer};
 use super::tokens::VlcThemeTokens;
 
-/// Visual state for `option` rows (`design/screens/option.txt`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OptionState {
     Default,
@@ -19,7 +18,6 @@ pub enum OptionState {
     Selected,
 }
 
-/// Right-side slot of an `option` row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OptionRight<'a> {
     None,
@@ -28,7 +26,6 @@ pub enum OptionRight<'a> {
     Text(&'a str),
 }
 
-/// Descriptor for a single item in a `Dropdown` component.
 #[derive(Debug, Clone, Copy)]
 pub struct DropdownItem<'a> {
     pub label: &'a str,
@@ -62,7 +59,6 @@ impl<'a> DropdownItem<'a> {
     }
 }
 
-/// Paint helper for exact-spec `Toggle` (`design/screens/toggle.txt`: 68×32).
 pub fn paint_toggle(painter: &egui::Painter, rect: Rect, tk: &VlcThemeTokens, on: bool) {
     painter.rect_filled(rect, CornerRadius::same(6), tk.bg_b2);
     if on {
@@ -92,7 +88,6 @@ pub fn paint_toggle(painter: &egui::Painter, rect: Rect, tk: &VlcThemeTokens, on
     }
 }
 
-/// Interactive `Toggle` component (`design/screens/toggle.txt`: 68×32).
 pub fn toggle(ui: &mut Ui, tk: &VlcThemeTokens, value: &mut bool) -> Response {
     let (rect, mut resp) = ui.allocate_exact_size(vec2(68.0, 32.0), Sense::click());
     if resp.clicked() {
@@ -105,7 +100,6 @@ pub fn toggle(ui: &mut Ui, tk: &VlcThemeTokens, value: &mut bool) -> Response {
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
-/// Non-interactive display variant of `Toggle` (for component gallery / previews).
 pub fn toggle_static(ui: &mut Ui, tk: &VlcThemeTokens, on: bool) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(68.0, 32.0), Sense::hover());
     if ui.is_rect_visible(rect) {
@@ -114,10 +108,6 @@ pub fn toggle_static(ui: &mut Ui, tk: &VlcThemeTokens, on: bool) -> Response {
     resp
 }
 
-/// `Button` component (`design/screens/button.txt`: H=32, r4, gap6, icon 20×20).
-///
-/// - Default: `bg=Dark/BG/B2`, text=`Dark/FG/A3`
-/// - Variant2 (hover/active): `bg=Dark/BG/A4`, text=`Dark/FG/A2`
 pub fn button(
     ui: &mut Ui,
     tk: &VlcThemeTokens,
@@ -147,7 +137,6 @@ pub fn button(
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
-/// `Icon Wrapper` component (`design/screens/icon-wrapper.txt`: 30×32, pad 4, r4, icon 24×24).
 pub fn icon_wrapper(
     ui: &mut Ui,
     tk: &VlcThemeTokens,
@@ -162,7 +151,7 @@ pub fn icon_wrapper(
             p.rect_filled(
                 rect,
                 CornerRadius::same(4),
-                Color32::from_rgba_unmultiplied(255, 255, 255, 15), // #FFFFFF @ 0.06
+                Color32::from_rgba_unmultiplied(255, 255, 255, 15),
             );
         }
         draw_svg_icon(p, rect.center(), 24.0, tk.fg_a2, icon);
@@ -170,9 +159,6 @@ pub fn icon_wrapper(
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
-/// `setting category` component (`design/screens/setting-category.txt`: compact 188×34, r4, pad 8, gap 8).
-///
-/// Uses `icon_active` when `selected == true` (`selected=yes`) and `icon` when `false` (`selected=no`).
 pub fn setting_category(
     ui: &mut Ui,
     tk: &VlcThemeTokens,
@@ -193,7 +179,7 @@ pub fn setting_category(
         let icon_name = if selected { icon_active } else { icon };
         let fg = if selected { tk.fg_1 } else { tk.fg_a2 };
         let icon_center = pos2(rect.left() + 8.0 + 12.0, rect.center().y);
-        draw_svg_icon(p, icon_center, 24.0, if selected { tk.accent_main } else { tk.fg_a2 }, icon_name);
+        draw_svg_icon(p, icon_center, 16.0, if selected { tk.accent_main } else { tk.fg_a2 }, icon_name);
         p.text(
             pos2(rect.left() + 40.0, rect.center().y),
             Align2::LEFT_CENTER,
@@ -205,9 +191,6 @@ pub fn setting_category(
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
-/// `option` row component (`design/screens/option.txt`).
-///
-/// Default height is `48.0`; `Setting Preset` passes `38.0`, closed `Dropdown` passes `44.0`.
 #[allow(clippy::too_many_arguments)]
 pub fn option_row(
     ui: &mut Ui,
@@ -239,12 +222,14 @@ pub fn option_row(
             p.rect_filled(rect, CornerRadius::same(radius), fill);
         }
 
-        let mut x = rect.left() + 14.0;
+        let compact = height <= 30.;
+        let mut x = rect.left() + if compact { 8. } else { 14. };
         if let Some(icon) = left_icon {
             if !is_spacer(icon) {
-                draw_svg_icon(p, pos2(x + 12.0, rect.center().y), 24.0, tk.fg_a2, icon);
+                let size = if compact { 16. } else { 24. };
+                draw_svg_icon(p, pos2(x + size * 0.5, rect.center().y), size, tk.fg_a2, icon);
             }
-            x += 34.0; // 24px icon + 10px gap
+            x += if compact { 24. } else { 34. };
         } else if reserve_left_icon {
             x += 34.0;
         }
@@ -256,7 +241,7 @@ pub fn option_row(
             OptionRight::Text(text) => 24. + p.layout_no_wrap(text.to_owned(), fonts::inter_regular(14.), tk.fg_a2).size().x,
         };
         let max_text_w = (rect.right() - right_reserve - x).max(20.0);
-        let galley = layout_clipped(p, label, fonts::inter_regular(14.0), text_color, max_text_w);
+        let galley = layout_clipped(p, label, fonts::inter_regular(if compact { 12.5 } else { 14. }), text_color, max_text_w);
         p.galley(
             pos2(x, rect.center().y - galley.size().y * 0.5),
             galley,
@@ -318,7 +303,6 @@ pub(crate) fn layout_clipped(
     painter.layout_job(job)
 }
 
-/// Draw an open dropdown options container (`Options` layer in `dropdown.txt`).
 pub fn dropdown_options_panel(
     ui: &mut Ui,
     tk: &VlcThemeTokens,
@@ -368,7 +352,6 @@ pub fn dropdown_options_panel(
     picked
 }
 
-/// Interactive `Dropdown` component (`design/screens/dropdown.txt`: H=48, bg=B2, r6, pad 2).
 #[allow(clippy::too_many_arguments)]
 pub fn dropdown(
     ui: &mut Ui,
@@ -474,7 +457,6 @@ pub fn dropdown(
     changed
 }
 
-/// Exact items for `Setting Preset` (`design/screens/setting-preset.txt`).
 pub const SETTING_PRESETS: &[DropdownItem<'static>] = &[
     DropdownItem::muted_with_icon("New Preset", "icons/add.svg"),
     DropdownItem::with_icon("Custom Preset 01", "icons/more.svg"),
@@ -484,8 +466,6 @@ pub const SETTING_PRESETS: &[DropdownItem<'static>] = &[
     DropdownItem::text("Default Preset"),
 ];
 
-/// Exact items for `EQ presets` (`design/screens/eq-presets.txt`).
-/// Preserves literal `"Full base"` and `"Full base & treble"` verbatim from Figma.
 pub const EQ_PRESETS: &[DropdownItem<'static>] = &[
     DropdownItem::text("None"),
     DropdownItem::with_icon("Flat", "icons/eq.svg"),
@@ -508,8 +488,6 @@ pub const EQ_PRESETS: &[DropdownItem<'static>] = &[
     DropdownItem::with_icon("Techno", "icons/eq-techno.svg"),
 ];
 
-/// Exact items for `Audio Visualizer` (`design/screens/audio-visualizer.txt`).
-/// Preserves literal `"Spectometer"` verbatim from Figma.
 pub const AUDIO_VISUALIZERS: &[DropdownItem<'static>] = &[
     DropdownItem::text("Disabled"),
     DropdownItem::with_icon("Spectometer", "icons/spectometer-two-tone.svg"),
@@ -518,7 +496,6 @@ pub const AUDIO_VISUALIZERS: &[DropdownItem<'static>] = &[
     DropdownItem::with_icon("Waveform", "icons/waveform-two-tone.svg"),
 ];
 
-/// Exact items for `HDR Options` (`design/screens/hdr-options.txt`).
 pub const HDR_OPTIONS: &[DropdownItem<'static>] = &[
     DropdownItem::text("Auto"),
     DropdownItem::text("Off"),
@@ -528,7 +505,6 @@ pub const HDR_OPTIONS: &[DropdownItem<'static>] = &[
     DropdownItem::text("HLG"),
 ];
 
-/// Exact items for `sub filename` (`design/screens/sub-filename.txt`).
 pub const SUB_FILENAME_OPTIONS: &[DropdownItem<'static>] = &[
     DropdownItem::text("Off"),
     DropdownItem::text("Any title"),
@@ -537,7 +513,6 @@ pub const SUB_FILENAME_OPTIONS: &[DropdownItem<'static>] = &[
     DropdownItem::text("Exact title match"),
 ];
 
-/// Segmented `Values` picker (`design/screens/values.txt`: H=44, 2 or 3 options, r6 outer, r4 inner).
 pub fn values_segmented(
     ui: &mut Ui,
     tk: &VlcThemeTokens,
@@ -583,7 +558,6 @@ pub(super) fn values_segmented_height(ui:&mut Ui,tk:&VlcThemeTokens,width:f32,he
     changed
 }
 
-/// Stacked `Values` picker with inline value box (`design/screens/values-2.txt`: 320×78).
 pub fn values_stacked(
     ui: &mut Ui,
     tk: &VlcThemeTokens,
@@ -650,7 +624,7 @@ pub fn values_stacked(
     let text_col = if *use_second {
         tk.fg_a2
     } else {
-        Color32::from_rgba_unmultiplied(tk.fg_a2.r(), tk.fg_a2.g(), tk.fg_a2.b(), 102) // 0.4 opacity
+        Color32::from_rgba_unmultiplied(tk.fg_a2.r(), tk.fg_a2.g(), tk.fg_a2.b(), 102)
     };
     let mut input_ui = ui.new_child(egui::UiBuilder::new().max_rect(input_rect.shrink2(vec2(10.0, 4.0))));
     let te = input_ui.add(
@@ -667,8 +641,6 @@ pub fn values_stacked(
     changed
 }
 
-/// Horizontal slider matching Figma specs (`range`: H=16 r6 `bg_b2`, fill `bg_accent_bright` r4,
-/// optional ticks `2px` `bg_accent_dark` `h=6`, thumb `8×24` `accent_dim` r4).
 pub fn slider(
     ui: &mut Ui,
     tk: &VlcThemeTokens,
@@ -728,7 +700,6 @@ pub fn slider(
     changed
 }
 
-/// Slider paired with explicit tick division count and Figma degree labels beneath.
 #[allow(clippy::too_many_arguments)]
 pub fn slider_with_ticks_and_labels(
     ui: &mut Ui,
@@ -776,7 +747,6 @@ pub fn slider_with_ticks_and_labels(
     changed
 }
 
-/// Slider paired with Figma degree labels beneath (`0.25 .. 2` etc.).
 #[allow(clippy::too_many_arguments)]
 pub fn slider_with_labels(
     ui: &mut Ui,
@@ -791,7 +761,6 @@ pub fn slider_with_labels(
     slider_with_ticks_and_labels(ui, tk, id, width, value, range, ticks, labels)
 }
 
-/// Figma `text_input` (`bg=Dark/BG/B2`, border `Dark/BG/A4 2px`, r6, pad 12/10/18/10).
 pub fn text_input(
     ui: &mut Ui,
     tk: &VlcThemeTokens,
@@ -847,7 +816,6 @@ pub(crate) fn input_field(
     response
 }
 
-/// Read-only value pill box (`bg=Dark/BG/B2`, r6, centered text).
 pub fn value_box(
     ui: &mut Ui,
     tk: &VlcThemeTokens,
@@ -871,7 +839,6 @@ pub fn value_box(
     resp
 }
 
-/// Hex color + swatch pill (`116×32` in `video-colors.txt`, `320×32` in `settings-subtitles-2.txt`).
 pub fn color_hex_box_w(
     ui: &mut Ui,
     tk: &VlcThemeTokens,
@@ -902,7 +869,6 @@ pub fn color_hex_box_w(
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
-/// Hex color + swatch pill from `video-colors.txt` (116×32, r6 `bg_b2`, 22×22 swatch r2).
 pub fn color_hex_box(
     ui: &mut Ui,
     tk: &VlcThemeTokens,
@@ -922,7 +888,7 @@ pub(crate) fn menu_entry(
     let tk = super::palette(ui).tokens;
     let width = ui.available_width().clamp(204., 284.);
     let state = if selected { OptionState::Selected } else { OptionState::Default };
-    let response = option_row(ui, &tk, width, 36., icon, false, label, None, right, state, None, 6);
+    let response = option_row(ui, &tk, width, 30., icon, false, label, None, right, state, None, 6);
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, label));
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }

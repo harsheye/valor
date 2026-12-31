@@ -92,8 +92,6 @@ fn dots_menu_button(ui: &mut Ui, tokens: &ShellTokens) -> (Rect, bool) {
 }
 
 fn net_row_menu_toggle(ui: &Ui, menu_id: egui::Id, key: &str, _anchor: Rect) {
-    // No anchor is stored any more: the popover re-derives it from the live
-    // button rect each frame, so scrolling can't strand it.
     let cur: Option<String> = ui.data(|d| d.get_temp(menu_id)).flatten();
     ui.ctx().data_mut(|d| {
         if cur.as_deref() == Some(key) {
@@ -109,9 +107,6 @@ fn net_row_menu_close(ui: &Ui, menu_id: egui::Id) {
         .data_mut(|d| d.insert_temp::<Option<String>>(menu_id, None));
 }
 
-/// One row in a `⋯` dropdown. Fixed width — it must NOT grab
-/// `available_width()`: inside an `Area` that resolves to the whole screen,
-/// which is what made the menu stretch wall-to-wall.
 fn net_row_menu_item(ui: &mut Ui, tokens: &ShellTokens, label: &str, width: f32, busy: bool) -> bool {
     if !busy {return crate::more::row(ui,crate::more::icon(label),label);}
     let (rect, resp) = ui.allocate_exact_size(vec2(width, 36.0), if busy { Sense::hover() } else { Sense::click() });
@@ -138,15 +133,6 @@ fn net_row_menu_item(ui: &mut Ui, tokens: &ShellTokens, label: &str, width: f32,
     resp.clicked() && !busy
 }
 
-/// Shared popover for the row menus in Connected servers / Share rules.
-///
-/// Fixes both reported bugs:
-/// - width: anchored to the button, clamped to the screen, sized to
-///   `min_width` — never the full window width;
-/// - detachment: `anchor` is rebuilt from the *live* button rect every frame
-///   (callers pass the current `dots_rect`, not a rect saved at click time),
-///   and the menu closes if the anchor scrolls off-screen, on outside click,
-///   or on Escape, so it can never float stranded while the page scrolls.
 fn net_row_menu_popover(
     ui: &Ui,
     tokens: &ShellTokens,
@@ -160,7 +146,6 @@ fn net_row_menu_popover(
         return None;
     }
     let screen = ui.ctx().content_rect();
-    // Anchor scrolled out of view (or the window shrank): close, don't strand.
     if !ui.is_enabled() || !ui.clip_rect().intersects(anchor) || !screen.intersects(anchor) {
         net_row_menu_close(ui, menu_id);
         return None;
@@ -170,7 +155,7 @@ fn net_row_menu_popover(
         return None;
     }
     const POP_W: f32 = 238.0;
-    let pop_h = 12.0 + 38.0 * items.len() as f32; // 6px margin top/bottom + rows
+    let pop_h = 12.0 + 38.0 * items.len() as f32;
     let pop_x = (anchor.right() - POP_W).clamp(screen.left() + 8.0, (screen.right() - POP_W - 8.0).max(screen.left() + 8.0));
     let below = anchor.bottom() + 4.0;
     let pop_y = if below + pop_h <= screen.bottom() - 8.0 {
@@ -194,7 +179,7 @@ fn net_row_menu_popover(
         .show(ui.ctx(), |ui| {
             let t = crate::motion::popup(ui, menu_id.with(key), crate::motion::reduced(ui.ctx()));
             crate::motion::dropdown(ui, pop_rect.size(), t);
-            crate::more::frame().show(ui, |ui| {
+            crate::more::menu_frame(ui.ctx()).show(ui, |ui| {
                     ui.set_width(POP_W - 14.);
                     ui.spacing_mut().item_spacing.y=2.;
                     for label in items {
@@ -260,7 +245,6 @@ fn tone_colors(tone: StatusTone, tokens: &ShellTokens) -> (Color32, Color32, Col
     }
 }
 
-/// Color-only status pill (no circular indicator dots).
 fn status_badge(ui: &mut Ui, label: &str, tone: StatusTone, tokens: &ShellTokens) {
     let (fill, border, fg) = if vlc_controls(ui) {
         (tokens.card_fill, tokens.divider, tokens.text_secondary)
@@ -369,7 +353,6 @@ fn net_button(
         .layout_no_wrap(active_label.to_owned(), font.clone(), tokens.text_primary);
     let has_icon = glyph.is_some() || busy || show_done || show_retry;
     let icon_pad = if has_icon { 22.0 } else { 0.0 };
-    // Reserve the same footprint for all phases, including the spinner.
     let mut w = (galley.size().x + 30.0 + icon_pad).max(78.0);
     if busy_label != idle_label || done_label != idle_label {
         for label in [idle_label, busy_label, done_label, "Retry"] {
@@ -604,10 +587,6 @@ fn section_header(
     tokens: &ShellTokens,
     right_action: Option<(&str, &mut bool)>,
 ) {
-    // One header rhythm for every Network section: 16px semibold
-    // title on its own baseline, optional right-aligned primary
-    // action. No description line (the page-level switcher already
-    // carries the one-line summary), so headers never stack.
     let header_h = MIN_HIT_TARGET;
     let w = ui.available_width();
     let w = if w.is_finite() && w > 0.0 { w } else { 600.0 };
@@ -892,7 +871,6 @@ pub fn render_servers_page(
     textures: &mut LruTextureCache,
     action: &mut ShellAction,
 ) {
-    // Keep old Servers and mount links pointing at Sources.
     let target = state.network_scroll_target.take();
     let active = target.unwrap_or(state.network_active_section);
     state.network_active_section = if active <= 3 { active } else { 0 };
@@ -910,8 +888,6 @@ const PANEL_GAP: f32 = 16.;
 
 type Panel = egui::containers::frame::Prepared;
 
-// Lay out controls once. Defer painting the final card in each column until
-// both natural heights are known, including wrapped errors and live rows.
 fn pending_panel(ui: &mut Ui, _tokens: &ShellTokens, content: impl FnOnce(&mut Ui)) -> Panel {
     let mut panel = Frame::NONE.begin(ui);
     let body = &mut panel.content_ui;
@@ -1065,7 +1041,6 @@ fn render_this_pc_server_section(
                         }
                     });
                 }
-                // LAN addresses as copyable pills on their own row (no dots).
                 ui.add_space(14.0);
                 if !lan_urls.is_empty() {
                     ui.label(
@@ -1923,9 +1898,6 @@ fn render_connected_servers_section(
                 });
             row_divider(ui, tokens);
 
-            // Borrow, don't clone: this runs every frame while browsing.
-            // Cloning the whole remote cache per frame was a big part of
-            // the Network page feeling slow with large libraries.
             let mut folders = std::collections::BTreeMap::new();
             let mut items = Vec::new();
             for item in state.all_remote_items.iter().filter(|r| r.server_id == browsing_id) {
@@ -2084,10 +2056,6 @@ fn render_connected_servers_section(
                                         FontId::new(12.5, FontFamily::Proportional),
                                         tokens.text_primary,
                                     );
-                                    // Nerdy line under the title: shows the
-                                    // file info that was fetched first
-                                    // (TMDB / SxxExx / codecs) so a click
-                                    // here never plays blind.
                                     let nerdy = if item.series_name.is_some()
                                         || item.season_number.is_some()
                                         || item.episode_number.is_some()
@@ -2123,7 +2091,7 @@ fn render_connected_servers_section(
                                         tokens.text_tertiary,
                                     );
                                     if item.server_kind == "valor" {
-                                        egui::Popup::context_menu(&resp).width(224.).frame(crate::more::frame()).show(|ui| {
+                                        egui::Popup::context_menu(&resp).width(224.).frame(crate::more::menu_frame(ui.ctx())).show(|ui| {
                                             crate::more::begin(ui, 224., 36.);
                                             let save = ui.add_enabled_ui(!state.downloading, |ui| {
                                                 crate::more::row(ui, "settings.download", "Save offline…")
@@ -2135,11 +2103,6 @@ fn render_connected_servers_section(
                                         });
                                     }
                                     if resp.clicked() {
-                                        // Click on the checkbox (top-right
-                                        // 20x20) selects for library; click
-                                        // anywhere else plays. Play goes
-                                        // through PlayServerStream: info
-                                        // first, then stream/HLS.
                                         let clicked_pos = ui.input(|i| i.pointer.interact_pos());
                                         let on_checkbox = clicked_pos.map(|p| chk_r.contains(p)).unwrap_or(false);
                                         if on_checkbox {
@@ -2579,15 +2542,6 @@ fn render_connect_server_section(
                                             });
                                         });
                                     });
-                                // Whole card is the click target: one
-                                // click anywhere fills the connect form
-                                // AND connects, exactly like the peer's
-                                // Connect button. The inner Copy icon and
-                                // Connect button consume their own clicks
-                                // first (they sit above this rect), so
-                                // they keep working on their own; the
-                                // card only acts when the click lands on
-                                // the card itself.
                                 let card_clicked = (frame_resp.response
                                     .interact(Sense::click())
                                     .clicked()
@@ -2604,8 +2558,6 @@ fn render_connect_server_section(
                                     state.network_connect_error = None;
                                     submit_server(state, action);
                                 }
-                                // Pointer cursor over the whole card so it
-                                // reads as clickable before the click.
                                 if frame_resp.response.hovered() && !copy_clicked {
                                     ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                                 }
@@ -2811,7 +2763,6 @@ mod tests {
                         }
                     });
                     out.textures_delta.clear();
-                    // Flat panels finish at aligned divider lines.
                     let lines: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
                         egui::Shape::LineSegment { points: [a,b], .. } if a.y == b.y && b.x-a.x > width*0.4 && b.x-a.x < width*0.6 => Some(Rect::from_two_pos(*a,*b)),
                         _ => None,

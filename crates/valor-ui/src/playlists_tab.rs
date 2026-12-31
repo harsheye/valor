@@ -51,6 +51,71 @@ fn resolve_playlist_items<'a>(
         .collect()
 }
 
+pub fn vlc_playlist_grid(
+    ui: &mut Ui,
+    state: &ShellState,
+    names: &[&str],
+    mut menu: impl FnMut(usize, egui::Response),
+) -> Option<usize> {
+    use crate::skins::vlc::{fonts, icons::draw_svg_icon};
+    let tk = crate::shell::vlc::shell_palette(ui, state).tokens;
+    let mut selection = None;
+    crate::ui_helpers::slim_vscroll(ui,"vlc_playlist_rows",|ui|{
+        let content_w = ui.available_width();
+        ui.add_space(16.);
+        let (header,_)=ui.allocate_exact_size(vec2(content_w,54.),Sense::hover());
+        ui.painter().text(pos2(header.left(),header.top()+16.),Align2::LEFT_CENTER,"Playlists",fonts::inter_semibold(24.),tk.fg_1);
+        let count_lbl = format!("{} playlist{}",names.len(),if names.len()==1{""}else{"s"});
+        ui.painter().text(pos2(header.left(),header.top()+42.),Align2::LEFT_CENTER,count_lbl,fonts::inter_regular(12.5),tk.fg_a2);
+        let btn_r = Rect::from_min_size(pos2(header.right()-126.,header.top()+8.),vec2(126.,34.));
+        if crate::shell::vlc::action_button(ui,btn_r,"+ New playlist",true){
+            selection = Some(names.len());
+        }
+        ui.add_space(18.);
+        let gap = 16.;
+        let cols = (((content_w + gap) / (200. + gap)).floor() as usize).max(1);
+        let card_w = crate::ui_kit::tile_width(content_w, cols, gap);
+        let card_h = card_w * 122. / 200.;
+        let total = names.len() + 1;
+        let rows = total.div_ceil(cols);
+        for row_i in 0..rows {
+            let (row_r,_) = ui.allocate_exact_size(vec2(content_w, card_h + 30.), Sense::hover());
+            for col_i in 0..cols {
+                let idx = row_i * cols + col_i;
+                if idx >= total { break; }
+                let x = row_r.left() + col_i as f32 * (card_w + gap);
+                let card_r = Rect::from_min_size(pos2(x, row_r.top()), vec2(card_w, card_h));
+                if idx < names.len() {
+                    let name = names[idx];
+                    let id = ui.scope_id().with(("vlc_pl_card", name));
+                    let resp = ui.interact(card_r, id, Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+                    let hovered = resp.hovered();
+                    ui.painter().rect_filled(card_r, CornerRadius::same(10), if hovered { tk.bg_a4 } else { tk.bg_a2 });
+                    ui.painter().rect_stroke(card_r, CornerRadius::same(10), Stroke::new(1., if hovered { tk.divider_bright } else { tk.divider_dim }), StrokeKind::Inside);
+                    draw_svg_icon(ui.painter(), card_r.center(), 34., tk.accent_main, "playlist-two-tone");
+                    let title_g = crate::ui_kit::layout_single_line_ellipsis(ui.ctx(), name, fonts::inter_medium(13.5), tk.fg_1, card_w);
+                    ui.painter().galley(pos2(card_r.left(), card_r.bottom() + 8.), title_g, tk.fg_1);
+                    if resp.clicked() { selection = Some(idx); }
+                    menu(idx, resp);
+                } else {
+                    let resp = ui.interact(card_r, ui.scope_id().with("vlc_new_pl_card"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+                    let hovered = resp.hovered();
+                    ui.painter().rect_filled(card_r, CornerRadius::same(10), if hovered { tk.bg_a4 } else { tk.bg_a2 });
+                    ui.painter().rect_stroke(card_r, CornerRadius::same(10), Stroke::new(1., if hovered { tk.accent_main } else { tk.divider_dim }), StrokeKind::Inside);
+                    draw_svg_icon(ui.painter(), card_r.center(), 24., tk.accent_main, "add");
+                    ui.painter().text(pos2(card_r.left(), card_r.bottom() + 8.), Align2::LEFT_TOP, "Create a playlist", fonts::inter_regular(13.5), tk.fg_2);
+                    if resp.clicked() {
+                        selection = Some(names.len());
+                    }
+                }
+            }
+            ui.add_space(14.);
+        }
+        ui.add_space(24.);
+    });
+    selection
+}
+
 pub fn render_playlists_view(
     ui: &mut Ui,
     state: &mut ShellState,
@@ -77,9 +142,6 @@ pub fn render_playlists_view(
     let mut rename_buf: String = ui.data(|d| d.get_temp(rename_buf_key)).unwrap_or_default();
 
     let netflix = tokens.skin.id == "netflix";
-    // No flat page fill: playlists sit on the shell's window_bg base +
-    // accent gradient (a solid rect here made this page read as plain
-    // black next to every gradient page).
 
     if let Some(sel_id) = state.selected_playlist_id.clone() {
         if let Some(pl) = playlists.iter().find(|p| p.id == sel_id).cloned() {
@@ -90,35 +152,23 @@ pub fn render_playlists_view(
     }
 
     if state.settings.skin_id=="vlc" && state.selected_playlist_id.is_none(){
-        use crate::skins::vlc::{fonts,icons::draw_svg_icon};
-        let tk=crate::shell::vlc::shell_palette(ui,state).tokens;
-        let (header,_)=ui.allocate_exact_size(vec2(ui.available_width(),48.),Sense::hover());
-        ui.painter().text(header.left_center(),Align2::LEFT_CENTER,"Playlists",fonts::inter_semibold(20.),tk.fg_2);
-        let add=Rect::from_center_size(header.right_center()-vec2(18.,0.),egui::Vec2::splat(32.));
-        draw_svg_icon(ui.painter(),add.center(),24.,tk.accent_main,"add");
-        if ui.interact(add,ui.scope_id().with("new_playlist"),Sense::click()).clicked(){
-            new_modal_open=true;selected_source_idx=None;state.new_playlist_name.clear();
-        }
-        crate::ui_helpers::slim_vscroll(ui,"vlc_playlist_rows",|ui|{
-            ui.spacing_mut().item_spacing.y=12.;
-            for pl in &playlists{
-                let (r,_)=ui.allocate_exact_size(vec2(ui.available_width().min(337.),32.),Sense::hover());
-                let hot=ui.rect_contains_pointer(r);
-                let col=if hot{tk.fg_2}else{tk.fg_a1};
-                let id=ui.scope_id().with(&pl.id);
-                draw_svg_icon(ui.painter(),r.left_center()+vec2(16.,0.),32.,col,"playlist");
-                let more=Rect::from_center_size(r.right_center()-vec2(12.,0.),egui::Vec2::splat(24.));
-                let body=Rect::from_min_max(r.min,r.max-vec2(34.,0.));
-                ui.painter().with_clip_rect(body.intersect(ui.clip_rect())).text(r.left_center()+vec2(42.,0.),Align2::LEFT_CENTER,&pl.name,fonts::inter_regular(14.),col);
-                if ui.interact(body,id,Sense::click()).clicked(){state.selected_playlist_id=Some(pl.id.clone());}
-                let h=ui.interact(more,id.with("more"),Sense::click());
-                if hot{draw_svg_icon(ui.painter(),more.center(),24.,col,"more");}
-                egui::Popup::menu(&h).show(|ui|{
-                    if ui.button("Play").clicked(){*action=ShellAction::PlayPlaylist(pl.id.clone());ui.close();}
-                    if ui.button("Shuffle").clicked(){*action=ShellAction::ShufflePlaylist(pl.id.clone());ui.close();}
-                });
-            }
+        let names: Vec<_> = playlists.iter().map(|pl| pl.name.as_str()).collect();
+        let selection = vlc_playlist_grid(ui, state, &names, |idx, resp| {
+            let pl = &playlists[idx];
+            resp.context_menu(|ui| {
+                if ui.button("Play").clicked() { *action = ShellAction::PlayPlaylist(pl.id.clone()); ui.close(); }
+                if ui.button("Shuffle").clicked() { *action = ShellAction::ShufflePlaylist(pl.id.clone()); ui.close(); }
+            });
         });
+        if let Some(idx) = selection {
+            if let Some(pl) = playlists.get(idx) {
+                state.selected_playlist_id = Some(pl.id.clone());
+            } else {
+                new_modal_open = true;
+                selected_source_idx = None;
+                state.new_playlist_name.clear();
+            }
+        }
     } else if state.selected_playlist_id.is_none() {
         crate::ui_helpers::slim_vscroll(ui, "playlists_overview_scroll", |ui| {
             egui::Frame::new()
@@ -243,10 +293,6 @@ pub fn render_playlists_view(
 
     if new_modal_open {
         let mut open = true;
-        // (label, sublabel, suggested name, paths). Folder entries use
-        // the folder's DISPLAY name on line 1 and the full path + count
-        // on line 2 — raw release names ("Made.in.Korea.S01.1080p...")
-        // used to be crammed into one truncated selectable label.
         let mut sources: Vec<(String, String, String, Vec<String>)> = vec![(
             "Empty playlist".to_string(),
             "Start blank, add videos later".to_string(),
@@ -1257,7 +1303,6 @@ fn render_playlist_detail_page(
                 || k.eq_ignore_ascii_case(&item.file_path)
         })
     };
-    // The Netflix picker builds its searchable list once when opened.
     let available_items: Vec<&MediaItem> = if netflix {
         Vec::new()
     } else {
@@ -2043,7 +2088,7 @@ let xs = Stroke::new(1.6, x_col);
             .order(egui::Order::Foreground)
             .fixed_pos(pos)
             .show(ui.ctx(), |ui| {
-                crate::more::frame().show(ui, |ui| {
+                crate::more::menu_frame(ui.ctx()).show(ui, |ui| {
                         crate::more::begin(ui,224.,74.);
                         if crate::more::row(ui,"pencil-simple","Rename") {
                             editing_title_id = Some(pl_id.clone());

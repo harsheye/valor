@@ -82,6 +82,5 @@ libc = "0.2"
 cc = "1"
 
 [dev-dependencies]
-# Loopback reference server for the playback benchmark.
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net"] }

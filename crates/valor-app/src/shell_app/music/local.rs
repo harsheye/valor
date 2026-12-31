@@ -67,7 +67,6 @@ impl Lyrics {
             let i = self.timed.partition_point(|(at, _)| *at <= elapsed);
             return i.checked_sub(1).map_or("", |i| self.timed[i].1.as_str());
         }
-        // Untimed lyrics follow approximate progress, including after a seek.
         let i = (elapsed / duration.max(1.) * self.plain.len() as f64) as usize;
         self.plain
             .get(i.min(self.plain.len().saturating_sub(1)))

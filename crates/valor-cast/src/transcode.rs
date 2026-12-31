@@ -30,14 +30,9 @@ pub struct AvailableEncoders {
     pub amf: bool,
     pub mf: bool,
     pub x264: bool,
-    /// Apple Silicon / macOS + Intel Macs: VideoToolbox hardware H.264.
     pub videotoolbox: bool,
-    /// ffmpeg built with zimg (zscale filter) — enables the good tonemap.
     pub zimg: bool,
-    /// HEVC hardware encode available (RTX 5080-class NVENC, QSV, AMF, VT).
-    /// Enables the bandwidth ladder's HEVC rung for TVs/apps that accept it.
     pub hevc_nvenc: bool,
-    /// NVDEC hardware decode (cuda hwaccel) — frees all CPU cores during transcode.
     pub nvdec: bool,
 }
 
@@ -56,9 +51,6 @@ fn encoder_works(ffmpeg: &Path, encoder: &str, warm_scaler: bool) -> bool {
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
     let Ok(mut child) = cmd.spawn() else { return false };
-    // Driver initialization can be delayed on a CPU-saturated host. The
-    // result is process-wide, so check for a completed child before timing
-    // out even if this worker was descheduled past its deadline.
     let deadline = Instant::now() + Duration::from_secs(if warm_scaler { 25 } else { 10 });
     loop {
         match child.try_wait() {
@@ -86,7 +78,6 @@ fn software_requested(prefs: &CastPreferences) -> bool {
         .any(|s| s.eq_ignore_ascii_case(&prefs.preferred_encoder))
 }
 
-/// A CPU-only request must not wait for hardware initialization.
 pub fn encoders_for(prefs: &CastPreferences) -> AvailableEncoders {
     if !software_requested(prefs) { return probe_available_encoders(); }
     static CPU: OnceLock<AvailableEncoders> = OnceLock::new();
@@ -110,8 +101,6 @@ pub fn probe_available_encoders() -> AvailableEncoders {
         let list = |flag: &str| ffmpeg_list(&ffmpeg, flag);
         let encoders = list("-encoders");
         let supports = |name: &str| encoders.contains(name) && encoder_works(&ffmpeg, name, false);
-        // Probe independent adapters concurrently, keeping at most one test
-        // per vendor in flight. Advertised hardware often has no usable driver.
         let available = std::thread::scope(|scope| {
             let intel = scope.spawn(|| supports("h264_qsv"));
             let amd = scope.spawn(|| supports("h264_amf"));
@@ -121,8 +110,6 @@ pub fn probe_available_encoders() -> AvailableEncoders {
             let nvdec = nvenc && list("-decoders").contains("h264_cuvid");
             let hevc_nvenc = nvenc && supports("hevc_nvenc");
             if nvdec && filters.contains("scale_cuda") && filters.contains("hwupload_cuda") {
-                // The first CUDA kernel compilation can take seconds. Keep
-                // using CPU scaling until a real resize has succeeded.
                 let binary = ffmpeg.clone();
                 std::thread::spawn(move || {
                     if encoder_works(&binary, "h264_nvenc", true) {
@@ -169,7 +156,6 @@ pub fn select_video_encoder(
     } else if avail.amf {
         ("h264_amf", "AMD (AMF)")
     } else if avail.videotoolbox {
-        // Apple Silicon / Mac: VideoToolbox is the only hardware encoder.
         ("h264_videotoolbox", "Apple (VideoToolbox)")
     } else if avail.mf && !avail.x264 {
         ("h264_mf", "Windows (Media Foundation)")
@@ -196,57 +182,25 @@ pub struct CastPlan {
     pub force_sdr: bool,
     pub force_stereo: bool,
     pub normalize_loudness: bool,
-    /// Audio can be stream-copied into the HLS segments (no decode/encode).
-    /// Only set logs when the selected audio is already AAC-in-MP4-compatible.
-    /// Saves a full audio decode+encode pass — the easiest CPU win in HLS mode.
     pub audio_copy: bool,
-    /// Full scale decision incl. optional (rare) server-side upscale.
-    /// `scale_height` (legacy) mirrors Down/Up target for snapshot/UI.
     pub scale_plan: crate::color::ScalePlan,
-    /// Source peak luminance for the tonemap curve (0 = assume 1000 nits).
     pub peak_nits: u32,
-    /// Skip the zimg float round-trip when the local ffmpeg lacks zscale.
     pub tonemap_no_zimg: bool,
-    /// Source frame rate (0 = unknown → assume 24). GOP is derived as
-    /// round(fps × segment_seconds) so keyframes land exactly on segment
-    /// boundaries — the old hard-coded `-g 24` at forced 30fps produced
-    /// 0.8s GOPs inside 2s segments (+~30% bitrate, broken ABR joins).
     pub source_fps: f64,
-    /// NVDEC hardware decode available for this plan (GPU decode path).
     pub nvdec: bool,
-    /// HEVC hardware encode available (bandwidth ladder rung for TVs/apps).
     pub hevc_hw: bool,
-    /// Limit peak rate and buffer size. Share uses constrained quality
-    /// for x264 and separate average and peak rates for hardware.
     pub capped: bool,
-    /// Audio track count in the source (0 = unknown). The HLS/ABR builders
-    /// map every audio track when this is > 1 so the client track menu is
-    /// complete instead of showing only the one pre-selected track.
     pub audio_track_count: usize,
-    /// Embedded text subtitle count in the source (image subs excluded).
-    /// Single-variant HLS can carry one WebVTT stream per output.
     pub subtitle_track_count: usize,
 }
 
 
-/// Extra knobs for the ffmpeg HLS invocation beyond the route plan.
-/// `keep_segments` disables delete_segments (segment cache); the session
-/// still owns cleanup unless the caller passes a shared cache dir and
-/// keeps the returned session alive only as a guard handle.
 #[derive(Debug, Clone)]
 pub struct HlsCacheOptions {
     pub keep_segments: bool,
-    /// Segment duration in seconds (default 2). GOP length is derived from
-    /// this × source fps so every segment starts with a keyframe.
     pub segment_seconds: f64,
-    /// fMP4/CMAF segments (.m4s + init.mp4) instead of MPEG-TS. Smaller
-    /// overhead, LL-HLS ready; browsers/apps prefer it, older DLNA TVs do not.
     pub fmp4: bool,
-    /// Multi-rendition ABR ladder (one decode → 1080/720/480 rungs with
-    /// identical GOP timing in one master playlist). Share/browser path.
     pub abr_ladder: bool,
-    /// Throttle window: pause ffmpeg once encoded this far ahead of the
-    /// playhead (seconds). 0 = encoding-ahead tracking only (no suspend).
     pub throttle_ahead_secs: f64,
 }
 
@@ -312,9 +266,6 @@ pub fn plan_cast_route(
     let source_fps = probe.video.as_ref().map(|v| v.fps).unwrap_or(0.0);
     let exceeds_bitrate = prefs.max_bitrate_mbps > 0
         && probe.total_bitrate_bps > (prefs.max_bitrate_mbps as u64) * 1_000_000;
-    // Auto policy: HDR-capable screens get native HDR passthrough (TV does
-    // its own tonemapping — best picture). SDR-only targets (WebReceiver,
-    // Roku, force_sdr) get a proper BT.709 tonemap instead of raw PQ.
     let needs_tonemap = crate::color::needs_tonemap(probe, caps, prefs.force_sdr);
 
     let video_codec_native = match protocol {
@@ -466,8 +417,6 @@ pub fn plan_cast_route(
         force_sdr: needs_tonemap,
         force_stereo: prefs.force_stereo,
         normalize_loudness: prefs.normalize_loudness,
-        // AAC already in an MP4-ish source copies straight into TS segments.
-        // Anything else (DTS/AC3/Opus/FLAC…) still needs the AAC encode.
         audio_copy: audio_codec == "aac" && !prefs.force_stereo && !prefs.normalize_loudness,
         scale_plan,
         peak_nits,
@@ -500,17 +449,11 @@ fn hls_args(
     cache: &HlsCacheOptions,
     cast_only: bool,
 ) -> Vec<String> {
-    // ABR ladder (Share/browser): one decode -> multiple renditions in a
-    // single ffmpeg, identical GOP timing, one master playlist. hls.js
-    // then adapts to *measured* throughput instead of a static guess.
     if cache.abr_ladder && plan.mode == CastRouteMode::HlsTranscode
         && !plan.burn_subtitles && plan.subtitle_track_count == 0 {
         return build_ffmpeg_abr_args(input_path, output_dir, start_secs, plan, cache);
     }
     let seg_secs = if cache.segment_seconds > 0.0 { cache.segment_seconds } else { 2.0 };
-    // GOP MUST equal fps x segment_seconds so every segment begins with a
-    // keyframe. The old -g 24 at forced 30fps made 0.8s GOPs inside 2s
-    // segments: +~30% bitrate and un-switchable ABR boundaries.
     let fps_hint = if plan.source_fps > 1.0 { plan.source_fps } else { 24.0 };
     let gop = ((fps_hint.min(60.0) * seg_secs).round() as u32).clamp(12, 240);
     let mut args = vec!["-hide_banner".to_string(), "-y".to_string()];
@@ -519,8 +462,6 @@ fn hls_args(
         args.push(format!("{start_secs:.3}"));
     }
     args.extend(["-nostdin".into(), "-fflags".into(), "+genpts".into()]);
-    // The share server can retry in software on decoder failure. Keep the
-    // entire SDR downscale on the NVIDIA device when no CPU filter is needed.
     let cuda = cache.keep_segments && plan.mode == CastRouteMode::HlsTranscode
         && plan.ffmpeg_encoder == "h264_nvenc" && plan.nvdec && !plan.source_hdr
         && !plan.burn_subtitles && !plan.force_sdr && fps_hint <= 60.0
@@ -540,14 +481,12 @@ fn hls_args(
     let audio = output.is_none_or(|o| o.audio);
     if video { args.extend(["-map".into(), "0:v:0?".into()]); }
     else { args.push("-vn".into()); }
-    // A physical receiver gets one language. Library shares keep the full menu.
     let audio_maps = if !audio { 0 } else if cast_only { 1 } else { hls_audio_map_count(plan) };
     for ai in 0..audio_maps {
         let ai = if cast_only { plan.selected_audio_idx } else { ai };
         args.push("-map".into());
         args.push(format!("0:a:{}?", ai));
     }
-    // FFmpeg rejects the entire playlist if two tracks share one WebVTT output.
     let mux_subtitle = video && !cast_only && !plan.burn_subtitles && plan.subtitle_track_count > 0;
     if mux_subtitle {
         let si = plan.selected_subtitle_idx.unwrap_or(0);
@@ -579,10 +518,6 @@ fn hls_args(
                     }
                 }
                 "h264_nvenc" => {
-                    // p4/hq on modern NVENC (RTX 5080): near-x264-medium quality
-                    // at a fraction of the power. Old p1+ll was a webcam preset:
-                    // ~15% worse efficiency for latency VOD never sees. B-frames
-                    // stay ON (default 3) for the same reason.
                     args.push("-preset".into());
                     args.push("p4".into());
                     args.push("-tune".into());
@@ -618,15 +553,11 @@ fn hls_args(
                     }
                 }
                 "h264_videotoolbox" => {
-                    // Apple Silicon hardware encode: realtime, no B-frames for
-                    // low-latency HLS segment joins. `allow_sw` off = fail loud
-                    // rather than silently burning CPU in software if VT is busy.
                     args.push("-allow_sw".into());
                     args.push("0".into());
                     args.push("-realtime".into());
                     args.push("1".into());
                     if !plan.capped {
-                        // VideoToolbox uses the FFmpeg quality scale (0–100).
                         args.extend(["-q:v".into(), "65".into()]);
                     }
                     args.push("-bf".into());
@@ -634,8 +565,6 @@ fn hls_args(
                 }
                 _ => {}
             }
-            // pix_fmt is decided AFTER the filter chain is known (HDR10 keep vs
-            // SDR8). See below — pushed here to keep arg order stable.
             args.push("-g".into());
             args.push(gop.to_string());
             args.push("-keyint_min".into());
@@ -660,9 +589,6 @@ fn hls_args(
                 }
             }
 
-            // Native frame rate preserved (NO fps=30 force): forcing 30fps on a
-            // 24fps film duplicated frames (+25% frames to encode) and broke
-            // 23.976 cadence. Only cap pathological >60fps sources to 60.
             let mut vf_parts: Vec<String> = Vec::new();
             if fps_hint > 60.0 {
                 vf_parts.push("fps=60".to_string());
@@ -675,8 +601,6 @@ fn hls_args(
                 if let Some(f) = plan.scale_plan.ffmpeg_filter() { vf_parts.push(f); }
                 if plan.force_sdr { vf_parts.push(crate::color::hdr_to_sdr_filter_no_zimg().to_owned()); }
             }
-            // HDR passthrough to a capable screen: keep 10-bit + BT.2020 tags so
-            // the TV tonemaps natively. Forcing yuv420p8 here was washing HDR out.
             let keep_hdr10 = plan.source_hdr && !plan.force_sdr
                 && matches!(
                     plan.ffmpeg_encoder,
@@ -705,9 +629,6 @@ fn hls_args(
                 args.push("-vf".into());
                 args.push(vf_parts.join(","));
             }
-            // Pixel format LAST so the filter chain's output format wins:
-            // SDR tonemap → yuv420p8 (broadcast-safe); HDR passthrough on a
-            // capable encoder → yuv420p10le with BT.2020/PQ tags preserved.
             if keep_hdr10 {
                 args.push("-pix_fmt".into());
                 args.push("yuv420p10le".into());
@@ -732,10 +653,6 @@ fn hls_args(
         }
     }
 
-    // Audio: copy when already AAC (zero decode/encode cost), else AAC encode.
-    // loudnorm/stereo-downmix flags only make sense on the encode path.
-    // Note: RemuxAudio plans always have audio_copy=false (see planner), so
-    // that route keeps its video-copy + AAC-audio contract unchanged.
     if !audio {
         args.push("-an".into());
     } else if plan.audio_copy && audio_maps <= 1 {
@@ -745,7 +662,6 @@ fn hls_args(
         args.push("-c:a".into());
         args.push("aac".into());
         args.push("-b:a".into());
-        // 128k is the floor for music-heavy content; 96k starved it.
         args.push("128k".into());
         if plan.force_stereo {
             args.push("-ac".into());
@@ -762,11 +678,6 @@ fn hls_args(
     }
 
     let playlist_path = output_dir.join("master.m3u8");
-    // fMP4/CMAF: init.mp4 + seg_%05d.m4s. The var-stream-map master is
-    // generated by the ABR builder; the single-rung path writes one
-    // media playlist directly as master.m3u8 (unchanged contract).
-    // Short silent AAC segments can be too small for MPEG-TS autodetection.
-    // Supply the codec and timing information in a separate initialization file.
     let fragmented = cache.fmp4 || (cast_only && !video);
     let seg_pattern = if fragmented {
         output_dir.join("seg_%05d.m4s")
@@ -799,9 +710,6 @@ fn hls_args(
         "-hls_segment_filename".into(),
         seg_pattern.to_string_lossy().to_string(),
         "-progress".into(),
-        // pipe:2 = stderr is discarded (Stdio::null); use pipe:1 stdout.
-        // Progress callbacks are throttled in the reader thread below, so
-        // this only costs a line-parse, not a UI wakeup per frame.
         "pipe:1".into(),
     ]);
     if fragmented {
@@ -823,9 +731,6 @@ pub fn build_ffmpeg_hls_args(
     build_ffmpeg_hls_args_with_cache(input_path, output_dir, start_secs, plan, &HlsCacheOptions::default())
 }
 
-/// Preserve headroom for motion without spending the peak rate on easy scenes.
-/// x264 uses CRF with a VBV ceiling, never a simultaneous average bitrate.
-/// Hardware uses a lower average target with the same two-second VBV window.
 pub fn share_rate_args(encoder: &str, peak_kbps: u32, fps: f64, variant: Option<usize>) -> Vec<String> {
     let suffix = variant.map_or(String::new(), |i| format!(":v:{i}"));
     let mut args = if encoder == "libx264" {
@@ -842,7 +747,6 @@ pub fn share_rate_args(encoder: &str, peak_kbps: u32, fps: f64, variant: Option<
     args
 }
 
-/// One rung of the ABR ladder.
 #[derive(Debug, Clone, Copy)]
 pub struct AbrRung {
     pub name: &'static str,
@@ -851,10 +755,6 @@ pub struct AbrRung {
     pub hevc: bool,
 }
 
-/// Ladder for the top height: every standard rung ≤ top, plus (when HEVC
-/// hardware is present) a bandwidth-saving HEVC twin of the top two rungs.
-/// Browsers ignore the HEVC variants (no CODECS match in MSE); TVs/apps
-/// pick them and save ~35% bytes at equal quality.
 pub fn abr_ladder_for(top_height: u32, hevc_hw: bool) -> Vec<AbrRung> {
     let mut rungs: Vec<AbrRung> = Vec::new();
     for &(name, h, kbps) in &[
@@ -886,11 +786,6 @@ pub fn abr_ladder_for(top_height: u32, hevc_hw: bool) -> Vec<AbrRung> {
     rungs
 }
 
-/// Multi-rendition ABR encode: ONE decode, split to every rung, identical
-/// GOP timing (shared -g/-keyint_min/-sc_threshold), capped-VBR per rung
-/// (ABR needs a known bandwidth per rendition — CQ would defeat switching),
-/// fMP4 segments, ffmpeg writes master.m3u8 via -var_stream_map.
-/// Audio tracks are encoded once and shared by every variant.
 fn build_ffmpeg_abr_args(
     input_path: &Path,
     output_dir: &Path,
@@ -906,15 +801,12 @@ fn build_ffmpeg_abr_args(
     let cpu = crate::cpu::CpuBudget::local();
     let mut args = vec!["-hide_banner".to_string(), "-nostdin".into(), "-y".into()];
     if plan.ffmpeg_encoder == "libx264" {
-        // Encode the requested top quality and a low-bandwidth escape rung.
         if rungs.len() > 2 { rungs.drain(1..rungs.len()-1); }
         args.extend(cpu.input_args(true));
     }
     if start_secs > 0.0 {
         args.extend(["-ss".into(), format!("{start_secs:.3}")]);
     }
-    // Decode once and keep all ladder branches in device memory when
-    // no tone mapping or CPU frame-rate filter is required.
     let cuda = plan.ffmpeg_encoder == "h264_nvenc" && plan.nvdec && !plan.source_hdr
         && !plan.force_sdr && fps_hint <= 60.0;
     if cuda {
@@ -981,8 +873,6 @@ fn build_ffmpeg_abr_args(
             if plan.normalize_loudness { args.extend(["-af".into(), "loudnorm".into()]); }
         }
     }
-    // Use distinct media playlists and init files. Flat paths keep relative
-    // references valid on Windows and in all HTTP clients.
     args.extend([
         "-f".into(), "hls".into(), "-hls_time".into(), seg_secs.to_string(),
         "-hls_playlist_type".into(), "event".into(), "-hls_list_size".into(), "0".into(),
@@ -998,7 +888,6 @@ fn build_ffmpeg_abr_args(
     args
 }
 
-// FFmpeg derives the fMP4 init directory from URL-style separators.
 fn hls_path(path: &Path) -> String {
     let path = path.to_string_lossy();
     if cfg!(windows) { path.replace('\\', "/") } else { path.into_owned() }
@@ -1011,9 +900,6 @@ fn escape_ffmpeg_filter_path(path: &Path) -> String {
         .replace('\'', "\\'")
 }
 
-/// How many audio tracks an HLS plan tries to carry: every source track
-/// for share/player clients (their menus switch live), and the single
-/// selected track for cast targets that only ever play one.
 fn hls_audio_map_count(plan: &CastPlan) -> usize {
     if plan.audio_track_count > 1 {
         plan.audio_track_count
@@ -1027,18 +913,10 @@ pub struct TranscodeProgress {
     pub percent: f32,
     pub finished: bool,
     pub error: Option<String>,
-    /// Media time (absolute, incl. begin offset) of the last fully encoded
-    /// frame reported by ffmpeg. This is the throttle frontier: when it
-    /// runs > throttle_ahead_secs past the client's playhead, the session
-    /// suspends ffmpeg instead of burning CPU/GPU on unneeded segments.
     pub encoded_upto_secs: f64,
-    /// True while the session has ffmpeg suspended by the throttler.
     pub throttled: bool,
 }
 
-/// Pause (SIGSTOP / NtSuspendProcess) or resume a child process.
-/// Returns false on platforms/failures where throttling is unavailable —
-/// callers must treat that as "keep encoding" (correctness over efficiency).
 #[cfg(windows)]
 fn suspend_child(child: &Child, suspend: bool) -> bool {
     use std::os::windows::io::AsRawHandle;
@@ -1048,8 +926,6 @@ fn suspend_child(child: &Child, suspend: bool) -> bool {
         fn NtSuspendProcess(process: HANDLE) -> i32;
         fn NtResumeProcess(process: HANDLE) -> i32;
     }
-    // SAFETY: the locked Child owns the live FFmpeg process handle for
-    // the entire call. No PID lookup or handle to another app is used.
     let handle = child.as_raw_handle() as HANDLE;
     let status = unsafe {
         if suspend { NtSuspendProcess(handle) } else { NtResumeProcess(handle) }
@@ -1079,21 +955,13 @@ pub struct HlsTranscodeSession {
     pub progress: Arc<Mutex<TranscodeProgress>>,
     child: Arc<Mutex<Option<Child>>>,
     stop: Arc<AtomicBool>,
-    /// Absolute media time the client is currently playing (throttle input).
-    /// 0/negative = unknown → encoder runs free (startup, pre-roll, dead
-    /// air). Written by cast manager / share session bookkeeping.
     playhead_secs: Arc<AtomicU64>,
-    /// Throttle window cached at spawn (0 = tracking only).
     throttle_ahead_secs: f64,
-    /// True when ffmpeg is currently suspended by `apply_throttle`.
     suspended: Arc<AtomicBool>,
-    /// Notified whenever a segment/playlist file appears so HTTP handlers
-    /// can wait on a Condvar instead of busy-polling the filesystem.
     ready: Arc<(std::sync::Mutex<u64>, Condvar)>,
 }
 
 impl HlsTranscodeSession {
-    /// Open a verified, immutable recording without launching a process.
     pub fn completed(dir: PathBuf, duration: f64) -> Arc<Self> {
         Arc::new(Self {
             output_dir: dir, begin_secs: 0.0, keep_on_drop: true,
@@ -1124,8 +992,6 @@ impl HlsTranscodeSession {
         Self::spawn_with_args(ffmpeg, base_dir, args, start_secs, duration_secs, false, 60.0)
     }
 
-    /// Start in a caller-owned directory (Valor Share segment cache).
-    /// Segments are kept on drop; the caller prunes the cache dir.
     pub fn start_in_dir(
         input_path: &Path,
         dir: &Path,
@@ -1141,8 +1007,6 @@ impl HlsTranscodeSession {
         Self::spawn_with_args(ffmpeg, dir.to_path_buf(), args, start_secs, duration_secs, true, cache.throttle_ahead_secs)
     }
 
-    /// Start an ABR-ladder session (Share/browser): fMP4 segments, one
-    /// decode feeding capped-VBR rungs, ffmpeg writes the master playlist.
     pub fn start_abr_in_dir(
         input_path: &Path,
         dir: &Path,
@@ -1180,8 +1044,6 @@ impl HlsTranscodeSession {
             .join(session_id);
         let _ = fs::remove_dir_all(&base_dir);
         fs::create_dir_all(&base_dir).map_err(|e| format!("Failed creating HLS dir: {e}"))?;
-        // Cast subtitles use the dedicated subtitle URL or the burn-in filter.
-        // FFmpeg's single-variant WebVTT muxer rejects multiple subtitle tracks.
         let mut cast = plan.clone();
         cast.subtitle_track_count = 0;
         let args = hls_args(input_path, &base_dir, start_secs, &cast, cache, true);
@@ -1232,8 +1094,6 @@ impl HlsTranscodeSession {
         let ready: Arc<(std::sync::Mutex<u64>, Condvar)> = Arc::new((std::sync::Mutex::new(0), Condvar::new()));
         let throttle_ahead = throttle_ahead_secs;
 
-        // Drain stderr into progress.error (bounded tail) instead of
-        // Stdio::null: a failed transcode must surface, not hang silently.
         if let Some(err_pipe) = stderr {
             let p_clone = Arc::clone(&progress);
             std::thread::Builder::new()
@@ -1263,7 +1123,6 @@ impl HlsTranscodeSession {
                 .ok();
         }
 
-        // Arc<bool> shorthand fix-up done above via Arc::new(AtomicBool).
         if let Some(out) = stdout {
             let p_clone = Arc::clone(&progress);
             let stop_clone = Arc::clone(&stop);
@@ -1274,8 +1133,6 @@ impl HlsTranscodeSession {
                 .name("valor-cast-transcode".into())
                 .spawn(move || {
                     let reader = BufReader::with_capacity(8 * 1024, out);
-                    // FFmpeg already rate limits progress to one packet per 250 ms.
-                    // Avoid filtering out a packet arriving just before the boundary.
                     for line in reader.lines().map_while(Result::ok) {
                         if stop_clone.load(Ordering::Relaxed) {
                             break;
@@ -1289,7 +1146,6 @@ impl HlsTranscodeSession {
                                 if (g.percent - pct).abs() >= 0.5 {
                                     g.percent = pct;
                                 }
-                                // Throttle frontier (absolute media time).
                                 let upto = begin + media_secs;
                                 if upto > g.encoded_upto_secs {
                                     g.encoded_upto_secs = upto;
@@ -1341,9 +1197,6 @@ impl HlsTranscodeSession {
         self.progress.lock().error.clone()
     }
 
-    /// Tell the throttler where the client is playing (absolute media secs).
-    /// Callers: cast manager tick (device/receiver position) and Share
-    /// session bookkeeping (last served segment end ≈ playhead anchor).
     pub fn set_playhead_secs(&self, secs: f64) {
         if secs.is_finite() && secs > 0.0 {
             self.playhead_secs.store(secs.to_bits(), Ordering::Relaxed);
@@ -1354,11 +1207,6 @@ impl HlsTranscodeSession {
         f64::from_bits(self.playhead_secs.load(Ordering::Relaxed))
     }
 
-    /// Jellyfin/Plex-style throttling: suspend ffmpeg while it has encoded
-    /// more than `throttle_ahead_secs` past the playhead; resume when the
-    /// margin shrinks below half the window (hysteresis avoids flapping).
-    /// No-op (keeps encoding) when: playhead unknown (0), encode finished,
-    /// process dead, or OS suspend unsupported.
     pub fn apply_throttle(&self) {
         let ahead = self.throttle_ahead_secs;
         if ahead <= 0.0 {
@@ -1386,7 +1234,6 @@ impl HlsTranscodeSession {
             return;
         }
         let mut guard = self.child.lock();
-        // Segment delivery and the timer can both request a transition.
         if self.suspended.load(Ordering::Relaxed) == want_suspended { return; }
         let Some(child) = guard.as_mut() else { return };
         match child.try_wait() {
@@ -1404,15 +1251,10 @@ impl HlsTranscodeSession {
         self.suspended.load(Ordering::Relaxed)
     }
 
-    /// Absolute media time encoded so far (throttle frontier).
     pub fn encoded_upto_secs(&self) -> f64 {
         self.progress.lock().encoded_upto_secs
     }
 
-    /// Wait until a new segment/playlist notification fires (or timeout).
-    /// Replaces filesystem busy-poll loops in the HTTP servers: returns
-    /// true when notified, false on timeout/stop. Callers still re-stat
-    /// the target file afterwards (notifications are hints, not truth).
     pub fn wait_for_next_segment(&self, timeout: Duration) -> bool {
         let (lock, cvar) = &*self.ready;
         let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1437,11 +1279,8 @@ impl HlsTranscodeSession {
 impl Drop for HlsTranscodeSession {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        // Wake any Condvar waiters so HTTP handler threads don't linger.
         self.ready.1.notify_all();
         if let Some(mut c) = self.child.lock().take() {
-            // Resume first: killing a suspended process is fine on Windows
-            // but SIGCONT-then-kill is the portable order on Unix.
             if self.suspended.load(Ordering::Relaxed) {
                 let _ = suspend_child(&c, false);
             }
@@ -1454,9 +1293,6 @@ impl Drop for HlsTranscodeSession {
     }
 }
 
-/// Cache key segment dir for Valor Share transcoding: one dir per
-/// (fingerprint, height, encoder, accel) so replay/seek-back reuse
-/// already-encoded segments instead of re-running ffmpeg.
 pub fn segment_cache_dir(root: &Path, fingerprint: &str, height: u32, encoder: &str, accel: bool) -> PathBuf {
     let safe_fp: String = fingerprint
         .chars()
@@ -1469,7 +1305,6 @@ pub fn segment_cache_dir(root: &Path, fingerprint: &str, height: u32, encoder: &
     root.join(format!("{safe_fp}_{height}p_{safe_enc}_{}", if accel { "a" } else { "s" }))
 }
 
-/// Account for nested rendition folders without following symlinks.
 fn cache_size(dir: &Path) -> (u64, std::time::SystemTime) {
     let (mut total, mut newest) = (0, std::time::UNIX_EPOCH);
     let Ok(entries) = fs::read_dir(dir) else { return (total, newest) };
@@ -1492,13 +1327,10 @@ pub fn prune_segment_cache(root: &Path, max_bytes: u64) {
     prune_inactive_segments(root, max_bytes, &[]);
 }
 
-/// Live streams take precedence over the soft disk limit.
 pub fn prune_inactive_segments(root: &Path, max_bytes: u64, live: &[PathBuf]) {
     prune_segments_unless(root, max_bytes, |path| live.iter().any(|p| p.starts_with(path)));
 }
 
-/// Check ownership immediately before eviction, including sessions started
-/// while walking the cache. No filesystem traversal holds the session lock.
 pub fn prune_segments_unless(root: &Path, max_bytes: u64, is_live: impl Fn(&Path) -> bool) {
     let Ok(entries) = fs::read_dir(root) else { return };
     let mut total = 0;
@@ -1716,8 +1548,6 @@ mod tests {
 
     #[test]
     fn gop_aligns_to_segment_and_no_forced_fps30() {
-        // 24fps film, 2s segments -> -g 48 (one keyframe per segment),
-        // never the old -g 24 @ forced-30fps (=0.8s GOPs, +30% bytes).
         let mut plan = nvenc_1080p_plan();
         let args = build_ffmpeg_hls_args(Path::new("in.mkv"), Path::new("out"), 0.0, &plan);
         assert_eq!(arg_after(&args, "-g"), Some("48"));
@@ -1725,10 +1555,8 @@ mod tests {
         assert_eq!(arg_after(&args, "-sc_threshold"), Some("0"));
         assert_eq!(arg_after(&args, "-hls_time"), Some("2"));
         assert!(!args.iter().any(|a| a.contains("fps=30")), "native fps must be preserved");
-        // Quality mode: CQ present, CBR caps absent.
         assert!(args.iter().any(|a| a == "-cq"));
         assert!(!args.iter().any(|a| a == "-b:v" || a == "-maxrate"));
-        // NVENC VOD preset, not the webcam ll/p1 pair.
         assert_eq!(arg_after(&args, "-preset"), Some("p4"));
         assert_eq!(arg_after(&args, "-tune"), Some("hq"));
 
@@ -1743,12 +1571,10 @@ mod tests {
         down.force_sdr = true;
         assert!(!build(&down).iter().any(|a| a == "-hwaccel_output_format"));
 
-        // 25fps PAL -> -g 50.
         plan.source_fps = 25.0;
         let args = build_ffmpeg_hls_args(Path::new("in.mkv"), Path::new("out"), 0.0, &plan);
         assert_eq!(arg_after(&args, "-g"), Some("50"));
 
-        // Share separates the hardware average bitrate from its ceiling.
         plan.capped = true;
         plan.max_bitrate_mbps = 6;
         let args = build_ffmpeg_hls_args(Path::new("in.mkv"), Path::new("out"), 0.0, &plan);
@@ -1756,7 +1582,6 @@ mod tests {
         assert_eq!(arg_after(&args, "-maxrate"), Some("6000k"));
         assert!(!args.iter().any(|a| a == "-cq"), "CQ must not stack on capped VBR");
 
-        // Software fallback must not retain GPU flags or auto-size x264.
         plan.ffmpeg_encoder = "libx264";
         let capped = build_ffmpeg_hls_args(Path::new("in.mkv"), Path::new("out"), 0.0, &plan);
         assert_eq!(arg_after(&capped, "-crf"), Some("20"));
@@ -1790,13 +1615,10 @@ mod tests {
         let rungs = abr_ladder_for(1080, true);
         let heights: Vec<u32> = rungs.iter().filter(|r| !r.hevc).map(|r| r.height).collect();
         assert_eq!(heights, vec![1080, 720, 480, 360]);
-        // HEVC twins only for >=720p, cheaper than their H.264 siblings.
         let hevc: Vec<&AbrRung> = rungs.iter().filter(|r| r.hevc).collect();
         assert_eq!(hevc.len(), 2);
         assert!(hevc.iter().all(|r| r.video_kbps < 8000));
-        // No HEVC hardware -> H.264 only.
         assert!(abr_ladder_for(1080, false).iter().all(|r| !r.hevc));
-        // Low top height clamps the ladder.
         assert!(abr_ladder_for(480, false).iter().all(|r| r.height <= 480));
     }
 

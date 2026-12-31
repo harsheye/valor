@@ -1,4 +1,3 @@
-//! Scrollable player settings in controls.txt. Track selection lives in the short panels.
 use super::*;
 use components::{effects::*, DropdownItem};
 use egui::vec2;
@@ -93,7 +92,6 @@ fn field(ui: &mut Ui, t: &Theme, name: &str, h: f32, initial: &str) -> Option<St
             );
         }
     }
-    // has_focus reads the same egui context locked by data_mut.
     let focused = resp.has_focus();
     ui.data_mut(|d| {
         if focused { d.insert_temp(key, text.clone()); }

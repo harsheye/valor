@@ -19,9 +19,6 @@ pub enum TraktSyncEvent {
     MarkFailed {
         fingerprint: String,
     },
-    /// Ratings the user gave on Trakt, keyed the same way as
-    /// `ShellState::trakt_ratings` (`movie:<tmdb>` / `show:<tmdb>` /
-    /// `episode:<tmdb>:<s>:<e>` + lowercase-title fallback).
     RatingsUpdated(std::collections::HashMap<String, f32>),
 }
 
@@ -52,7 +49,6 @@ impl TraktHistoryState {
                 self.confirmed_marks.insert(fingerprint);
                 None
             }
-            // A full history sync has no individual media fingerprint.
             TraktSyncEvent::MarkFailed { fingerprint } if fingerprint.is_empty() => {
                 self.syncing = false;
                 Some("Could not sync Trakt history. Try again.".to_owned())

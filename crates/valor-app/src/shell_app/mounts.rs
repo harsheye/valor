@@ -1,4 +1,3 @@
-//! Manage read-only rclone mounts. Credentials and host keys stay in rclone.
 use super::{ScanUiEvent, ValorShellApp};
 use std::{
     collections::HashMap,
@@ -264,7 +263,6 @@ impl ValorShellApp {
         }
         if self.mounts.next.is_none_or(|t| now >= t) {
             self.mounts.next = Some(now + Duration::from_secs(60));
-            // FTP and some SFTP backends cannot emit native change events.
             let count = self.mounts.active.len();
             self.mounts.active.retain(|path, mount| {
                 if matches!(mount.0.try_wait(), Ok(None)) {
@@ -310,7 +308,6 @@ fn mount_sources_are_profiles_not_urls_or_flags() {
     assert!(target("Home NAS:TV/Season 1").unwrap() != target("Home NAS:Shows/Season 1").unwrap());
 }
 
-// Apple's WebDAV client provides a driverless, read-only mount on macOS.
 #[cfg(target_os = "macos")]
 fn bridge(source: &str, root: &Path) -> Result<Mount, String> {
     use ring::rand::{SecureRandom, SystemRandom};

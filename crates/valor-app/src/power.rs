@@ -101,7 +101,6 @@ impl PowerWakeLock {
             let required = [mode != WakeMode::None, mode == WakeMode::DisplayAndSystem];
             for (index, id) in self.assertions.iter_mut().enumerate() {
                 if required[index] && *id == 0 {
-                    // IOKit keeps each assertion active until released or process exit.
                     *id = unsafe { valor_assert_awake(index == 1) };
                     if *id == 0 {
                         tracing::warn!("Could not acquire macOS playback assertion {index}");

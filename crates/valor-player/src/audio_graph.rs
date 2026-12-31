@@ -3,7 +3,6 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use valor_core::settings::{AudioEffectsSettings, VideoEffectsSettings};
 
-/// Shared ten-band graphic EQ for video playback and the audio transport.
 pub fn equalizer_filters(bands_db: [f32; 10]) -> Vec<String> {
     [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
         .into_iter()
@@ -13,7 +12,6 @@ pub fn equalizer_filters(bands_db: [f32; 10]) -> Vec<String> {
         .collect()
 }
 
-/// Ten-band graphic EQ with an optional preamp gain stage.
 pub fn equalizer_filters_with_preamp(preamp_db: f32, bands_db: [f32; 10]) -> Vec<String> {
     let mut parts = Vec::new();
     if preamp_db.abs() > 0.1 {
@@ -23,7 +21,6 @@ pub fn equalizer_filters_with_preamp(preamp_db: f32, bands_db: [f32; 10]) -> Vec
     parts
 }
 
-/// FFmpeg audio effect filters for Compressor, Spatializer, and Stereo Widener.
 pub fn audio_effects_filters(fx: &AudioEffectsSettings) -> Vec<String> {
     let mut parts = Vec::new();
     if fx.compressor_enabled {
@@ -72,7 +69,6 @@ pub fn audio_effects_filters(fx: &AudioEffectsSettings) -> Vec<String> {
     parts
 }
 
-/// FFmpeg video effect filters for pixel edge crop and color/film filters.
 pub fn video_effects_filters(fx: &VideoEffectsSettings) -> Vec<String> {
     let mut parts = Vec::new();
     let (ct, cb, cl, cr) = (
@@ -146,8 +142,6 @@ pub fn video_effects_filters(fx: &VideoEffectsSettings) -> Vec<String> {
     parts
 }
 
-/// Extract a normalized `0.0..=1.0` peak envelope from a local media file using `ffmpeg`.
-/// Intended to run on a background thread.
 pub fn extract_waveform_peaks(path: &Path, bins: usize) -> Option<Vec<f32>> {
     if bins == 0 || !path.is_file() {
         return None;
@@ -207,7 +201,6 @@ pub fn extract_waveform_peaks(path: &Path, bins: usize) -> Option<Vec<f32>> {
     Some(peaks)
 }
 
-/// Locate a sidecar `.srt` or `.vtt` subtitle file matching `video_path`.
 pub fn find_sidecar_subtitle(video_path: &Path) -> Option<std::path::PathBuf> {
     let parent = video_path.parent()?;
     let stem = video_path.file_stem()?.to_str()?;
@@ -265,8 +258,6 @@ fn parse_timestamp_secs(s: &str) -> Option<f64> {
     }
 }
 
-/// Parse subtitle cue intervals `(start_secs, end_secs)` from an `.srt` or `.vtt` file,
-/// merging adjacent cues separated by less than 0.4 seconds.
 pub fn parse_subtitle_cues(path: &Path) -> Vec<(f64, f64)> {
     let Ok(raw) = std::fs::read_to_string(path) else {
         return Vec::new();
@@ -274,8 +265,6 @@ pub fn parse_subtitle_cues(path: &Path) -> Vec<(f64, f64)> {
     parse_subtitle_cues_str(&raw)
 }
 
-/// Extract embedded text subtitle cues (stream 0) from a local video file using `ffmpeg`.
-/// Returns an empty list for image-based subtitles or files without subtitles.
 pub fn extract_embedded_subtitle_cues(path: &Path) -> Vec<(f64, f64)> {
     if !path.is_file() {
         return Vec::new();

@@ -17,8 +17,6 @@ use super::settings_pages::{
 };
 use super::tokens::VlcThemeTokens;
 
-/// Exact 13 Settings categories from `design/screens/settings-*.txt`.
-/// Enforces exactly one selected item at all times.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsPage {
     General,
@@ -127,7 +125,6 @@ impl SettingsPage {
 
 }
 
-/// Local UI state for `Global Settings` (`settings-global-2.txt`).
 #[derive(Debug, Clone)]
 pub struct GlobalSettingsState {
     pub search: String,
@@ -159,7 +156,6 @@ impl Default for GlobalSettingsState {
     }
 }
 
-/// Exact compact action button from `settings-*.txt` (`100×32` default, r6, Inter Semi Bold 14px).
 pub(crate) fn small_action_button(
     ui: &mut Ui,
     label: &str,
@@ -193,7 +189,6 @@ pub(crate) fn small_action_button_w(
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
-/// Compact dropdown matching `settings-*.txt` (`320×36`, inner `316×32`).
 pub(crate) fn compact_dropdown(
     ui: &mut Ui,
     _tk: &VlcThemeTokens,
@@ -216,7 +211,6 @@ pub(crate) fn section_header(ui: &mut Ui, tk: &VlcThemeTokens, title: &str) {
     );
 }
 
-/// Interactive `(i)` info icon with styled dark/light tooltip popup on hover.
 pub(crate) fn draw_info_badge(
     ui: &mut Ui,
     tk: &VlcThemeTokens,
@@ -552,7 +546,6 @@ pub fn render_global_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut GlobalSe
     changed
 }
 
-/// Render secondary options within the current settings section.
 pub fn render_settings_page(
     ui: &mut Ui,
     tk: &VlcThemeTokens,

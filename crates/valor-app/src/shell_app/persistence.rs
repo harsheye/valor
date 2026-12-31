@@ -8,7 +8,6 @@ impl ValorShellApp {
         self.state.status_toast = Some((message.to_owned(), Instant::now()));
     }
 
-    // Commit in input order. In particular, a fast Undo must never overtake Delete.
     pub(super) fn delete_session(&mut self, id: String) {
         let Some(selected) = self.sessions.iter().find(|s| s.id == id) else { return };
         let same_opening = |s: &valor_core::models::WatchSession| {
@@ -93,9 +92,6 @@ impl ValorShellApp {
         }
     }
 
-    // collection_items.item_id references items.id, including for files opened
-    // directly from the folder browser before the next library scan and
-    // network stream URLs added to a playlist.
     pub(super) fn playlist_item_id(&mut self, path: &str) -> Result<String, DbError> {
         let trimmed = path.trim();
         if trimmed.is_empty() {

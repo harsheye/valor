@@ -1,4 +1,3 @@
-//! Read-only WebDAV at the Share root. Paths are catalog keys, never filesystem input.
 use super::*;
 use std::fmt::Write as _;
 const FOLDERS: [&str; 3] = ["Movies", "TV", "Music"];
@@ -78,8 +77,6 @@ fn session(
     if !scheme.eq_ignore_ascii_case("basic") {
         return Err(Reply::Challenge);
     }
-    // Consecutive range reads repeat Basic auth. Cache only a keyed tag and
-    // rule indexes, with a short lifetime and the same revocation as tokens.
     let key = hmac::Key::new(hmac::HMAC_SHA256, &snap.hmac_secret);
     let tag: [u8; 32] = hmac::sign(&key, encoded.as_bytes())
         .as_ref()

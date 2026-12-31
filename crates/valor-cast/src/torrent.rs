@@ -1,20 +1,3 @@
-//! Embedded pure-Rust BitTorrent streaming engine (powered by `librqbit`).
-//!
-//! Inspired by Webtor.io's `torrent-web-seeder` pipeline, `TorrentStreamer`:
-//!   1. runs an embedded `librqbit::Session` on a dedicated Tokio worker runtime
-//!      (no external `aria2c` dependency required on Windows/macOS/Linux),
-//!   2. resolves `magnet:` links, local `.torrent` files, or `http(s)://.../*.torrent`
-//!      URLs into a full multi-file [`TorrentCollection`] preserving folder structure,
-//!      sidecar subtitles (`.srt`, `.ass`, `.ssa`, `.vtt`, `.sup`), and nested `.zip`
-//!      archives ("magnet ZIPs"),
-//!   3. serves any file over a loopback HTTP range proxy
-//!      (`http://127.0.0.1:<port>/valor-torrent/<infohash>/<file_id>/<name>`)
-//!      backed by `ManagedTorrent::stream(file_id)` (`AsyncRead + AsyncSeek`) with
-//!      Tokio event-driven piece wakeups, 32 MiB lookahead, first/last piece warmup,
-//!      and stable `ETag` headers so Valor's `remote_zip` reader can stream nested
-//!      stored/block-deflate `.zip` archives straight out of a torrent without extraction,
-//!   4. focuses swarm bandwidth on the active file(s) via `Session::update_only_files`
-//!      and retains a bounded 90 s `reader-linger` window across reconnects/retries.
 
 use valor_core::path_utils::extract_episode_code;
 use librqbit::{
@@ -43,7 +26,6 @@ const SUBTITLE_EXTS: [&str; 7] = ["srt", "ass", "ssa", "vtt", "sub", "idx", "sup
 const ARCHIVE_EXTS: [&str; 1] = ["zip"];
 const COMPRESSED_ARCHIVE_EXTS: [&str; 6] = ["rar", "7z", "tar", "gz", "xz", "bz2"];
 
-/// Category of a file inside a multi-file torrent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TorrentEntryKind {
     Video,
@@ -81,7 +63,6 @@ impl TorrentEntryKind {
     }
 }
 
-/// One file inside a resolved torrent.
 #[derive(Debug, Clone)]
 pub struct TorrentEntry {
     pub file_id: usize,
@@ -102,7 +83,6 @@ impl TorrentEntry {
     }
 }
 
-/// Resolved torrent metadata and loopback stream URLs for every file.
 #[derive(Debug, Clone)]
 pub struct TorrentCollection {
     pub info_hash: String,
@@ -115,7 +95,6 @@ pub struct TorrentCollection {
 }
 
 impl TorrentCollection {
-    /// Returns videos when present, otherwise audio files (for album torrents).
     pub fn playable_entries(&self) -> Vec<&TorrentEntry> {
         let videos: Vec<&TorrentEntry> = self
             .entries
@@ -131,7 +110,6 @@ impl TorrentCollection {
             .collect()
     }
 
-    /// True when the torrent has audio files and no video files.
     pub fn is_audio_only(&self) -> bool {
         let has_video = self
             .entries
@@ -144,8 +122,6 @@ impl TorrentCollection {
         !has_video && has_audio
     }
 
-    /// Picks the best matching sidecar subtitle for a given media file
-    /// (exact stem match first, then same `SxxExx` episode code).
     pub fn matching_subtitles(&self, media: &TorrentEntry) -> Vec<&TorrentEntry> {
         let stem = Path::new(&media.file_name)
             .file_stem()
@@ -172,15 +148,12 @@ impl TorrentCollection {
         matched
     }
 
-    /// Picks the largest playable video (or audio) file, used by the single-file shortcut.
     pub fn largest_playable(&self) -> Option<&TorrentEntry> {
         self.playable_entries()
             .into_iter()
             .max_by_key(|e| e.length)
     }
 
-    /// Returns file IDs that should be prioritized when playing `media_file_id`:
-    /// the media file itself plus any matched sidecar subtitles.
     pub fn focus_ids_for(&self, media_file_id: usize) -> Vec<usize> {
         let mut ids = vec![media_file_id];
         if let Some(media) = self.entries.iter().find(|e| e.file_id == media_file_id) {
@@ -194,7 +167,6 @@ impl TorrentCollection {
     }
 }
 
-/// Live progress for the active torrent stream.
 #[derive(Debug, Clone, Default)]
 pub struct TorrentProgress {
     pub info_hash: String,
@@ -208,8 +180,6 @@ pub struct TorrentProgress {
     pub status_text: String,
 }
 
-/// Tracks recently read byte offsets so flaky clients / seeks don't immediately
-/// lose their read-ahead window (Webtor `reader-linger` pattern).
 #[derive(Default)]
 struct LingerTracker {
     windows: HashMap<(String, usize), (u64, Instant)>,
@@ -266,8 +236,6 @@ impl Drop for Engine {
     }
 }
 
-/// Owns the embedded `librqbit` session and loopback HTTP range proxy.
-/// Cheaply shared behind an `Arc<TorrentStreamer>`.
 pub struct TorrentStreamer {
     engine: Mutex<Option<Arc<Engine>>>,
     active_hash: Mutex<Option<String>>,
@@ -285,12 +253,10 @@ impl TorrentStreamer {
         }
     }
 
-    /// Embedded pure-Rust BitTorrent is always available (no external `aria2c`).
     pub fn engine_available() -> bool {
         true
     }
 
-    /// Kept for compatibility with callers checking the old helper name.
     pub fn aria2_available() -> bool {
         true
     }
@@ -299,8 +265,6 @@ impl TorrentStreamer {
         &self.download_dir
     }
 
-    /// Builds the deterministic on-the-fly TAR export URL for an entire torrent
-    /// or a folder prefix (`?prefix=...`), mirroring Webtor's `torrent-archiver`.
     pub fn archive_url_for(
         &self,
         info_hash: &str,
@@ -328,8 +292,6 @@ impl TorrentStreamer {
         }
     }
 
-    /// Evicts oldest cached torrent files on disk until total size is at or below
-    /// `max_bytes` (no-op when `max_bytes == 0`). Returns bytes deleted.
     pub fn enforce_cache_limit(&self, max_bytes: u64) -> u64 {
         if max_bytes == 0 || !self.download_dir.exists() {
             return 0;
@@ -354,12 +316,10 @@ impl TorrentStreamer {
         freed
     }
 
-    /// Current disk usage of cached torrent data in bytes.
     pub fn cache_size_bytes(&self) -> u64 {
         dir_size(&self.download_dir)
     }
 
-    /// Clears all downloaded torrent cache files and resets the active session.
     pub fn clear_cache(&self) -> Result<(), String> {
         self.stop_stream();
         *self.engine.lock() = None;
@@ -442,8 +402,6 @@ impl TorrentStreamer {
         Ok(engine)
     }
 
-    /// Resolves a `magnet:` link, local `.torrent` file path, or `http(s)://.../*.torrent`
-    /// URL into a full multi-file [`TorrentCollection`] without blocking the UI thread.
     pub fn resolve_torrent(&self, source: &str) -> Result<TorrentCollection, String> {
         let trimmed = source.trim().trim_matches('"').trim();
         let kind = classify_source(trimmed);
@@ -589,8 +547,6 @@ impl TorrentStreamer {
         Ok(collection)
     }
 
-    /// Single-file convenience wrapper: resolves a magnet/torrent and immediately
-    /// focuses & returns the stream URL for the largest playable media file.
     pub fn stream_magnet(&self, magnet: &str) -> Result<String, String> {
         let collection = self.resolve_torrent(magnet)?;
         let chosen = collection
@@ -601,7 +557,6 @@ impl TorrentStreamer {
         Ok(chosen.stream_url.clone())
     }
 
-    /// Focuses swarm bandwidth on a specific set of file indices (plus sidecar subtitles).
     pub fn focus_files(&self, info_hash: &str, file_ids: &[usize]) -> Result<(), String> {
         let engine = self.engine.lock().clone().ok_or("Torrent engine is not running.")?;
         let handle = engine
@@ -619,18 +574,15 @@ impl TorrentStreamer {
             .map_err(|e| format!("Could not update active torrent files: {e}"))
     }
 
-    /// Builds the loopback range proxy URL for an already-loaded torrent file.
     pub fn stream_url_for(&self, info_hash: &str, file_id: usize, name: &str) -> Option<String> {
         let engine = self.engine.lock().clone()?;
         Some(build_stream_url(engine.proxy_port, info_hash, file_id, name))
     }
 
-    /// Latest aggregate progress for the active torrent (for opening HUD / stats).
     pub fn progress(&self) -> Option<TorrentProgress> {
         self.active_progress.lock().clone()
     }
 
-    /// Refreshes aggregate progress from `librqbit` (cheap; call from a worker thread).
     pub fn poll_progress(&self) {
         let Some(hash) = self.active_hash.lock().clone() else {
             return;
@@ -640,7 +592,6 @@ impl TorrentStreamer {
         }
     }
 
-    /// Returns aggregate stats and per-file downloaded byte counts for `info_hash`.
     pub fn collection_progress(&self, info_hash: &str) -> Option<(TorrentProgress, Vec<u64>)> {
         let engine = self.engine.lock().clone()?;
         let handle = engine.proxy.handles.lock().get(info_hash).cloned()?;
@@ -695,7 +646,6 @@ impl TorrentStreamer {
         ))
     }
 
-    /// Stops tracking the active stream HUD (the engine stays warm for fast switching).
     pub fn stop_stream(&self) {
         *self.active_hash.lock() = None;
         *self.active_progress.lock() = None;
@@ -719,7 +669,6 @@ fn build_stream_url(port: u16, info_hash: &str, file_id: usize, name: &str) -> S
     format!("http://127.0.0.1:{port}/valor-torrent/{info_hash}/{file_id}/{safe_name}")
 }
 
-/// Parses `/valor-torrent-archive/<infohash>/<name>.tar[?prefix=...]`.
 pub fn parse_archive_route(route: &str) -> Option<(String, String, Option<String>)> {
     let (path, query) = route
         .split_once('?')
@@ -751,30 +700,22 @@ fn url_encode_query(s: &str) -> String {
     out
 }
 
-/// Deterministic POSIX `ustar` header for one entry inside an on-the-fly TAR stream.
 fn build_ustar_header(rel_path: &str, size: u64) -> [u8; 512] {
     let mut h = [0u8; 512];
     let clean = rel_path.trim_start_matches('/').replace('\\', "/");
     let bytes = clean.as_bytes();
     let name_len = bytes.len().min(100);
     h[..name_len].copy_from_slice(&bytes[..name_len]);
-    // mode, uid, gid
     h[100..107].copy_from_slice(b"0000644");
     h[108..115].copy_from_slice(b"0000000");
     h[116..123].copy_from_slice(b"0000000");
-    // size in octal (11 digits + NUL)
     let size_oct = format!("{size:011o}");
     h[124..135].copy_from_slice(size_oct.as_bytes());
-    // mtime
     h[136..147].copy_from_slice(b"00000000000");
-    // checksum placeholder (8 spaces)
     h[148..156].copy_from_slice(b"        ");
-    // typeflag = regular file
     h[156] = b'0';
-    // magic + version
     h[257..263].copy_from_slice(b"ustar\0");
     h[263..265].copy_from_slice(b"00");
-    // compute checksum
     let sum: u32 = h.iter().map(|&b| b as u32).sum();
     let cksum = format!("{sum:06o}\0 ");
     h[148..156].copy_from_slice(cksum.as_bytes());
@@ -789,7 +730,7 @@ fn tar_total_size(files: &[(usize, String, u64)]) -> u64 {
             512 + len + pad
         })
         .sum();
-    body + 1024 // two 512-byte EOF zero blocks
+    body + 1024
 }
 
 async fn serve_tar_archive(
@@ -871,12 +812,10 @@ async fn serve_tar_archive(
         if cursor > end || proxy.stop.load(Ordering::Relaxed) {
             break;
         }
-        // 1) Header slice
         let tar_hdr = build_ustar_header(&rel, file_len);
         write_range_slice(&mut socket, &tar_hdr, cursor, start, end).await?;
         cursor += 512;
 
-        // 2) File data slice
         let file_end = cursor + file_len;
         if file_end > start && cursor <= end && file_len > 0 {
             let local_start = start.saturating_sub(cursor);
@@ -901,14 +840,12 @@ async fn serve_tar_archive(
         }
         cursor = file_end;
 
-        // 3) 512-byte padding slice
         let pad = ((512 - (file_len % 512)) % 512) as usize;
         if pad > 0 {
             write_range_slice(&mut socket, &zeros[..pad], cursor, start, end).await?;
             cursor += pad as u64;
         }
     }
-    // 4) EOF two zero blocks (1024 bytes)
     for _ in 0..2 {
         if cursor <= end {
             write_range_slice(&mut socket, &zeros, cursor, start, end).await?;
@@ -949,7 +886,6 @@ fn collect_files(path: &Path, out: &mut Vec<(PathBuf, u64, std::time::SystemTime
     }
 }
 
-/// Recover an entry from a live loopback URL or a persisted port-zero placeholder.
 pub fn parse_stream_url(url: &str) -> Option<(String, usize, String)> {
     let rest = url.strip_prefix("http://127.0.0.1:")?;
     let (port, _) = rest.split_once('/')?;
@@ -957,7 +893,6 @@ pub fn parse_stream_url(url: &str) -> Option<(String, usize, String)> {
     parse_proxy_route(&rest[port.len()..])
 }
 
-/// Parses `/valor-torrent/<infohash>/<file_id>/<optional-name>`.
 pub fn parse_proxy_route(route: &str) -> Option<(String, usize, String)> {
     let path = route.split('?').next().unwrap_or(route);
     let rest = path.strip_prefix("/valor-torrent/")?;
@@ -1117,7 +1052,6 @@ async fn serve_client(mut socket: TcpStream, proxy: Arc<ProxyState>) -> std::io:
         socket.write_all(&buf[..n]).await?;
         remaining -= n as u64;
         pos += n as u64;
-        // Periodically refresh reader-linger window every ~2 MiB.
         if (pos - start) % (2 * 1024 * 1024) < n as u64 {
             proxy.linger.lock().record(&info_hash, file_id, pos);
         }
@@ -1162,7 +1096,6 @@ fn torrent_download_dir() -> PathBuf {
     std::env::temp_dir().join("valor-torrents")
 }
 
-/// Extracts `dn=` display name from a magnet URI if present.
 pub fn extract_magnet_display_name(magnet: &str) -> Option<String> {
     let trimmed = magnet.trim();
     if !trimmed.to_ascii_lowercase().starts_with("magnet:") {
@@ -1235,7 +1168,6 @@ fn mime_for(path: &Path) -> &'static str {
     }
 }
 
-/// Classify a pasted/opened string before touching the network.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlaySourceKind {
     LocalFile,

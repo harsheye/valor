@@ -141,7 +141,7 @@ pub fn render_history_row(
         "dots-three",
         if dots_resp.hovered() { pal.text } else { pal.text_2 },
     );
-    egui::Popup::menu(&dots_resp).width(210.0).frame(crate::more::frame()).show(|menu| {
+    egui::Popup::menu(&dots_resp).width(210.0).frame(crate::more::menu_frame(ui.ctx())).show(|menu| {
         if let Ok(ref target_path) = resume_target {
             if super::netflix::menu_item(menu, "play", resume_lbl, false) {
                 let start_secs = if !replay { item.paused_at_secs as f64 } else { 0.0 };

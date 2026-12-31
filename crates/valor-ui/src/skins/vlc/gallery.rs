@@ -21,7 +21,6 @@ use super::fonts;
 use super::icons::{svg_icon, ALL_SVG_ICONS};
 use super::tokens::VlcThemeTokens;
 
-/// Interactive local state for the Step 3 Component Gallery.
 #[derive(Debug, Clone)]
 pub struct GalleryState {
     pub toggle_a: bool,
@@ -126,7 +125,6 @@ fn gallery_card(ui: &mut Ui, tk: &VlcThemeTokens, body: impl FnOnce(&mut Ui)) {
         .show(ui, body);
 }
 
-/// Render the complete Component Gallery page showing every Step 3 component & variant.
 pub fn render_gallery(ui: &mut Ui, state: &mut GalleryState) {
     fonts::install_vlc_fonts(ui.ctx());
     let tk = VlcThemeTokens::DARK;
@@ -152,7 +150,6 @@ pub fn render_gallery(ui: &mut Ui, state: &mut GalleryState) {
                         .color(tk.fg_a3),
                     );
 
-                    // Core controls
                     gallery_heading(ui, &tk, "Toggle · Button · Icon Wrapper · Setting Category");
                     gallery_card(ui, &tk, |ui| {
                         ui.horizontal(|ui| {
@@ -209,7 +206,6 @@ pub fn render_gallery(ui: &mut Ui, state: &mut GalleryState) {
                         });
                     });
 
-                    // Option rows
                     gallery_heading(ui, &tk, "Option (Default / hover / selected)");
                     gallery_card(ui, &tk, |ui| {
                         option_row(
@@ -256,7 +252,6 @@ pub fn render_gallery(ui: &mut Ui, state: &mut GalleryState) {
                         );
                     });
 
-                    // Values & Sliders & Text Input
                     gallery_heading(
                         ui,
                         &tk,
@@ -308,7 +303,6 @@ pub fn render_gallery(ui: &mut Ui, state: &mut GalleryState) {
                         });
                     });
 
-                    // Dropdowns
                     gallery_heading(ui, &tk, "Dropdowns & Specialized Presets");
                     gallery_card(ui, &tk, |ui| {
                         let sample = [
@@ -403,7 +397,6 @@ pub fn render_gallery(ui: &mut Ui, state: &mut GalleryState) {
                         });
                     });
 
-                    // EQ
                     gallery_heading(ui, &tk, "EQ (Collapsed & Expanded — 60 Hz to 16 KHz)");
                     gallery_card(ui, &tk, |ui| {
                         equalizer(ui, &tk, 784.0, &mut state.eq_collapsed);
@@ -411,7 +404,6 @@ pub fn render_gallery(ui: &mut Ui, state: &mut GalleryState) {
                         equalizer(ui, &tk, 784.0, &mut state.eq_expanded);
                     });
 
-                    // Expandable Effect Sections
                     gallery_heading(ui, &tk, "Expandable Audio & Video Effect Sections");
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = 16.0;
@@ -477,7 +469,6 @@ pub fn render_gallery(ui: &mut Ui, state: &mut GalleryState) {
                         });
                     });
 
-                    // Menus
                     gallery_heading(ui, &tk, "Menus & Context Menus");
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = 16.0;
@@ -503,7 +494,6 @@ pub fn render_gallery(ui: &mut Ui, state: &mut GalleryState) {
                         });
                     });
 
-                    // Icon strip sample (all 206 raw SVGs)
                     gallery_heading(ui, &tk, "All Exported SVG Icons (206)");
                     gallery_card(ui, &tk, |ui| {
                         ui.horizontal_wrapped(|ui| {
@@ -552,7 +542,6 @@ mod tests {
     }
 }
 
-/// controls.txt sample data for the native screenshot runner.
 pub fn render_panel_sample(ui: &mut Ui, mode: &str) {
     fonts::install_vlc_fonts(ui.ctx());
     if mode == "customize" {

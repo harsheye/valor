@@ -16,8 +16,18 @@ function pruneCaptured() {
   }
 }
 
+function isGoFile(url) {
+  try {
+    const u = new URL(url);
+    return u.protocol === "https:" && !u.port && !u.username && !u.password &&
+      (u.hostname === "gofile.io" || u.hostname.endsWith(".gofile.io"));
+  } catch {
+    return false;
+  }
+}
+
 function isMediaCandidate(url, mime, filename) {
-  if (!url || !/^https?:\/\//i.test(url)) return false;
+  if (!isGoFile(url)) return false;
   if (mime && mime.toLowerCase().startsWith("video/")) return true;
   if (filename && VIDEO_EXT.test(filename)) return true;
   try {
@@ -68,12 +78,12 @@ function setStatus(state, text) {
 
 async function sendToValor(downloadItem, cancelBrowserDownload) {
   const url = downloadItem.finalUrl || downloadItem.url;
-  if (!url || !/^https?:\/\//i.test(url)) {
-    setStatus("error", "Unsupported URL scheme");
-    return { ok: false, error: "Unsupported URL scheme" };
+  if (!isGoFile(url) || !isGoFile(downloadItem.url)) {
+    setStatus("error", "Unsupported download origin");
+    return { ok: false, error: "Unsupported download origin" };
   }
   pruneCaptured();
-  const entry = captured.get(url) || captured.get(downloadItem.url);
+  const entry = captured.get(url);
   const headers = { ...(entry ? entry.headers : {}) };
   if (!headers.referer && downloadItem.referrer) {
     headers.referer = downloadItem.referrer;
@@ -130,8 +140,8 @@ chrome.webRequest.onBeforeSendHeaders.addListener(
 
 chrome.downloads.onCreated.addListener(async (item) => {
   const url = item.finalUrl || item.url;
-  if (!isMediaCandidate(url, item.mime, item.filename)) return;
-  latestDownload = {
+  if (!isGoFile(item.url) || !isMediaCandidate(url, item.mime, item.filename)) return;
+  const download = {
     id: item.id,
     url: item.url,
     finalUrl: item.finalUrl,
@@ -139,12 +149,13 @@ chrome.downloads.onCreated.addListener(async (item) => {
     mime: item.mime,
     referrer: item.referrer
   };
+  latestDownload = download;
   const { autoIntercept } = await getSettings();
   if (!autoIntercept) {
     setStatus("idle", "Video download detected (auto off)");
     return;
   }
-  await sendToValor(latestDownload, true);
+  await sendToValor(download, true);
 });
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {

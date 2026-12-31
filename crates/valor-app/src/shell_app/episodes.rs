@@ -70,7 +70,6 @@ impl ValorShellApp {
     }
 }
 
-// Resolve against all folders before a scan worker submits new files to TMDB.
 fn link(items: &mut [MediaItem], state: &mut ShellState, db: &Database) {
     let mut matches = HashMap::<String, Option<u64>>::new();
     let mut titles = HashMap::new();
@@ -124,7 +123,6 @@ fn link(items: &mut [MediaItem], state: &mut ShellState, db: &Database) {
             if k.is_empty() {
                 continue;
             }
-            // Multiple IDs for the same title require a manual choice.
             matches
                 .entry(k)
                 .and_modify(|old| {

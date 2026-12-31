@@ -1,4 +1,3 @@
-//! Frame-independent transitions. All timings use egui's frame clock.
 use egui::*;
 
 fn ease(x: f32) -> f32 {
@@ -71,8 +70,6 @@ pub fn player(ui: &Ui, active: bool, ready: bool, reduced: bool) {
             .with_clip_rect(bounds);
         let elapsed = state.ready_at.map(|at| (now - at) as f32);
         if let Some(o) = &state.opening {
-            // Artwork can expand while decoding. Without artwork, reveal the
-            // full-resolution video only once it is available.
             let age = (now - o.at) as f32;
             let t = if o.art.is_some() { Some(age) } else { elapsed };
             if let Some(t) = t {
@@ -129,7 +126,6 @@ pub fn skeleton(ui: &Ui, r: Rect, reduced: bool) {
     skeleton_rad(ui, r, radius, reduced);
 }
 
-/// Netflix-style charcoal skeleton with a smooth 20° diagonal shimmer wave.
 pub fn skeleton_rad(ui: &Ui, r: Rect, radius: f32, reduced: bool) {
     if !ui.is_rect_visible(r) {
         return;
@@ -148,13 +144,10 @@ pub fn skeleton_rad(ui: &Ui, r: Rect, radius: f32, reduced: bool) {
     let phase = ui.input(|i| {
         (i.time as f32 / 1.4 - (r.left() * 0.00055 + r.top() * 0.00025)).rem_euclid(1.0)
     });
-    // Move the gradient stops with the wave so its peak stays at #353535.
     let skew = r.height() * 20_f32.to_radians().tan();
     let half = r.width() * 0.36;
     let center = r.left() - half + phase * (r.width() + skew + 2. * half);
     let mut mesh = epaint::Mesh::default();
-    // Sample the rounded outline in horizontal slices. A rectangular scissor
-    // alone would let the highlight paint outside the corners and circles.
     let bounds = r.shrink(0.5);
     let radius = (rad.nw as f32 - 0.5).clamp(0., bounds.width().min(bounds.height()) * 0.5);
     let steps = (radius.sqrt() * 2.).ceil() as usize;
@@ -224,6 +217,42 @@ pub fn page(ctx: &Context, opacity: f32, reduced: bool) {
     ctx.data_mut(|d| d.insert_temp(Id::unique("motion_reduced"), reduced));
     ctx.data_mut(|d| d.insert_temp(Id::unique("page_reveal"), opacity));
 }
+
+/// Dedicated page/tab switch reveal timer (0.0..=1.0) so kinetic text reveals
+/// run at their own crisp duration without slowing down smaller opacity cues.
+pub fn page_reveal_progress<K: PartialEq + Clone + Send + Sync + 'static>(
+    ui: &Ui,
+    id: Id,
+    key: K,
+    duration_secs: f64,
+    is_reduced: bool,
+) -> f32 {
+    if is_reduced {
+        ui.ctx().data_mut(|d| d.insert_temp(id, (key, None::<f64>)));
+        return 1.0;
+    }
+    let now = ui.input(|input| input.time);
+    let prev = ui.ctx().data(|d| d.get_temp::<(K, Option<f64>)>(id));
+    let mut state = match prev {
+        Some((k, started)) if k == key => (k, started),
+        Some(_) => (key, Some(now)),
+        None => (key, None),
+    };
+    let progress = if let Some(started) = state.1 {
+        let elapsed = (now - started).max(0.);
+        if elapsed < duration_secs {
+            ui.ctx().request_repaint();
+            (elapsed / duration_secs).clamp(0.0, 1.0) as f32
+        } else {
+            state.1 = None;
+            1.0
+        }
+    } else {
+        1.0
+    };
+    ui.ctx().data_mut(|d| d.insert_temp(id, state));
+    progress
+}
 pub fn reveal(ui: &Ui, r: Rect) -> Rect {
     let t = ui
         .ctx()
@@ -240,10 +269,6 @@ pub fn reveal(ui: &Ui, r: Rect) -> Rect {
     r.shrink2(r.size() * 0.04 * f).translate(vec2(0., 12. * f))
 }
 
-/// Snappy word-stretch pull-in reveal inspired by kinetic editorial titles.
-/// Words start horizontally expanded apart with wide inter-word gaps, then snap
-/// sharply into their resting positions with quartic ease-out and fade in.
-/// Respects Reduce Motion and is a zero-cost no-op once settled (`t >= 1.0`).
 pub fn paint_text_reveal(
     ui: &Ui,
     galley: std::sync::Arc<Galley>,
@@ -261,7 +286,6 @@ pub fn paint_text_reveal(
     }
     let delay = delay.clamp(0., 0.55);
     let raw = ((t - delay) / (1. - delay).max(0.01)).clamp(0., 1.);
-    // Quartic ease-out: snappy kinetic pull-in that locks cleanly at rest.
     let snap = 1. - (1. - raw).powi(4);
     if snap <= 0.001 {
         return;
@@ -295,7 +319,6 @@ pub fn paint_text_reveal(
         }
         return;
     }
-    // Single-word / multi-line fallback: crisp clipped slide-up + horizontal pull-in.
     let line_rect = Rect::from_min_size(pos, galley.size());
     let clip = ui
         .painter()
@@ -304,6 +327,18 @@ pub fn paint_text_reveal(
     let slide_x = (1. - snap) * 18.;
     let slide_y = (1. - snap) * (galley.size().y.min(36.) * 0.65 + 3.);
     let alpha = (raw * 2.0).clamp(0., 1.);
+    let mut galley = galley;
+    if galley.rows.len() == 1 {
+        let scale = 0.55 + 0.45 * ease(raw);
+        let layout = std::sync::Arc::make_mut(&mut galley);
+        let row = std::sync::Arc::make_mut(&mut layout.rows[0].row);
+        for vertex in &mut row.visuals.mesh.vertices {
+            vertex.pos.x *= scale;
+        }
+        row.visuals.mesh_bounds.min.x *= scale;
+        row.visuals.mesh_bounds.max.x *= scale;
+        layout.mesh_bounds = row.visuals.mesh_bounds.translate(layout.rows[0].pos.to_vec2());
+    }
     ui.painter().with_clip_rect(clip).galley_with_override_text_color(
         pos + vec2(slide_x, slide_y),
         galley,
@@ -311,7 +346,6 @@ pub fn paint_text_reveal(
     );
 }
 
-/// Draw a single-line heading with the shared clipped text-reveal animation.
 pub fn text_reveal(
     ui: &mut Ui,
     text: impl Into<WidgetText>,
@@ -357,7 +391,8 @@ pub fn dropdown(ui: &mut Ui, size: Vec2, t: f32) {
     let anchor = ui.cursor().min;
     ui.shrink_clip_rect(Rect::from_min_size(
         anchor,
-        vec2(size.x * (0.78 + 0.22 * t), size.y * (0.12 + 0.88 * t)),
+        vec2(if crate::more::netflix(ui.ctx()) { size.x } else { size.x * (0.78 + 0.22 * t) },
+            size.y * (0.12 + 0.88 * t)),
     ));
     ui.multiply_opacity(0.35 + 0.65 * t);
 }
@@ -380,21 +415,20 @@ mod tests {
             });
             out.textures_delta.clear();
             out.shapes.into_iter().find_map(|s| match s.shape {
-                Shape::Text(t) => Some((t.pos, t.override_text_color, s.clip_rect)),
+                Shape::Text(t) => Some((t.pos, t.override_text_color, s.clip_rect, t.galley.mesh_bounds.width())),
                 _ => None,
             })
         };
-        // Hidden at start of transition.
         assert!(sample(0., false).is_none());
-        // Mid-transition: shifted down inside a tight line clip rect with reduced alpha.
-        let (mid_pos, mid_col, mid_clip) = sample(0.4, false).expect("mid frame text");
+        let (mid_pos, mid_col, mid_clip, mid_width) = sample(0.4, false).expect("mid frame text");
         assert!(mid_pos.y > pos.y, "expected downward slide, got {mid_pos:?}");
         assert!(mid_clip.top() <= pos.y && mid_clip.bottom() >= pos.y);
         assert!(mid_col.unwrap_or(color).a() < 255);
-        // Settled and reduced-motion render at exact target position.
-        let (done_pos, _, _) = sample(1., false).expect("settled text");
+        let (done_pos, _, _, done_width) = sample(1., false).expect("settled text");
+        assert!(mid_width < done_width);
         assert_eq!(done_pos, pos);
-        let (red_pos, _, _) = sample(0.2, true).expect("reduced text");
+        let (red_pos, _, _, red_width) = sample(0.2, true).expect("reduced text");
+        assert_eq!(red_width, done_width);
         assert_eq!(red_pos, pos);
     }
 
@@ -424,13 +458,10 @@ mod tests {
         let late = sample_words(0.75, false);
         assert_eq!(mid.len(), 3);
         assert_eq!(late.len(), 3);
-        // Word spacing shrinks sharply as the reveal pulls in.
         assert!(mid[2].1 - mid[0].1 > late[2].1 - late[0].1);
-        // Settled renders the single unsplit galley at pos.x.
         let done = sample_words(1., false);
         assert_eq!(done.len(), 1);
         assert_eq!(done[0].1, pos.x);
-        // Reduce Motion skips stretch immediately.
         let red = sample_words(0.1, true);
         assert_eq!(red.len(), 1);
         assert_eq!(red[0].1, pos.x);

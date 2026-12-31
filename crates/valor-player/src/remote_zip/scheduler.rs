@@ -1,5 +1,3 @@
-//! One admission queue across all archives. No cache or playlist lock may
-//! be acquired while holding the admission mutex.
 use super::{Media, Result};
 use parking_lot::{Condvar, Mutex};
 use std::sync::{
@@ -26,7 +24,6 @@ impl Request {
         }
     }
 
-    // A decoder joining an existing page upgrades the original request.
     pub fn promote(&self) {
         if !self.demand.swap(true, Ordering::AcqRel) {
             ORIGIN.wake();
@@ -129,8 +126,6 @@ impl Gate {
             if demand {
                 counts.waiting += 1;
             }
-            // Multi-link probes can be cancelled by a sibling outside
-            // this gate, so their token may change without a notification.
             self.changed
                 .wait_for(&mut counts, std::time::Duration::from_millis(100));
             if demand {
@@ -158,8 +153,6 @@ pub(super) fn wake() {
 
 type Job = Box<dyn FnOnce() + Send>;
 
-// Submission must never block the listener, which can own cache locks.
-// A full queue leaves the page eligible on the next scheduling tick.
 pub(super) fn submit(job: impl FnOnce() + Send + 'static) -> bool {
     static POOL: OnceLock<crossbeam_channel::Sender<Job>> = OnceLock::new();
     let pool = POOL.get_or_init(|| {

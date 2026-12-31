@@ -11,8 +11,6 @@ pub struct TransferStats {
     pub estimated: bool,
 }
 
-/// Point-in-time cache statistics. Only the consecutive bytes at the
-/// decoder cursor count toward the ready prefix, never later range islands.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RangeStats {
     pub downloader: Option<valor_core::settings::Downloader>,
@@ -24,8 +22,6 @@ pub struct RangeStats {
     pub retries: u64,
 }
 
-/// Count upstream payload only. Group concurrent reads in 50 ms buckets so
-/// the last second is bounded even during high-throughput prefetch.
 #[derive(Default)]
 pub(crate) struct Meter(Mutex<Window>, std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicUsize, pub(crate) std::sync::atomic::AtomicBool);
 

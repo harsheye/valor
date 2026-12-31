@@ -3,9 +3,6 @@ use resvg::{tiny_skia, usvg};
 
 pub use super::icon_data::{is_spacer, svg_bytes, ALL_SVG_ICONS};
 
-/// Legacy enum wrapper kept so existing VLC skin callers compile while every
-/// icon is rendered directly from the raw exported files under
-/// `assets/vlc/icons/*.svg`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VlcIcon {
     VlcLogo,
@@ -231,9 +228,6 @@ struct CachedIcon {
     mono: bool,
 }
 
-/// Rasterize an SVG export with 4x supersampling and premultiplied box-filter
-/// downsampling so thin 1–1.5px strokes stay sharp with full anti-aliasing at
-/// every DPI and icon size.
 fn rasterize_svg(bytes: &[u8], px_size: u32) -> Result<(egui::ColorImage, bool), String> {
     let mono = bytes.windows(12).any(|s| s == b"currentColor");
     let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
@@ -252,12 +246,13 @@ fn rasterize_svg(bytes: &[u8], px_size: u32) -> Result<(egui::ColorImage, bool),
     let mut pixmap = tiny_skia::Pixmap::new(w, h)
         .ok_or_else(|| "failed to allocate pixmap".to_string())?;
 
-    let tree_size = tree.size();
-    let sx = w as f32 / tree_size.width();
-    let sy = h as f32 / tree_size.height();
+    let canvas = tree.size();
+    let scale = (w as f32 / canvas.width()).min(h as f32 / canvas.height());
+    let dx = (w as f32 - canvas.width() * scale) * 0.5;
+    let dy = (h as f32 - canvas.height() * scale) * 0.5;
     resvg::render(
         &tree,
-        tiny_skia::Transform::from_scale(sx, sy),
+        tiny_skia::Transform::from_row(scale, 0., 0., scale, dx, dy),
         &mut pixmap.as_mut(),
     );
 
@@ -359,8 +354,6 @@ pub fn draw_svg_icon_recolored(painter:&Painter,center:Pos2,size:f32,fg:Color32,
     draw_svg_icon(painter,center,size,fg,name);
 }
 
-/// Allocate an exact `size × size` layout slot and render an exported SVG icon
-/// inside it. Keeps spec icon box dimensions without altering padding or gaps.
 pub fn svg_icon(ui: &mut Ui, name: &str, size: f32, color: Color32) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
     if ui.is_rect_visible(rect) {
@@ -369,8 +362,6 @@ pub fn svg_icon(ui: &mut Ui, name: &str, size: f32, color: Color32) -> Response 
     resp
 }
 
-/// Backwards-compatible helper drawing a `VlcIcon` from the corresponding raw
-/// SVG file under `assets/vlc/icons/`.
 pub fn draw_vlc_icon(
     painter: &Painter,
     center: Pos2,
@@ -382,8 +373,6 @@ pub fn draw_vlc_icon(
     draw_svg_icon(painter, center, size, color, icon.svg_name());
 }
 
-/// Backwards-compatible helper drawing a two-tone `VlcIcon` from its exported
-/// `*-two-tone.svg` file with theme-aware fg/accent recoloring.
 pub fn draw_vlc_icon_two_tone(
     painter: &Painter,
     center: Pos2,

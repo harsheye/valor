@@ -36,9 +36,6 @@ pub(crate) fn still(ui: &Ui, image: Option<&str>) -> Option<PathBuf> {
     None
 }
 
-/// Kick off the background TMDB still download for `image` (a
-/// `/…​.jpg` still_path) if it isn't on disk yet. Used by the player
-/// panels so episode thumbnails fetched from TMDB actually arrive.
 pub fn request_still_fetch(ui: &Ui, image: &str) {
     let Some(path) = still_path_for(image) else { return };
     if path.is_file() { return; }
@@ -121,7 +118,6 @@ pub fn register_thumbnail_ready(fingerprint: &str) {
     index.valid_stems.insert(fingerprint.to_owned());
 }
 
-/// Lives with a queued extraction or download, including coalesced jobs.
 pub struct ThumbnailJob(String);
 
 impl ThumbnailJob {
@@ -361,8 +357,6 @@ fn paint_play_triangle(painter: &egui::Painter, c: Pos2, r: f32, col: Color32) {
     ));
 }
 
-/// Paints unboxed, minimalist 4K, HDR, and Remote icons in a tile's top-right
-/// corner without pill boxes or bordered text.
 pub fn paint_tile_media_icons(
     painter: &egui::Painter,
     top_right: Pos2,
@@ -412,8 +406,6 @@ pub fn paint_tile_media_icons(
 
 pub const NETFLIX_RED: Color32 = Color32::from_rgb(229, 9, 20);
 
-/// Prefer matched artwork, then the active video or another episode's frame.
-/// A failed decode falls through instead of leaving a permanent shimmer.
 pub fn tile_art<'a>(
     ui: &Ui,
     textures: &mut LruTextureCache,
@@ -447,7 +439,6 @@ pub fn tile_art<'a>(
         }
     }
     if pending {
-        // Workers do not own an egui context. Refresh static reduced-motion tiles too.
         ui.ctx().request_repaint_after(Duration::from_millis(250));
     }
     (None, pending)
@@ -520,7 +511,7 @@ fn media_menu(
     heading: Option<CardHeading<'_>>,
 ) {
     let palette = crate::ui_kit::palette(&resp.ctx);
-    let frame = crate::more::frame();
+    let frame = crate::more::menu_frame(&resp.ctx);
     let popup = if heading.is_some() {
         egui::Popup::menu(resp)
             .align(egui::RectAlign::BOTTOM_END)
@@ -641,8 +632,6 @@ fn media_menu(
                 ui.close();
             }
         };
-        // A scroll area limits the popup sizing pass. Let full-size menus measure
-        // all rows so egui can place them above a low anchor without clipping.
         if max_height < 530. {
             egui::ScrollArea::vertical()
                 .max_height(max_height)
@@ -718,7 +707,6 @@ fn dots_menu_fits_and_requests_trash_confirmation() {
     frame(None);
     frame(Some((pos2(930., 565.), true)));
     frame(Some((pos2(930., 565.), false)));
-    // Let the 190ms menu reveal finish before clicking the final row.
     for _ in 0..15 { frame(None); }
     let (_, labels) = frame(None);
     let trash = labels[TRASH_LABEL];
@@ -731,8 +719,6 @@ fn dots_menu_fits_and_requests_trash_confirmation() {
     assert!(matches!(frame(Some((trash, false))).0, ShellAction::DeleteFile(p) if p == path));
 }
 
-/// True when a card's file path is a remote stream URL (polled
-/// server media merged into the library), as opposed to a local file.
 pub(crate) fn card_is_remote(file_path: &str) -> bool {
     file_path.starts_with("http://") || file_path.starts_with("https://")
 }
@@ -975,7 +961,6 @@ pub(crate) fn render_unified_media_card(
         egui::pos2(card_rect.max.x - 26.0, title_y - 1.0),
         Vec2::new(26.0, 20.0),
     );
-    // Narrow portraits keep the full title line. Favourite remains in More.
     let compact = gallery && card_rect.width() < 140.;
     if !compact {
         let fav_rect = Rect::from_min_size(
@@ -1053,7 +1038,6 @@ pub(crate) fn render_unified_media_card(
 
     let meta_y = title_y + 22.0;
     if !metadata.is_empty() {
-        // Keep the year intact on portrait clips. Extra fields remain in the tooltip and menu.
         let width = (card_rect.width() - 2.).max(1.);
         let mut font = FontId::proportional(11.);
         let disp_meta = if gallery {
@@ -2044,7 +2028,7 @@ fn render_series_grid(
                                 "more-horizontal",
                                 if active { tokens.text_primary } else { tokens.text_secondary },
                             );
-                            egui::Popup::menu(&d_resp).gap(7.).frame(crate::more::frame()).show(|ui| {
+                            egui::Popup::menu(&d_resp).gap(7.).frame(crate::more::menu_frame(ui.ctx())).show(|ui| {
                                 crate::more::begin(ui, 224., 36.);
                                 if crate::more::row(ui, "fix-match", "Fix match…") {
                                     *_action = ShellAction::ChangeTmdb(item.primary_fingerprint.clone());
@@ -2434,29 +2418,6 @@ pub fn render_library(
         .data(|d| d.get_temp(egui::Id::unique("valor_titlebar_has_lib_tabs")))
         .unwrap_or(false);
     let favourites = state.library_subview == crate::shell_state::LibrarySubView::Favourites;
-    if is_netflix {
-        if state.selected_series.is_none() {
-            crate::netflix_library::paint_ambient_wash(ui, available);
-            let header_count = ui
-                .ctx()
-                .data(|d| d.get_temp::<usize>(egui::Id::unique("valor_library_active_count")))
-                .unwrap_or(match (favourites, state.library_tab) {
-                    (true, _) => state.favourites.len(),
-                    (false, LibraryTab::Movies) => movies.len(),
-                    (false, LibraryTab::Series) => series.len(),
-                    (false, LibraryTab::Videos) => other_videos.len(),
-                    (false, LibraryTab::Playlists) => playlist_count,
-                });
-            crate::netflix_library::render_header(ui, state, tokens, pad_x, header_count, &mut action);
-        }
-    } else if !favourites && !titlebar_has_tabs && state.settings.skin_id != "vlc" {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-            render_left_controls(ui, state);
-        });
-        ui.add_space(spacing::PAD_8);
-    }
-
     let fav_only = state.library_subview == crate::shell_state::LibrarySubView::Favourites;
     let (cue_opacity, cue_dy, nf_cross) = if is_netflix && state.selected_series.is_none() {
         let cross = crate::netflix_library::tab_cross_transition(
@@ -2489,6 +2450,96 @@ pub fn render_library(
         );
         (op, dy, None)
     };
+    let video_filter = egui::Id::unique("tissuepaper_video_filter");
+    let mut duration_group = 0u8;
+    let mut play_visible = false;
+    if state.settings.skin_id == "tissuepaper" && !favourites && state.selected_series.is_none() {
+        let tab = state.library_tab;
+        let title = match tab {
+            LibraryTab::Movies => "Movies",
+            LibraryTab::Series => "Series",
+            LibraryTab::Videos => "Videos",
+            LibraryTab::Playlists => "Playlists",
+        };
+        let feature = match tab {
+            LibraryTab::Movies => movies.first().and_then(|m| active_items.iter()
+                .find(|item| item.fingerprint == m.primary_fingerprint)
+                .map(|item|(item, None, m.display_title.as_str()))),
+            LibraryTab::Series => series.first().and_then(|show| show.next_episode_item.as_ref()
+                .or_else(||show.episodes.first())
+                .map(|item|(item,Some(show.series_key.as_str()),show.title.as_str()))),
+            _ => None,
+        };
+        if let Some((item,key,name)) = feature.filter(|_| available.height() >= 480.) {
+            let start = positions.get(&item.fingerprint).filter(|p| !p.completed).map_or(0., |p|p.position_secs);
+            if crate::showcase::feature(ui,state,textures,crate::showcase::Entry::new(item,key,name,start),true,None) {
+                action = ShellAction::PlayMediaFromMiniBar {path:item.file_path.clone().into(),start_secs:start,audio_only:false};
+            }
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(title).size(crate::shell_tokens::typography::PAGE_TITLE).color(tokens.text_primary));
+            if tab == LibraryTab::Videos {
+                ui.with_layout(Layout::right_to_left(Align::Center),|ui| {
+                    play_visible = ui.add_enabled_ui(!other_videos.is_empty(),|ui| {
+                        crate::skins::tissuepaper::pill(ui,tokens,"▶  Play all",true).clicked()
+                    }).inner;
+                });
+            }
+        });
+        if tab == LibraryTab::Videos {
+            duration_group = ui.data(|d|d.get_temp(video_filter)).unwrap_or_default();
+            ui.horizontal_wrapped(|ui| {
+                for (i,label) in ["All videos","Downloads","Clips","Short films"].into_iter().enumerate() {
+                    if crate::skins::tissuepaper::pill(ui,tokens,label,duration_group == i as u8).clicked() {
+                        if i == 1 {
+                            action = state.root_folders.iter().find(|f| f.name.eq_ignore_ascii_case("Downloads"))
+                                .map_or(ShellAction::AddFolderPicker, |f|ShellAction::SelectFolder(f.path.clone()));
+                        } else {
+                            duration_group = i as u8;
+                            ui.data_mut(|d|d.insert_temp(video_filter,duration_group));
+                        }
+                    }
+                }
+                use crate::view_models::SortOption;
+                egui::ComboBox::from_id_salt("paper_sort").selected_text(match state.library_sort {
+                    SortOption::TitleAsc => "Name",
+                    SortOption::DurationDesc => "Duration",
+                    SortOption::FileSizeDesc => "File size",
+                    _ => "Date added",
+                }).show_ui(ui,|ui| {
+                    for (key,label) in [(SortOption::RecentlyAdded,"Date added"),(SortOption::TitleAsc,"Name"),
+                        (SortOption::DurationDesc,"Duration"),(SortOption::FileSizeDesc,"File size")] {
+                        ui.selectable_value(&mut state.library_sort,key,label);
+                    }
+                });
+            });
+        }
+        ui.add_space(spacing::PAD_12);
+    } else if is_netflix {
+        if state.selected_series.is_none() {
+            crate::netflix_library::paint_ambient_wash(ui, available);
+            if let Some(cross) = nf_cross.as_ref().filter(|c| c.incoming.reveal_t < 1.0) {
+                crate::motion::page(ui.ctx(), cross.incoming.reveal_t, state.settings_reduce_motion);
+            }
+            let header_count = ui
+                .ctx()
+                .data(|d| d.get_temp::<usize>(egui::Id::unique("valor_library_active_count")))
+                .unwrap_or(match (favourites, state.library_tab) {
+                    (true, _) => state.favourites.len(),
+                    (false, LibraryTab::Movies) => movies.len(),
+                    (false, LibraryTab::Series) => series.len(),
+                    (false, LibraryTab::Videos) => other_videos.len(),
+                    (false, LibraryTab::Playlists) => playlist_count,
+                });
+            crate::netflix_library::render_header(ui, state, tokens, pad_x, header_count, &mut action);
+        }
+    } else if !favourites && !titlebar_has_tabs && state.settings.skin_id != "vlc" {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+            render_left_controls(ui, state);
+        });
+        ui.add_space(spacing::PAD_8);
+    }
 
     if let Some(series_key) = state.selected_series.clone() {
         let resolved_idx = state
@@ -2519,6 +2570,7 @@ pub fn render_library(
         #[derive(Clone, PartialEq, Eq)]
         struct TabFilterKey {
             sig: Option<crate::shell_state::LibraryModelSig>,
+            duration_group: u8,
             fav_only: bool,
             tab: LibraryTab,
             filter: FilterPill,
@@ -2563,6 +2615,7 @@ pub fn render_library(
          -> usize {
             let cur_key = TabFilterKey {
                 sig: state.library_cache.sig.clone(),
+                duration_group,
                 fav_only,
                 tab: display_tab,
                 filter: state.library_filter,
@@ -2664,6 +2717,11 @@ pub fn render_library(
                         LibraryTab::Videos => {
                             f_videos = other_videos
                                 .iter()
+                                .filter(|m| match duration_group {
+                                    2 => m.duration_secs > 0. && m.duration_secs < 300.,
+                                    3 => (300.0..=2400.).contains(&m.duration_secs),
+                                    _ => true,
+                                })
                                 .filter(|m| {
                                     movie_matches(m, state.library_filter, &state.filter_choice, &active_search)
                                         && library_facets_match(state, &m.primary_fingerprint, &m.primary_file_path, m.duration_secs)
@@ -2748,6 +2806,10 @@ pub fn render_library(
                         cached.series.len()
                     }
                     LibraryTab::Videos => {
+                        if play_visible && !cached.videos.is_empty() {
+                            *action = ShellAction::PlayFolder(cached.videos.iter()
+                                .map(|m|PathBuf::from(&m.primary_file_path)).collect());
+                        }
                         render_movie_grid(
                             &mut content_ui,
                             &cached.videos,
@@ -2972,7 +3034,7 @@ pub(crate) fn detail_popup(ui: &mut Ui) -> egui::Popup<'_> {
     ui.painter().circle_stroke(r.center(), 19.5,
         Stroke::new(1., Color32::from_white_alpha(if active { 115 } else { 65 })));
     crate::icons::paint_asset(ui.painter(), r.shrink(9.), "more-horizontal", Color32::WHITE);
-    popup.width(224.).frame(crate::more::frame())
+    popup.width(224.).frame(crate::more::menu_frame(ui.ctx()))
 }
 
 pub(crate) fn detail_menu(
@@ -3086,7 +3148,6 @@ fn render_series_detail_page(
                 }
                 ui.add_space(14.);
             };
-            // On narrow screens the poster stacks above the title. Keep Back in reach.
             if stack_hero {
                 series_back(ui, state);
             }
@@ -3098,7 +3159,6 @@ fn render_series_detail_page(
             let poster_w = if netflix { (avail_w * 0.265).clamp(140.,400.) } else { metrics::HERO_POSTER_WIDTH };
             let poster_w = poster_w.min(poster_limit);
             let poster_h = poster_w * 1.5;
-            // Only stack on narrow screens or when the upcoming episode needs its own row.
             let layout = if stack_hero {
                 Layout::top_down(Align::Min)
             } else {
@@ -3118,8 +3178,6 @@ fn render_series_detail_page(
                 if netflix {
                     let poster = poster_path.as_ref().and_then(|path|
                         textures.get_or_request(ui.ctx(), &poster_cache_key, Some(path)).cloned());
-                    // Previous Series Detail background design (kept for reference):
-                    // crate::showcase::ambient(ui, poster.as_ref(), false);
                     let backdrop = tmdb_info
                         .as_ref()
                         .and_then(|i| i.backdrop_path.as_ref())
@@ -3158,8 +3216,6 @@ fn render_series_detail_page(
                 } else {
                     0.0
                 };
-                // The poster can snap to a fractional pixel. Use the actual remaining
-                // row width so rounding cannot push the whole description below it.
                 let middle_w = if stack_hero {
                     avail_w
                 } else {
@@ -3217,8 +3273,6 @@ fn render_series_detail_page(
                                 ui.label(RichText::new(metadata.join("  ·  ")).size(13.).color(Color32::from_gray(212)));
                                 return;
                             }
-                            // TMDB's own vote is the primary rating; IMDb is
-                            // only shown when TMDB has none, Trakt last.
                             let rating = tmdb_info
                                 .as_ref()
                                 .and_then(|i| {
@@ -3677,7 +3731,6 @@ fn render_series_detail_page(
                                     );
                                 }
                                 let minutes=detail.and_then(|d|d.runtime_mins).unwrap_or_else(||ep.map_or(0,|e|(e.duration/60.).round() as u32));
-                                // Spartacus-style duration pill bottom-left inside thumbnail.
                                 if netflix && minutes > 0 {
                                     let dur = format!("{minutes}m");
                                     let font = FontId::proportional(10.5);
@@ -3686,7 +3739,6 @@ fn render_series_detail_page(
                                     ui.painter().rect_filled(pill, CornerRadius::same(5), Color32::from_black_alpha(180));
                                     ui.painter().text(pill.center(), Align2::CENTER_CENTER, dur, font, Color32::WHITE);
                                 }
-                                // Thin progress bar at bottom of thumbnail when in-progress.
                                 if netflix && in_progress {
                                     if let Some(p) = progress {
                                         let dur_s = p.duration_secs.max(1.0);
@@ -3821,7 +3873,6 @@ fn render_series_detail_page(
                             .map(|m| (m.duration / 60.0).round() as u32)
                     });
 
-                // TMDB episode vote_average is primary; Trakt fallback in display_rating path.
                 let ep_rating = state.episode_display_rating(tmdb_info.as_ref(), active_season, ep_num);
 
                 let progress_ratio = local.and_then(|m| {
@@ -4200,7 +4251,6 @@ mod series_detail_tests {
         ]);
         assert_eq!(state.library_tab, crate::view_models::LibraryTab::Series);
         assert!(state.library_tab_user_picked);
-        // Subsequent frames must NOT snap back to Movies.
         frame(&mut state, vec![]);
         frame(&mut state, vec![]);
         assert_eq!(state.library_tab, crate::view_models::LibraryTab::Series);

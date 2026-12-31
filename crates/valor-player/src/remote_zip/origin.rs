@@ -1,5 +1,3 @@
-//! Cancellable HTTP range reads. Only the existing ZIP workers wait on the
-//! result channel. The network runtime never takes a playlist or cache lock.
 use super::{scheduler::Request, Archive, Media, Result, CANCELLED, RANGE};
 use std::{
     sync::{Arc, OnceLock},
@@ -160,12 +158,12 @@ impl std::io::Read for PreviewReader {
 }
 
 fn buffered_response(mut response: reqwest::Response, first: Vec<u8>) -> ureq::http::Response<ureq::Body> {
-    // Backpressure keeps at most 32 queued blocks of 32 KiB per preview.
     let (tx, chunks) = tokio::sync::mpsc::channel(32);
     let available = Arc::new(std::sync::atomic::AtomicUsize::new(first.len()));
     let reader = PreviewReader { current: std::io::Cursor::new(first), chunks };
     let mut result = ureq::http::Response::new(ureq::Body::builder().reader(reader));
     result.extensions_mut().insert(available.clone());
+    result.extensions_mut().insert(response.url().clone());
     *result.status_mut() = response.status();
     *result.headers_mut() = response.headers().clone();
     tokio::spawn(async move {
@@ -189,7 +187,6 @@ fn buffered_response(mut response: reqwest::Response, first: Vec<u8>) -> ureq::h
 }
 
 pub(super) fn client() -> Result<reqwest::Client> {
-    // Share keep-alive connections with direct playback after inspecting a URL.
     crate::disk_cache::direct_http_client().ok_or(RANGE)
 }
 
@@ -208,8 +205,6 @@ fn runtime() -> Result<&'static Runtime> {
 }
 
 const MAX_RANGE: u64 = 8 * 1024 * 1024 + 8192;
-// Only streamed entry reads can exceed the buffered directory limit.
-// A DEFLATE stored block adds five bytes to every 32 KiB of media.
 const MAX_STREAM_RANGE: u64 =
     crate::range_plan::MAX_REQUEST + (crate::range_plan::MAX_REQUEST / super::BLOCK) * 5;
 
@@ -221,7 +216,6 @@ impl Archive {
         media: Option<&Media>,
         request: &Request,
     ) -> Result<Vec<u8>> {
-        // Directory sizes come from the archive. Bound them before allocating.
         if n > MAX_RANGE {
             return Err(super::BAD);
         }
@@ -248,8 +242,6 @@ impl Archive {
             .filter(|&x| x <= self.len && n > 0 && n <= MAX_STREAM_RANGE)
             .ok_or(super::BAD)?
             - 1;
-        // All readers of this entry observe the same server cooldown. Never
-        // occupy a global connection permit or hold the cache lock while idle.
         if let Some(media) = media {
             while let Some(wait) = media.meter.cooldown(std::time::Instant::now()) {
                 if request.cancelled(Some(media)) {
@@ -310,12 +302,9 @@ impl Archive {
                             Ok(result) => return result,
                             Err(error) => {
                                 eprintln!("yt-dlp ZIP range {start}-{end} failed: {error}, locked={locked}");
-                                // The worker does not expose Retry-After. Apply the native
-                                // minimum backoff before another request reaches this origin.
                                 m.defer_until(std::time::Instant::now() + Duration::from_secs(1));
                                 if locked { return Err(RANGE); }
                                 m.3.store(true, std::sync::atomic::Ordering::Release);
-                                // Let the caller's retry budget and cooldown govern fallback.
                                 return Err(RANGE);
                             }
                         }
@@ -323,8 +312,6 @@ impl Archive {
                     download_stream(req, expected, n as usize, meter, access, landing, on_chunk).await
                 } => result,
             };
-            // select drops the losing future, including the response body or
-            // pending header exchange, before the permit becomes available.
             drop(permit);
             let _ = tx.send(result);
         });
@@ -367,8 +354,6 @@ async fn download_stream(
     {
         return Err(super::ACCESS_DENIED);
     }
-    // Siblings already in flight when a 403 arrived yield to the one
-    // exclusive retry. A new 403 after that retry is terminal.
     let after_retry = access
         .as_ref()
         .is_some_and(|a| a.retry_used.load(Ordering::Acquire));
@@ -416,8 +401,6 @@ async fn download_stream(
                 RANGE
             });
         }
-        // Drain siblings before retrying once. The write guard remains held
-        // until the retry body finishes or the parent seek cancels this task.
         drop(start);
         drop(shared.take());
         exclusive = Some(a.gate.write().await);
@@ -437,7 +420,6 @@ async fn download_stream(
                     crate::range_plan::retry_after(&response).unwrap_or(Duration::from_secs(1));
                 meter.defer_until(std::time::Instant::now() + delay.max(Duration::from_secs(1)));
             }
-            // The page scheduler retries after releasing the global permit.
             return Err(RANGE);
         }
         _ => {}
@@ -455,8 +437,6 @@ async fn download_stream(
         received = bytes.len();
     }
     while received < size {
-        // Bound gaps between chunks without imposing a total transfer
-        // deadline on slow connections. Metadata keeps the client timeout.
         let chunk = if meter.is_some() {
             tokio::time::timeout(Duration::from_secs(4), response.chunk())
                 .await

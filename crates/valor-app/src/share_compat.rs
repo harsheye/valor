@@ -1,5 +1,3 @@
-//! Automatic Jellyfin, Plex and read-only WebDAV responses on the existing Share listener.
-//! No native peer tokens, host paths or host watch history cross this boundary.
 use super::*;
 use serde_json::{json, Value};
 type Params = HashMap<String, String>;
@@ -680,8 +678,6 @@ fn list(c: &Catalog, path: &[&str], q: &Params, history: &HashMap<String, Mark>)
     })
 }
 
-// A client switching between formats can reuse the same authorized rows.
-// Keep a bounded number of scopes so multiple viewers don't continually rescan.
 fn catalog(
     snap: &ValorShareSnapshot,
     server: &str,
@@ -868,7 +864,6 @@ fn route(
                 .unwrap_or(MISSING)
         }
         ["video", ":", "transcode", "universal", "start.m3u8"] if method == "GET" => {
-            // Resolve only Plex metadata IDs from the authorized catalog.
             let Some(rating) = param(q, "path").strip_prefix("/library/metadata/") else {
                 return MISSING;
             };
@@ -1332,7 +1327,6 @@ mod tests {
         assert!(generated.success());
         movie.size_bytes = std::fs::metadata(&movie.file_path).unwrap().len();
         movie.duration = 3.;
-        // A three-second clip normally falls under OtherMedia. Exercise a host match.
         data.matches.insert(
             movie.fingerprint.clone(),
             LibraryMatch {
@@ -1413,8 +1407,6 @@ mod tests {
                 handle_http_client(stream.unwrap(), snap.clone(), Default::default(), &tx, 0);
             }
         });
-        // Reference HTTP requests use the upstream stream handler. No library,
-        // database or production credentials are involved in either fixture.
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -1445,7 +1437,6 @@ mod tests {
                     .await
                 }),
             );
-        // New upstream session on every master request, identical input files.
         let root = dir.to_path_buf();
         let sessions = Arc::new(Mutex::new(HashMap::new()));
         let app = app.route(

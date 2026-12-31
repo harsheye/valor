@@ -1,3 +1,4 @@
+mod tissuepaper;
 pub(crate) mod vlc;
 
 pub fn vlc_home(ctx: &egui::Context, state: &mut ShellState) {
@@ -45,8 +46,6 @@ pub enum ShellAction {
         mark_watched: bool,
     },
     ToggleSeriesReminder(String),
-    /// Series detail page: force a fresh TMDB fetch for this series key
-    /// (clears the retry backoff so a failed lookup can be re-run on demand).
     RefreshSeriesTmdb(String),
     ChangeTmdb(String),
     MapEpisode(String),
@@ -107,10 +106,6 @@ pub enum ShellAction {
     StartTraktDeviceAuth,
     PollTraktDeviceToken,
     DisconnectTrakt,
-    /// Integrations tab: live-check one API key (`tmdb`, `omdb`,
-    /// `theintrodb`, `opensubtitles`, `trakt`). valor-app runs the probe
-    /// on a worker thread and reports back through `trakt_tx`-style
-    /// channels / `api_connection_status` on ShellState.
     CheckApiConnection(String),
     CheckAllApiConnections,
     CreatePlaylist(String),
@@ -179,15 +174,10 @@ pub enum ShellAction {
     OpenDefaultAppsSettings,
 }
 
-/// Result of a live Integrations "Check connection" probe, stored on
-/// `ShellState::api_connection_status` keyed by service id.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ApiConnectionStatus {
-    /// The key authenticated successfully.
     Active,
-    /// The service rejected the key (401/403) or returned an error body.
     Invalid(String),
-    /// Could not reach the service (network error / timeout).
     Unreachable(String),
 }
 
@@ -423,9 +413,6 @@ impl<'a> ShellRenderer<'a> {
 
         let mut action = ShellAction::None;
         let available_rect = ui.max_rect();
-        // Below 960px the expanded sidebar would eat too much content:
-        // fall back to the icon rail (unless the user explicitly pinned
-        // it open — their choice wins at any width).
         if available_rect.width() < 960.0 && !state.nav_pinned_open {
             state.is_nav_collapsed = true;
         }
@@ -459,10 +446,15 @@ impl<'a> ShellRenderer<'a> {
 
         let vlc = state.settings.skin_id.eq_ignore_ascii_case("vlc");
         let metrics = crate::skin_layout::for_skin(&state.settings.skin_id);
+        let paper = state.settings.skin_id == "tissuepaper";
+        if paper {
+            state.music_toolbar = false;
+            crate::skins::vlc::fonts::install_vlc_fonts(ui.ctx());
+        }
         let is_netflix_theme = state.settings.skin_id.eq_ignore_ascii_case("netflix");
         if is_netflix_theme {
             crate::netflix_library::details::capture(ui.ctx(), state);
-        } else {
+        } else if !paper {
             state.netflix_detail = None;
         }
         if state.selected_nav != NavItem::Library || state.library_tab != crate::view_models::LibraryTab::Movies {
@@ -470,7 +462,7 @@ impl<'a> ShellRenderer<'a> {
         }
         let titlebar_rect = Rect::from_min_size(
             available_rect.min,
-            vec2(available_rect.width(), if is_netflix_theme { 0.0 } else { metrics.bar_height }),
+            vec2(available_rect.width(), if is_netflix_theme { 0.0 } else if paper { dimensions::TITLEBAR_HEIGHT + spacing::PAD_12 } else { metrics.bar_height }),
         );
         state.ensure_library_models(items, positions);
         if state.selected_nav == NavItem::Library
@@ -584,7 +576,7 @@ impl<'a> ShellRenderer<'a> {
         } else {
             None
         };
-        if !is_netflix_theme && !vlc {
+        if !is_netflix_theme && !vlc && !paper {
             let titlebar_action = self.render_titlebar(
                 ui,
                 titlebar_rect,
@@ -601,7 +593,7 @@ impl<'a> ShellRenderer<'a> {
             state.mini_bar_dismissed_fingerprint.as_deref() != Some(np.fingerprint.as_str())
         }).cloned();
 
-        let is_narrow_shell = !vlc && !is_netflix_theme && available_rect.width() < 520.;
+        let is_narrow_shell = !vlc && !paper && !is_netflix_theme && available_rect.width() < 520.;
         let bottom_bar_h = if is_narrow_shell { 56.0 } else { 0.0 };
         let body_bottom = available_rect.max.y - bottom_bar_h;
 
@@ -612,7 +604,6 @@ impl<'a> ShellRenderer<'a> {
         );
 
         if is_netflix_theme {
-            // Register first so page controls and resize handles win overlapping hits.
             if state.active_popup.is_none()
                 && state.selected_media_info.is_none() && state.history_ui.repeat_watch.is_none()
                 && !ui.input(|i| i.viewport().fullscreen.unwrap_or(false))
@@ -649,9 +640,9 @@ impl<'a> ShellRenderer<'a> {
         let this_pc_page = is_netflix_theme && pc;
         let netflix_ambient_glow = if is_netflix_theme {
             if music_page {
-                Some(Color32::from_rgb(98, 22, 36)) // Rich Crimson (Music)
+                Some(Color32::from_rgb(98, 22, 36))
             } else if netflix_lib_browse {
-                Some(Color32::from_rgb(52, 30, 108)) // Rich Indigo-Violet (Library)
+                Some(Color32::from_rgb(52, 30, 108))
             } else if state.in_settings() {
                 Some(Color32::from_rgb(32, 30, 38))
             } else if network_page {
@@ -659,7 +650,7 @@ impl<'a> ShellRenderer<'a> {
             } else if state.selected_folder.is_none() && matches!(state.selected_nav, NavItem::History | NavItem::Scans) {
                 Some(Color32::from_rgb(53, 21, 29))
             } else if this_pc_page {
-                Some(Color32::from_rgb(36, 69, 49)) // This Mac / This PC
+                Some(Color32::from_rgb(36, 69, 49))
             } else {
                 None
             }
@@ -691,7 +682,6 @@ impl<'a> ShellRenderer<'a> {
                     for x in 0..=cols {
                         let u = x as f32 / cols as f32;
                         let v = y as f32 / rows as f32;
-                        // Full-bleed smooth radial-diagonal wash spanning behind sidebar and top bar.
                         let d_tl = (u * 0.78).powi(2) + (v * 0.88).powi(2);
                         let t = (1.0 - d_tl.sqrt()).max(0.0).powf(1.35);
                         let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
@@ -733,7 +723,9 @@ impl<'a> ShellRenderer<'a> {
             metrics.rail_width
         };
         let nav_w = egui::lerp(collapsed_w..=expanded_w, width_t);
-        let content_rect = if vlc || is_narrow_shell {
+        let content_rect = if paper && (state.in_settings() || state.selected_nav == NavItem::Servers || (pc && state.selected_folder.is_none())) {
+            tissuepaper::sidebar(ui, body_rect, state, self.tokens, self.icons)
+        } else if paper || vlc || is_narrow_shell {
             body_rect
         } else {
             let nav_rect = Rect::from_min_size(
@@ -753,7 +745,7 @@ impl<'a> ShellRenderer<'a> {
                 Pos2::new(available_rect.max.x, body_bottom),
             )
         };
-        let content_rect = if vlc { vlc::rail(ui,body_rect,state,&mut action) } else if netflix_lib_browse || (state.selected_folder.is_none()
+        let content_rect = if vlc && !state.in_settings() { vlc::rail(ui,body_rect,state,&mut action) } else if vlc { body_rect } else if netflix_lib_browse || (state.selected_folder.is_none()
             && matches!(state.selected_nav, NavItem::History | NavItem::Servers | NavItem::Scans | NavItem::Music)) {
             let width = if state.selected_nav == NavItem::Music || netflix_lib_browse {1440.} else {1280.};
             Rect::from_center_size(content_rect.center(),vec2(content_rect.width().min(width),content_rect.height()))
@@ -771,8 +763,20 @@ impl<'a> ShellRenderer<'a> {
             if netflix_network { None } else { Some(state.network_folder.clone()) },
             state.library_view,
         );
-        let (page_opacity, offset) = crate::ui_helpers::arke_cue_transition(
-            ui, egui::Id::unique("shell_navigation_transition"), page, state.settings_reduce_motion);
+        let reveal_t = crate::motion::page_reveal_progress(
+            ui,
+            egui::Id::unique("shell_page_reveal_timer"),
+            page.clone(),
+            0.38,
+            state.settings_reduce_motion,
+        );
+        let (page_opacity, offset) = if is_netflix_theme {
+            let remaining = (1.0 - reveal_t).powi(3);
+            (1.0 - remaining, 32.0 * remaining)
+        } else {
+            crate::ui_helpers::arke_cue_transition(
+                ui, egui::Id::unique("shell_navigation_transition"), page, state.settings_reduce_motion)
+        };
         if is_netflix_theme && (page_opacity < 0.05 || state.in_settings()) {
             crate::showcase::dismiss_preview(ui.ctx());
         }
@@ -780,9 +784,9 @@ impl<'a> ShellRenderer<'a> {
         let mut content_ui = ui.new_child(egui::UiBuilder::new().max_rect(bounds));
         content_ui.set_clip_rect(content_rect);
         content_ui.set_opacity(page_opacity);
-        crate::motion::page(ui.ctx(), page_opacity, state.settings_reduce_motion);
+        crate::motion::page(ui.ctx(), reveal_t, state.settings_reduce_motion);
         let original_view=state.library_view;
-        if is_netflix_theme && !pc {state.library_view=crate::view_models::ViewMode::Grid;}
+        if (is_netflix_theme || paper) && !pc {state.library_view=crate::view_models::ViewMode::Grid;}
         let scanning = items.is_empty() && state.scan_status.values().any(|s| s.starts_with("Scanning"));
         let custom_page = vlc && vlc::owns_page(ui, state);
         let content_action = if custom_page && !(scanning && matches!(state.selected_nav, NavItem::Home | NavItem::Library)) {
@@ -813,12 +817,16 @@ impl<'a> ShellRenderer<'a> {
         if content_action != ShellAction::None {
             action = content_action;
         }
-        if vlc {
+        if paper {
+            tissuepaper::header(ui, titlebar_rect, state, self.tokens, &mut action);
+        } else if vlc {
             vlc::header(ui, available_rect, state, &mut action);
         }
-        if is_netflix_theme && !pc {state.library_view=original_view;}
+        if (is_netflix_theme || paper) && !pc {state.library_view=original_view;}
         if is_netflix_theme {
             crate::netflix_library::details::capture(ui.ctx(), state);
+        }
+        if is_netflix_theme || paper {
             if state.netflix_detail.is_some() {
                 action = crate::netflix_library::details::show(ui.ctx(), state, positions, textures);
             }
@@ -957,7 +965,7 @@ impl<'a> ShellRenderer<'a> {
         crate::page_style::dialogs(ui, state, self.tokens, items, &mut action);
         self.render_resize_edges(ui, available_rect);
         #[cfg(not(target_os = "macos"))]
-        if (vlc || is_netflix_theme) && state.active_popup.is_none()
+        if (paper || vlc || is_netflix_theme) && state.active_popup.is_none()
             && state.selected_media_info.is_none() && state.history_ui.repeat_watch.is_none()
         {
             crate::showcase::window_controls(ui, &mut action, state.settings.valor_share.run_in_background && state.settings.valor_share.enabled);
@@ -968,7 +976,7 @@ impl<'a> ShellRenderer<'a> {
             let steps=[
                 Step{title:"Window controls",icon:"desktop",body:if cfg!(target_os = "macos") {
                     "Use the buttons at the top left to close, minimize or enter full screen."
-                } else if vlc || is_netflix_theme {
+                } else if paper || vlc || is_netflix_theme {
                     "Hold the pointer in the top-right corner for half a second to reveal minimize, full screen and close."
                 } else {
                     "Use the buttons at the top right to minimize, maximize or close Valor."
@@ -1052,8 +1060,6 @@ impl<'a> ShellRenderer<'a> {
         }
     }
 
-    /// Renders a Netflix age-banner style playback notice (vertical accent bar
-    /// + clipped floating typography with enter reveal, hold, and exit tuck).
     fn paint_playback_notice(
         ui: &Ui,
         bounds: Rect,
@@ -1477,13 +1483,6 @@ impl<'a> ShellRenderer<'a> {
             ),
         ];
         for (zone_idx, (zone, direction, cursor)) in zones.into_iter().enumerate() {
-            // `interact`, not `allocate_rect`: allocate_rect *reserves*
-            // its rect in the layout, pushing a phantom cursor far past
-            // the window edge, and egui's hit-testing then let these
-            // invisible resize strips steal clicks meant for the
-            // titlebar controls (min/max/close) drawn underneath them.
-            // interact() hit-tests without touching layout.
-            // (ResizeDirection doesn't implement Hash, so salt by index.)
             let response = ui.interact(
                 zone,
                 ui.scope_id().with(("win_resize_zone", zone_idx)),
@@ -1532,8 +1531,6 @@ impl<'a> ShellRenderer<'a> {
         let mut left_cursor = rect.min.x + if cfg!(target_os = "macos") { 82. } else { 12. };
 
         let ham_r = Rect::from_min_size(Pos2::new(left_cursor, cy - 17.0), vec2(34.0, 34.0));
-        // The titlebar hamburger expands/collapses the sidebar in place
-        // (Trakt-style); it no longer opens the old modal popup.
         let ham_open = !state.is_nav_collapsed;
         let ham_resp = ui
             .allocate_rect(ham_r, Sense::click())
@@ -1612,11 +1609,6 @@ impl<'a> ShellRenderer<'a> {
             let min_rect = max_rect.translate(vec2(-btn_w, 0.0));
             let is_maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
 
-            // `ui.interact` (not `allocate_rect`): allocate_rect registers the
-            // rect with the layout cursor, so these three buttons advanced the
-            // parent Ui's cursor far right and every control allocated AFTER
-            // them (settings/cast/theme/search) landed off-screen to the right.
-            // interact() hit-tests without consuming layout space.
             let min_resp = ui
                 .interact(min_rect, ui.scope_id().with("win_minimize"), Sense::click())
                 .on_hover_text("Minimize")
@@ -1802,7 +1794,6 @@ impl<'a> ShellRenderer<'a> {
                 view_active_rect,
                 state.settings_reduce_motion,
             ) {
-                // Solid accent pill like the library tabs (was soft tint).
                 ui.painter()
                     .rect_filled(glide_r, CornerRadius::same(7), self.tokens.accent);
             }
@@ -2171,7 +2162,6 @@ impl<'a> ShellRenderer<'a> {
     fn netflix_sidebar(&self, ui: &mut Ui, rect: Rect, state: &mut ShellState,
         expanded_w: f32, expansion: f32, spread: f32) -> ShellAction {
         let x = rect.left() + NETFLIX_RAIL_WIDTH * 0.5;
-        // Reserve the traffic-light area even while macOS hides it in fullscreen.
         let center = if cfg!(target_os = "macos") {
             if state.is_nav_collapsed { Pos2::new(x, rect.top() + 60.) } else { rect.min + vec2(102., 36.) }
         } else {
@@ -2224,8 +2214,6 @@ impl<'a> ShellRenderer<'a> {
                 ("globe", "Network", state.selected_nav == NavItem::Servers, mid+2.5*pitch),
                 ("settings", "Settings", state.in_settings(), rect.bottom()-36.0),
             ];
-            // Glide the active red disc between slots (same arke pill
-            // animation as the library tabs); hover paints instantly.
             let mut rail_active_key: Option<&'static str> = None;
             let mut rail_active_rect = None;
             for (icon, _label, active, yy) in rail_items {
@@ -2337,7 +2325,6 @@ impl<'a> ShellRenderer<'a> {
             );
             let resp = ui.allocate_rect(hit, Sense::click()).on_hover_text(tooltip);
             if selected {
-                // The pill itself is painted by the rail glide below.
                 let bar = Rect::from_min_size(
                     Pos2::new(rect.min.x, hit.center().y - 10.0),
                     vec2(3.0, 20.0),
@@ -2352,7 +2339,6 @@ impl<'a> ShellRenderer<'a> {
         let mut y = rect.min.y + 30.0;
         let pitch = 48.0;
 
-        // Active indicator is drawn as the left accent bar + tinted icon.
         let _ = (pitch, this_pc_active);
 
         if paint_rail_btn(ui, y, "search", "Search", state.search_focused) {
@@ -2469,8 +2455,6 @@ impl<'a> ShellRenderer<'a> {
         action
     }
 
-    /// Trakt-style expanded sidebar: used when the hamburger is toggled on.
-    /// Group sub-items are indented under their header.
     fn render_expanded_sidebar(&self, ui:&mut Ui, rect:Rect, state:&mut ShellState, action:ShellAction, spread:f32)->ShellAction {
         if let Some(fill) = crate::skin_layout::for_skin(&state.settings.skin_id).sidebar_bg {
             ui.painter().rect_filled(rect, CornerRadius::ZERO, fill);
@@ -2495,7 +2479,6 @@ impl<'a> ShellRenderer<'a> {
     ) -> ShellAction {
         use crate::shell_state::LibrarySubView;
 
-        // Share the shell background with the content area.
         ui.painter().vline(
             ui.clip_rect().right().min(rect.right()) - 0.5,
             (rect.center().y - rect.height()*0.5*spread)..=(rect.center().y + rect.height()*0.5*spread),
@@ -2566,20 +2549,15 @@ impl<'a> ShellRenderer<'a> {
         }
 
         let mut y = rect.min.y + 78.;
-        // Reveal each group from the rail while keeping its final baseline.
         let slide = |y: f32| {
             let delay = 0.32 * ((y - rect.top()) / rect.height().max(1.)).clamp(0.,1.);
             let phase = ((spread - delay) / (1. - delay)).clamp(0., 1.);
             -24. * (1. - phase).powi(2)
         };
-        // Leave room for all destinations and the pinned settings row above the audio bar.
         let row_h = 36.0;
         let icon_box = 22.0;
         let text_x = rect.min.x + 56.0;
 
-        // A row: [icon] Label .... trailing (shortcut / count / chevron)
-        // Selected row's rect/key are collected at capture time and the
-        // soft-accent pill is painted once, gliding between rows.
         let mut rows_active_key: Option<String> = None;
         let mut rows_active_rect: Option<Rect> = None;
         let mut row = |ui: &mut Ui,
@@ -2659,7 +2637,6 @@ impl<'a> ShellRenderer<'a> {
                 || (resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
         };
 
-        // Search (with Ctrl K hint, like the reference)
         if row(ui, state, &mut y, Some("search"), "Search", "Ctrl K", false, false) {
             state.titlebar_popup_anchor = Pos2::new(rect.right(), rect.top() + 12.0);
             state.request_search_focus = true;
@@ -2667,12 +2644,6 @@ impl<'a> ShellRenderer<'a> {
         }
         y += 18.;
 
-        // Single-active rule: exactly one row may carry the accent
-        // selection treatment. Everything else is driven off the
-        // same `active_row` key so destinations
-        // can never light up together (the old code passed
-        // `home_active` to two rows and `lib_active` included
-        // Playlists, giving double/triple bars).
         #[derive(PartialEq, Clone, Copy)]
         enum Row {
             Home,
@@ -2749,7 +2720,6 @@ impl<'a> ShellRenderer<'a> {
             go(state, ui, NavItem::Scans, None, false, &mut action);
         }
 
-        // Connected server shortcuts under Devices (same targets as rail)
         let servers_snapshot: Vec<(String, String, String)> = state
             .settings
             .media_servers
@@ -2775,7 +2745,6 @@ impl<'a> ShellRenderer<'a> {
             }
         }
 
-        // Settings pinned to the bottom, like the reference.
         let settings_y = rect.max.y - 12.0 - row_h;
         if settings_y > y {
             ui.painter().hline(
@@ -2923,9 +2892,6 @@ impl<'a> ShellRenderer<'a> {
                 state.history_ui.cached_snapshot = None;
             }
             let items = history_items.as_ref();
-            // Two History designs, one per theme family: the Netflix
-            // skin gets the heatmap/analytics redesign; every other
-            // theme keeps the classic day-grouped page.
             if state.settings.skin_id.eq_ignore_ascii_case("netflix") {
                 return crate::history::netflix::render_history_page(
                     ui, textures, state, sessions, items,
@@ -3895,7 +3861,7 @@ impl<'a> ShellRenderer<'a> {
             };
             let content_rect = Rect::from_min_max(
                 Pos2::new(
-                    if state.settings.skin_id.eq_ignore_ascii_case("netflix") {
+                    if matches!(state.settings.skin_id.as_str(), "netflix" | "tissuepaper") {
                         header_left
                     } else {
                         rect.min.x
@@ -4621,7 +4587,6 @@ impl<'a> ShellRenderer<'a> {
         ];
 
         let slot_w = (rect.width() / items.len() as f32).max(48.0);
-        // Glide the selected pill along the bottom bar.
         {
             let mut b_key: Option<usize> = None;
             let mut b_rect = None;
@@ -4874,10 +4839,6 @@ impl<'a> ShellRenderer<'a> {
             };
 
             match popup {
-                // The hamburger no longer opens a popup: it expands the
-                // sidebar in place (see render_sidebar /
-                // render_expanded_sidebar). This arm is kept only so the
-                // match stays exhaustive if a stale popup state lingers.
                 ActivePopupMenu::Hamburger => {
                     state.close_popup();
                 }
@@ -4917,18 +4878,15 @@ impl<'a> ShellRenderer<'a> {
                                 state.search_dropdown_dismissed = true;
                             }
                         });
-                    // A backdrop click must not let the input take focus back in this pass.
                     if state.active_popup != Some(ActivePopupMenu::SmallSearch) {
                         return;
                     }
-                    // VLC owns its input and results in a single foreground area.
                     if vlc { return; }
                     egui::Area::new(ui.scope_id().with("small_search_pop"))
                         .fade_in(false)
                         .order(egui::Order::Foreground)
                         .fixed_pos(pos)
                         .show(ui.ctx(), |ui| {
-                            // Keep the input above the dimmer even when focus shifts to a result.
                             ui.ctx().move_to_top(ui.layer_id());
                             egui::Frame::new()
                                 .fill(if netflix || vlc {crate::search_overlay::PANEL_BG} else {self.tokens.card_fill})
@@ -5433,8 +5391,6 @@ impl<'a> ShellRenderer<'a> {
                         .order(egui::Order::Foreground).movable(false)
                         .anchor(egui::Align2::RIGHT_TOP,if netflix {vec2(-4.,4.)} else {vec2(-12.,12.)})
                         .show(ui.ctx(), |ui| {
-                            // An Area otherwise starts at egui's 400-point default, which
-                            // constrains the scroll viewport even on a tall display.
                             ui.set_max_height(max_height);
                             crate::motion::dropdown(ui, vec2(width + 32., max_height), menu_t);
                         egui::Frame::new().fill(if netflix {Color32::from_rgb(22,21,27)} else {t.card_fill}).inner_margin(15)
@@ -6242,7 +6198,6 @@ impl<'a> ShellRenderer<'a> {
                         let Ok(relative) = path.strip_prefix(&folder) else { continue };
                         let Some(first) = relative.components().next() else { continue };
                         if path.parent() != Some(folder.as_path()) {
-                            // Deeper descendants establish the folder even when it has no files of its own.
                             let name = first.as_os_str().to_string_lossy().into_owned();
                             let entry = sub_map.entry(name)
                                 .or_insert_with(|| (folder.join(first), Vec::new(), 0));
@@ -6442,9 +6397,6 @@ impl<'a> ShellRenderer<'a> {
         } else { crate::pc_browser::header(ui, state, self.tokens) };
         let _ = (total_bytes, all_scope_paths, &segs);
                 ui.add_space(if state.this_pc_view == crate::shell_state::ThisPcViewMode::Details { 4.0 } else { 18.0 });
-                // The scroll gets the page height minus the permanent
-                // status bar's strip, so the bar is always visible at the
-                // bottom instead of being pushed out by the list.
                 let avail = ui.available_size();
                 ui.allocate_ui_with_layout(
                     vec2(avail.x, (avail.y - 30.0).max(0.0)),
@@ -6452,12 +6404,8 @@ impl<'a> ShellRenderer<'a> {
                     |ui| {
                 let avail_w = ui.available_width().max(300.0);
 
-                // Pinned column header (Details view): drawn before the
-                // scrolling body so it never moves; only the rows scroll.
                 if !vlc_folder && state.this_pc_view == crate::shell_state::ThisPcViewMode::Details {
                     use crate::shell_state::ThisPcSortField;
-                    // Same 16px right inset the rows get from their Frame,
-                    // so header columns line up with row columns.
                     let header_avail_w = (avail_w - 16.0).max(300.0);
                     let total_table_w = state.this_pc_col_widths.iter().sum::<f32>().max(header_avail_w);
                     let headers = [
@@ -6697,8 +6645,6 @@ impl<'a> ShellRenderer<'a> {
                     },
                 );
 
-        // Permanent explorer status bar: item counts, total size and the
-        // current selection, always visible at the bottom of the page.
         crate::pc_selection::explorer_drop(ui, state, &mut action);
         if crate::pc_selection::footer(ui, state, &mut action) {
             return action;
@@ -6716,9 +6662,6 @@ impl<'a> ShellRenderer<'a> {
         action
     }
 
-    /// Always-on footer for the This PC explorer: folder/video counts,
-    /// total size and the current selection summary. Pinned at the
-    /// bottom of the page, outside the scrolling list.
     fn render_this_pc_status_bar(
         &self,
         ui: &mut Ui,
@@ -6893,7 +6836,7 @@ impl<'a> ShellRenderer<'a> {
         mut hero: Option<&mut dyn crate::hero_preview::HeroPreviewSource>,
     ) -> ShellAction {
         let mut action = ShellAction::None;
-        let netflix = state.settings.skin_id.eq_ignore_ascii_case("netflix");
+        let netflix = state.settings.skin_id.eq_ignore_ascii_case("netflix") || state.settings.skin_id == "tissuepaper";
         let orange_play = Color32::from_rgb(0xE8, 0x87, 0x3A);
         let purple = self.tokens.accent;
 
@@ -6982,8 +6925,6 @@ impl<'a> ShellRenderer<'a> {
                         ep.clone(), pos.position_secs, ep.duration.max(pos.duration_secs).max(1.), pos.updated_at
                     ))
                 });
-            // A history-only entry can fill a missing position, but must not
-            // resurrect an episode that has since been completed or reset.
             for ep in sc.episodes.iter().filter(|ep| !ep.is_missing && !positions.contains_key(&ep.fingerprint)) {
                 if let Some(entry) = latest_history.get(ep.fingerprint.as_str()) {
                     if sc.last_watched_at.is_none_or(|last| entry.last_played_at > last)
@@ -7135,8 +7076,6 @@ impl<'a> ShellRenderer<'a> {
 
 
 
-        // --- Hero (Netflix billboard) data ---------------------------------
-        // The billboard and its preview always refer to the same file and position.
         let hero_card = continue_items.first();
         let hero_target = hero_card.map(HomeContinueCard::resume_target).or_else(|| {
             let item = active_items.iter().find(|item| !item.is_missing)?;
@@ -7213,7 +7152,6 @@ impl<'a> ShellRenderer<'a> {
                 .show(ui, |ui| {
                     let avail_w = ui.available_width().max(280.0);
 
-                    // ================= Netflix-style hero billboard =================
                     if netflix {
                         let feature = hero_item.as_ref();
                         if let Some(item) = feature {
@@ -7246,8 +7184,6 @@ impl<'a> ShellRenderer<'a> {
                         let prev_clip = ui.clip_rect();
                         ui.set_clip_rect(hero_rect.intersect(prev_clip));
 
-                        // 1) Poster underlay (permanent fallback for remote
-                        //    items / when no preview source is wired).
                         let mut painted_poster = false;
                         if let Some(item) = &hero_item {
                             let poster_tex: Option<egui::TextureHandle> = (|| {
@@ -7292,7 +7228,6 @@ impl<'a> ShellRenderer<'a> {
                             );
                         }
 
-                        // 2) Preview behind the controls once the visibility delay elapses.
                         let mut preview_visible = false;
                         if let (Some(src), Some((path, start, _))) = (hero.take(), &hero_target) {
                             if let Some(shape) = src.preview(ui, hero_rect, path, *start) {
@@ -7301,7 +7236,6 @@ impl<'a> ShellRenderer<'a> {
                             }
                         }
 
-                        // Netflix movie-page style black drop-off on bottom, left, right, and subtle top.
                         crate::hero_preview::scrim(ui, hero_rect, 0., true, 185.);
                         let bg = self.tokens.window_bg;
                         let fade_top = hero_rect.bottom() - (hero_rect.height() * 0.55).min(250.0);
@@ -7331,7 +7265,6 @@ impl<'a> ShellRenderer<'a> {
                             }
                         }
                         ui.painter().add(egui::Shape::mesh(fade_mesh));
-                        // Top, left, and right soft edge drop-offs into window_bg.
                         let top_h = (hero_rect.height() * 0.14).clamp(24.0, 56.0);
                         let mut top_mesh = egui::Mesh::default();
                         for step in 0..=4 {
@@ -7383,7 +7316,6 @@ impl<'a> ShellRenderer<'a> {
                         }
                         ui.set_clip_rect(prev_clip);
 
-                        // 4) Bottom-left copy + actions.
                         let pad = 26.0_f32;
                         let text_max_w = (hero_rect.width() - pad * 2.0 - 190.0).max(180.0);
                         let eyebrow = if hero_has_resume {
@@ -7497,7 +7429,6 @@ impl<'a> ShellRenderer<'a> {
                             }
                             cy += 14.0;
 
-                            // Watch / Resume (white Netflix primary) + Shuffle.
                             let btn_y = cy;
                             let resume_label = if hero_has_resume {
                                 format!(
@@ -7598,7 +7529,6 @@ impl<'a> ShellRenderer<'a> {
                         }
 
 
-                        // Favourite heart, top-right.
                         if hero_item.is_some() {
                             let heart_r = Rect::from_center_size(
                                 Pos2::new(hero_rect.right() - pad - 20.0, hero_rect.top() + pad + 20.0),
@@ -7628,8 +7558,6 @@ impl<'a> ShellRenderer<'a> {
                             }
                         }
 
-                        // Actions: Watch (exact saved position) > Shuffle >
-                        // whole-hero click-through to Watch / series page.
                         if watch_clicked {
                             if let Some((path, start_secs, _)) = &hero_target {
                                 action = ShellAction::PlayMediaFromMiniBar {
@@ -8134,7 +8062,6 @@ mod redesign_tests {
             let renderer = ShellRenderer::new(&tokens, &icons);
             let mut state = ShellState::new();
             state.settings.skin_id = "vlc".into();
-            // This test selects navigation rows by their visible labels.
             state.settings.vlc_sidebar_collapsed = false;
             state.selected_nav = NavItem::Home;
             state.settings_reduce_motion = true;
@@ -8342,7 +8269,6 @@ mod redesign_tests {
         assert!(!labels.keys().any(|s| s.contains("Resume")));
         assert!(labels.keys().any(|s| s.starts_with("14 Dec 2026")), "{labels:?}");
         let gap = labels["Wide"].x - labels["Trip"].x;
-        // Portrait clips and landscape videos now occupy equal This PC cells.
         let wide_gap = labels["Zoom"].x - labels["Wide"].x;
         assert!(gap > 0. && (gap - wide_gap).abs() < 2., "{labels:?}");
     }
@@ -8709,7 +8635,6 @@ mod redesign_tests {
                 frame(state, input(true));
                 frame(state, input(false))
             };
-            // Folder and video titles start at their respective cell edges.
             let font = FontId::proportional(14.);
             let title_width = ctx.fonts_mut(|fonts| fonts.layout_no_wrap(
                 "Alpine".into(), font, Color32::WHITE).size().x);
@@ -8810,7 +8735,6 @@ mod redesign_tests {
             (action, output.shapes)
         };
         let (_, shapes) = frame(&mut state, vec![]);
-        // The overview header has no standalone menu. Folder menus live on the cards.
         let header_end = Pos2::new(1058., 45.);
         assert!(!shapes.iter().any(|shape| matches!(&shape.shape,
             egui::Shape::Mesh(mesh) if mesh.calc_bounds().contains(header_end))));
@@ -8938,6 +8862,41 @@ mod redesign_tests {
             assert!((rows[0] - first_entry.unwrap() - 33.).abs() < 2.);
             assert!((0.0..50.0).contains(&(first_entry.unwrap() - header.unwrap())), "{header:?} {first_entry:?} {rows:?}");
         }
+    }
+
+    #[test]
+    fn netflix_page_switch_reveals_history_heading_in_rendered_frames() {
+        let ctx = egui::Context::default();
+        crate::cnx_theme::install_cnx_fonts(&ctx);
+        let tokens = ShellTokens::from_skin_id("netflix");
+        let icons = IconRegistry::new();
+        let renderer = ShellRenderer::new(&tokens, &icons);
+        let mut textures = crate::texture_cache::LruTextureCache::new();
+        let mut state = ShellState::new();
+        state.settings.skin_id = "netflix".into();
+        let mut frame = |nav, time| {
+            state.selected_nav = nav;
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 800.))),
+                time: Some(time),
+                ..Default::default()
+            }, |ui| {
+                renderer.show_with_data(ui, &mut state, 0, 0, &[], &[], &[], &Default::default(), &mut textures);
+            });
+            output.textures_delta.clear();
+            output.shapes.into_iter().filter_map(|shape| match shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Watch history" || t.galley.text() == "Watch" =>
+                    Some((t.galley.text().to_owned(), t.pos.y)),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        frame(NavItem::Home, 0.);
+        frame(NavItem::History, 1.);
+        let mid = frame(NavItem::History, 1.12);
+        let end = frame(NavItem::History, 1.5);
+        assert_eq!(mid[0].0, "Watch");
+        assert_eq!(end[0].0, "Watch history");
+        assert!(mid[0].1 > end[0].1);
     }
 
     #[test]
@@ -9073,8 +9032,6 @@ mod redesign_tests {
             let mut state = ShellState::new();
             state.selected_nav = NavItem::Scans;
             state.add_folder(PathBuf::from("G:/Movies"));
-            // Hamburger now expands the sidebar instead of opening a
-            // popup; start expanded so the test covers that path too.
             state.is_nav_collapsed = false;
             state.nav_user_overrode = false;
             state.add_folder(PathBuf::from("F:/"));
@@ -9490,8 +9447,6 @@ mod redesign_tests {
                         assert_eq!(r.rect.min,bounds.min);
                         assert!(bounds.contains_rect(r.rect));
                     }
-                    // The details affordance is now a chevron icon button:
-                    // find its filled circle instead of the old text label.
                     egui::Shape::Circle(c) if c.fill==Color32::from_gray(47)||c.fill==Color32::from_gray(85) && c.center.x>bounds.min.x+100. =>pointer=c.center,
                     _=>{}
                 }
@@ -9524,7 +9479,6 @@ mod redesign_tests {
         state.settings.skin_id="netflix".into();
         state.settings_reduce_motion=false;
         let mut textures=crate::texture_cache::LruTextureCache::new();
-        // Move between cards and verify that only one preview owns the pointer.
         for time in [0.,0.1,0.16,0.28,0.4,0.75,0.9,1.0,1.15,1.4,1.65] {
             let mut out=ctx.run_ui(egui::RawInput{
                 time:Some(time),

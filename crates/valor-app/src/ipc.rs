@@ -146,16 +146,8 @@ pub fn validate_ipc_payload_size(bytes: &[u8]) -> Result<(), String> {
     }
 }
 
-/// Sentinel first element of every IPC payload. Distinguishes the three
-/// payload shapes the running instance can receive: "activate" (bare
-/// re-launch — just show/focus the window), a JSON array of paths (open
-/// these files), and the legacy bare array written by older builds
-/// (treated as paths, for compatibility).
 pub const IPC_ACTIVATE: &str = "__valor_activate__";
 
-/// Build the exact line written to the pipe/socket for a launch: the
-/// activate sentinel when there is nothing to open, else the JSON array
-/// of canonical paths (newline-terminated, as the server expects).
 pub fn encode_ipc_payload(valid_paths: &[String]) -> String {
     if valid_paths.is_empty() {
         format!("{}\n", serde_json::to_string(IPC_ACTIVATE).unwrap_or_default())
@@ -165,10 +157,6 @@ pub fn encode_ipc_payload(valid_paths: &[String]) -> String {
     }
 }
 
-/// Parse one IPC line from a secondary instance. Returns the sentinel for
-/// a bare activation, the path list for a file-open payload (possibly
-/// empty if every path failed validation upstream), or `None` for
-/// garbage input.
 pub fn decode_ipc_payload(text: &str) -> Option<Vec<String>> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -186,10 +174,6 @@ pub fn decode_ipc_payload(text: &str) -> Option<Vec<String>> {
     serde_json::from_str::<Vec<String>>(trimmed).ok()
 }
 
-/// Whether a second launch should hand off to the running instance.
-/// `--bench` always starts its own process; every other launch forwards
-/// (with its paths, or a bare activation when it has none) so a re-click
-/// on the exe/shortcut never spawns a second window.
 pub fn should_forward_to_existing(args: &[String]) -> bool {
     !args.iter().any(|a| a == "--bench")
 }
@@ -204,9 +188,6 @@ pub fn try_forward_to_existing_instance(args: &[String]) -> Result<bool, String>
         .map(|p| p.to_string_lossy().to_string())
         .collect();
 
-    // A bare re-launch (no file args) still forwards, as an activation,
-    // so the running window is shown/focused instead of a new process
-    // being created.
     let payload_bytes = encode_ipc_payload(&valid_paths);
     validate_ipc_payload_size(payload_bytes.as_bytes())?;
 
@@ -296,17 +277,253 @@ pub fn try_forward_to_existing_instance(args: &[String]) -> Result<bool, String>
     }
 }
 
-/// One invocation handed from a secondary process to the primary one:
-/// either "show yourself" (bare re-launch / tray re-click) or "open
-/// these files". The primary polls this channel every frame and wakes
-/// the UI thread immediately when a message lands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IpcMessage {
     Activate,
     Open(Vec<PathBuf>),
+    OpenRemote {
+        url: String,
+        headers: valor_player::disk_cache::RequestHeaders,
+    },
+}
+
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+struct RemoteHandoffPayload {
+    #[serde(rename = "type")]
+    kind: String,
+    url: String,
+    #[serde(default)]
+    headers: RemoteHandoffHeaders,
+}
+
+#[derive(Debug, Default, serde::Deserialize, serde::Serialize)]
+struct RemoteHandoffHeaders {
+    #[serde(default)]
+    cookie: Option<String>,
+    #[serde(default)]
+    referer: Option<String>,
+    #[serde(default)]
+    origin: Option<String>,
+    #[serde(default)]
+    user_agent: Option<String>,
+}
+
+pub fn parse_remote_handoff(
+    text: &str,
+) -> Result<Option<(String, valor_player::disk_cache::RequestHeaders)>, &'static str> {
+    let trimmed = text.trim();
+    if !trimmed.starts_with('{') {
+        return Ok(None);
+    }
+    let payload: RemoteHandoffPayload = serde_json::from_str(trimmed).map_err(|_| "invalid_json")?;
+    if payload.kind != "open_remote" {
+        return Err("unsupported_message_type");
+    }
+    let url = valor_player::disk_cache::validate_handoff_url(&payload.url)?;
+    let headers = valor_player::disk_cache::RequestHeaders {
+        cookie: payload.headers.cookie,
+        referer: payload.headers.referer,
+        origin: payload.headers.origin,
+        user_agent: payload.headers.user_agent,
+    }
+    .sanitized()?;
+    Ok(Some((url, headers)))
+}
+
+pub fn forward_raw_payload(payload_bytes: &[u8]) -> Result<bool, String> {
+    validate_ipc_payload_size(payload_bytes)?;
+
+    #[cfg(windows)]
+    {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::Foundation::{
+            CloseHandle, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE,
+        };
+        use windows::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_ATTRIBUTE_NORMAL, OPEN_EXISTING,
+        };
+
+        let pipe_name = get_ipc_pipe_name();
+        let wide: Vec<u16> = OsStr::new(&pipe_name)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        unsafe {
+            let handle = CreateFileW(
+                windows::core::PCWSTR(wide.as_ptr()),
+                GENERIC_READ.0 | GENERIC_WRITE.0,
+                windows::Win32::Storage::FileSystem::FILE_SHARE_NONE,
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            );
+
+            if let Ok(h) = handle {
+                if h != INVALID_HANDLE_VALUE {
+                    use windows::Win32::Storage::FileSystem::WriteFile;
+                    let mut bytes_written = 0u32;
+                    let write_res = WriteFile(
+                        h,
+                        Some(payload_bytes),
+                        Some(&mut bytes_written),
+                        None,
+                    );
+                    let _ = CloseHandle(h);
+                    if write_res.is_ok() && bytes_written > 0 {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    #[cfg(not(windows))]
+    {
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+
+        let sock_path = get_ipc_pipe_name();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if let Ok(meta) = std::fs::metadata(&sock_path) {
+                let sock_uid = meta.uid();
+                let current_uid = unsafe { libc::getuid() };
+                if sock_uid != current_uid {
+                    return Err(
+                        "Socket owner mismatch; refusing connection for security".to_string(),
+                    );
+                }
+            }
+        }
+
+        if let Ok(mut stream) = UnixStream::connect(&sock_path) {
+            if stream.write_all(payload_bytes).is_ok() && stream.flush().is_ok() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+fn write_native_message(stdout: &mut impl std::io::Write, value: &serde_json::Value) {
+    if let Ok(bytes) = serde_json::to_vec(value) {
+        if let Ok(len) = u32::try_from(bytes.len()) {
+            let _ = stdout.write_all(&len.to_le_bytes());
+            let _ = stdout.write_all(&bytes);
+            let _ = stdout.flush();
+        }
+    }
+}
+
+pub fn run_native_messaging_host() {
+    use std::io::Read;
+    let mut stdin = std::io::stdin().lock();
+    let mut stdout = std::io::stdout().lock();
+    let mut len_buf = [0u8; 4];
+    if stdin.read_exact(&mut len_buf).is_err() {
+        write_native_message(
+            &mut stdout,
+            &serde_json::json!({ "ok": false, "error": "empty_message" }),
+        );
+        return;
+    }
+    let msg_len = u32::from_le_bytes(len_buf) as usize;
+    if msg_len == 0 || msg_len > 65536 {
+        write_native_message(
+            &mut stdout,
+            &serde_json::json!({ "ok": false, "error": "invalid_message_size" }),
+        );
+        return;
+    }
+    let mut body = vec![0u8; msg_len];
+    if stdin.read_exact(&mut body).is_err() {
+        write_native_message(
+            &mut stdout,
+            &serde_json::json!({ "ok": false, "error": "truncated_message" }),
+        );
+        return;
+    }
+    let Ok(text) = std::str::from_utf8(&body) else {
+        write_native_message(
+            &mut stdout,
+            &serde_json::json!({ "ok": false, "error": "invalid_utf8" }),
+        );
+        return;
+    };
+    let (url, headers) = match parse_remote_handoff(text) {
+        Ok(Some(pair)) => pair,
+        Ok(None) => {
+            write_native_message(
+                &mut stdout,
+                &serde_json::json!({ "ok": false, "error": "unsupported_message_type" }),
+            );
+            return;
+        }
+        Err(code) => {
+            write_native_message(
+                &mut stdout,
+                &serde_json::json!({ "ok": false, "error": code }),
+            );
+            return;
+        }
+    };
+    let encoded = serde_json::json!({
+        "type": "open_remote",
+        "url": url,
+        "headers": {
+            "cookie": headers.cookie,
+            "referer": headers.referer,
+            "origin": headers.origin,
+            "user_agent": headers.user_agent,
+        }
+    });
+    let mut line = match serde_json::to_vec(&encoded) {
+        Ok(v) => v,
+        Err(_) => {
+            write_native_message(
+                &mut stdout,
+                &serde_json::json!({ "ok": false, "error": "encode_failed" }),
+            );
+            return;
+        }
+    };
+    line.push(b'\n');
+    match forward_raw_payload(&line) {
+        Ok(true) => write_native_message(&mut stdout, &serde_json::json!({ "ok": true })),
+        Ok(false) => write_native_message(
+            &mut stdout,
+            &serde_json::json!({ "ok": false, "error": "Valor is not running" }),
+        ),
+        Err(err) => write_native_message(
+            &mut stdout,
+            &serde_json::json!({ "ok": false, "error": err }),
+        ),
+    }
 }
 
 pub fn dispatch_ipc_payload(text: &str, tx: &Sender<IpcMessage>) {
+    match parse_remote_handoff(text) {
+        Ok(Some((url, headers))) => {
+            let names = headers.header_names();
+            let host = url::Url::parse(&url)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_owned))
+                .unwrap_or_default();
+            info!(host = %host, headers = ?names, "IPC received browser handoff");
+            let _ = tx.send(IpcMessage::OpenRemote { url, headers });
+            return;
+        }
+        Ok(None) => {}
+        Err(code) => {
+            warn!(reason = code, "IPC rejected remote handoff payload");
+            return;
+        }
+    }
     let Some(raw_paths) = decode_ipc_payload(text) else {
         warn!(bytes = text.len(), "IPC received undecodable payload");
         return;
@@ -324,8 +541,6 @@ pub fn dispatch_ipc_payload(text: &str, tx: &Sender<IpcMessage>) {
             Err(_) => warn!("IPC rejected invalid media path"),
         }
     }
-    // Even if every path was rejected, the user double-clicked something:
-    // surface the window rather than silently swallowing the launch.
     if opened.is_empty() {
         let _ = tx.send(IpcMessage::Activate);
     } else {
@@ -344,14 +559,11 @@ fn install_finder_open(sender: Sender<IpcMessage>) {
         );
     }
     extern "C" fn restored() {
-        // egui-winit only queries the minimized flag at startup on macOS.
-        // Activate queues Minimized(false) even when eframe skips App::ui.
         if let Some(tx) = SENDER.get() {
             let _ = tx.send(IpcMessage::Activate);
         }
     }
     extern "C" fn receive(paths: *const *const c_char, count: usize) {
-        // mac_documents.m owns the array and NSURLs for the duration of this call.
         let paths = unsafe { std::slice::from_raw_parts(paths, count) };
         let files: Vec<_> = paths.iter().filter(|p| !p.is_null()).filter_map(|p| {
             let path = OsStr::from_bytes(unsafe { CStr::from_ptr(*p) }.to_bytes());
@@ -362,7 +574,6 @@ fn install_finder_open(sender: Sender<IpcMessage>) {
         }
     }
     if SENDER.set(sender).is_ok() {
-        // Called once on the main thread before the AppKit event loop starts.
         unsafe { valor_install_documents(receive, restored) };
     }
 }
@@ -371,7 +582,6 @@ pub fn start_instance_ipc(shared: bool) -> Receiver<IpcMessage> {
     let (tx, rx) = channel();
     #[cfg(target_os = "macos")]
     install_finder_open(tx.clone());
-    // Independent windows must never unlink or replace the primary socket.
     if !shared { return rx; }
 
     #[cfg(windows)]
@@ -393,17 +603,6 @@ pub fn start_instance_ipc(shared: bool) -> Receiver<IpcMessage> {
     rx
 }
 
-/// Process-lifetime single-instance guard backed by a named kernel
-/// mutex — the authoritative "is Valor already running?" test.
-///
-/// The named pipe alone was not enough: forwarding only happened when
-/// the new launch carried file paths, so a bare re-click (no args)
-/// skipped forwarding entirely and booted a whole second process —
-/// the "new child every click" bug. With the mutex claimed first,
-/// every subsequent launch (bare or with files) knows a primary
-/// exists before doing any heavy startup, forwards an activation,
-/// and exits. The handle must live for the whole process lifetime;
-/// dropping it releases the mutex.
 pub struct SingleInstanceGuard {
     #[cfg(windows)]
     handle: windows::Win32::Foundation::HANDLE,
@@ -412,11 +611,6 @@ pub struct SingleInstanceGuard {
 }
 
 impl SingleInstanceGuard {
-    /// Claim the single-instance mutex. `Ok(Some(guard))` = this
-    /// process is the primary. `Ok(None)` = another instance already
-    /// holds it (caller should forward and exit). `Err` = the mutex
-    /// could not be created at all (caller should proceed anyway
-    /// rather than refuse to start).
     pub fn try_acquire() -> std::result::Result<Option<Self>, String> {
         #[cfg(windows)]
         {
@@ -430,7 +624,6 @@ impl SingleInstanceGuard {
                 .encode_wide()
                 .chain(std::iter::once(0))
                 .collect();
-            // SAFETY: wide is NUL-terminated and stays alive throughout the call.
             match unsafe { CreateMutexW(None, false, windows::core::PCWSTR(wide.as_ptr())) } {
                 Ok(handle) => {
                     let already = unsafe {
@@ -979,6 +1172,32 @@ mod tests {
         let paths = vec![r"C:\Movies\clip.mkv".to_string()];
         let payload = encode_ipc_payload(&paths);
         assert_eq!(decode_ipc_payload(&payload), Some(paths));
+    }
+
+    #[test]
+    fn remote_handoff_payload_validates_url_and_headers() {
+        let valid = r#"{"type":"open_remote","url":"https://store-example.gofile.io/download/web/id/file.mkv","headers":{"cookie":"accountToken=abc","referer":"https://gofile.io/","origin":"https://gofile.io","user_agent":"Test/1.0"}}"#;
+        let (tx, rx) = channel();
+        dispatch_ipc_payload(valid, &tx);
+        match rx.try_recv().unwrap() {
+            IpcMessage::OpenRemote { url, headers } => {
+                assert_eq!(
+                    url,
+                    "https://store-example.gofile.io/download/web/id/file.mkv"
+                );
+                assert_eq!(headers.cookie.as_deref(), Some("accountToken=abc"));
+                assert_eq!(headers.referer.as_deref(), Some("https://gofile.io/"));
+            }
+            other => panic!("unexpected message: {other:?}"),
+        }
+
+        let bad_scheme = r#"{"type":"open_remote","url":"file:///etc/passwd","headers":{}}"#;
+        dispatch_ipc_payload(bad_scheme, &tx);
+        assert!(rx.try_recv().is_err());
+
+        let bad_header = r#"{"type":"open_remote","url":"https://example.com/a.mkv","headers":{"cookie":"a=b\r\nX-Evil: 1"}}"#;
+        dispatch_ipc_payload(bad_header, &tx);
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

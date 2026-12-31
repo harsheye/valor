@@ -91,9 +91,7 @@ pub struct PlayerController<'a> {
     pub active_subtitle: Option<i64>,
     pub cues: String,
     pub buffering: bool,
-    /// Live output level in 0.0-1.0 (0 when paused/muted/no audio).
     pub audio_peak: f32,
-    /// True when audio is actually playing (not paused, muted, or silent).
     pub audio_active: bool,
 
     pub artwork: Option<&'a mut EpisodeArtwork<'a>>,
@@ -249,7 +247,6 @@ impl<'a> PlayerController<'a> {
         });
     }
 
-    /// Skip to an absolute destination while keeping the last frame visible.
     pub fn skip_to(&mut self, t: f64, exact: bool) {
         if !self.can_seek() { return; }
         let (duration, token) = (self.duration, self.snapshot.token);
@@ -316,8 +313,6 @@ impl<'a> PlayerController<'a> {
     }
 
     pub fn play_item(&mut self, id: &str) {
-        // Never queue a TMDB-only episode: it is listed in the panel
-        // (greyed out) but has no local file / server stream to open.
         if id.trim().is_empty() {
             return;
         }

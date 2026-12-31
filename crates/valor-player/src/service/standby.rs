@@ -1,5 +1,3 @@
-//! One paused libmpv instance for the imminent queue successor. Its events
-//! stay queued for the normal player pump, including FileLoaded.
 use super::*;
 use crate::remote_zip::{Preparation, Stream};
 
@@ -18,7 +16,6 @@ impl Drop for Standby {
             unsafe { mpv_sys::mpv_render_context_free(context.as_ptr()) };
         }
         if let Some(mpv) = self.mpv.take() {
-            // Closing a network demuxer can block on an outstanding read.
             std::thread::spawn(move || drop(mpv));
         }
     }
@@ -67,7 +64,6 @@ impl Standby {
             m.get_property::<bool>("pause").ok() == Some(true)
                 && m.get_property::<bool>("seeking").ok() == Some(false)
                 && m.get_property::<bool>("paused-for-cache").ok() == Some(false)
-                // A decoded still alone cannot sustain an intro landing.
                 && (self.plan.start <= 0. || m.get_property::<f64>("demuxer-cache-duration")
                     .is_ok_and(|ahead| ahead.is_finite() && ahead >= 0.75))
                 && m.get_property::<f64>("time-pos")
@@ -88,7 +84,6 @@ impl PlayerService {
         if core.token != token || core.active_path.as_ref().and_then(|p| p.to_str()) != Some(url) {
             return;
         }
-        // A busy listener is transient. Only cancel on a confirmed change.
         let Ok(plan) = stream.preparation(url) else {
             return;
         };
@@ -110,8 +105,6 @@ impl PlayerService {
 }
 
 impl PlayerCore {
-    // Open and Stop may run on workers. Only the render thread can release
-    // the GL context, which must outlive the decoder's render callback.
     pub(super) fn retire_standby(&mut self) {
         if let Some(standby) = self.standby.take() {
             self.retired.push(standby);
@@ -125,8 +118,6 @@ impl PlayerCore {
             return;
         };
         if let Some(context) = standby.context {
-            // Acknowledge the paused frame without drawing over the current
-            // episode. libmpv retains it for the first render after the swap.
             unsafe {
                 if mpv_sys::mpv_render_context_update(context.as_ptr()) != 0 {
                     let mut skip = 1_i32;
@@ -195,7 +186,6 @@ impl PlayerCore {
         if let Some(aid) = core.user_audio_track_id {
             let _ = mpv.set_property("aid", aid);
         }
-        // Divide the existing ZIP packet allocation while both demuxers live.
         let reserve = packet_reserve(ahead);
         if let Some(active) = core.mpv.as_ref() {
             let _ =
@@ -206,8 +196,6 @@ impl PlayerCore {
         let _ = mpv.set_property("demuxer-max-back-bytes", 0_i64);
         let _ = mpv.set_property("cache-secs", 2_f64);
         let _ = mpv.set_property("demuxer-readahead-secs", 2_f64);
-        // libmpv uses the container index and decodes from the preceding
-        // keyframe to this timestamp. No byte estimate is passed to it.
         if mpv.set_property("pause", true).is_ok()
             && mpv.set_property("hr-seek", "yes").is_ok()
             && mpv
@@ -261,7 +249,6 @@ impl PlayerCore {
                     let _ = mpv.set_property(property, value);
                 }
             }
-            // Carry the user's selected audio & subtitle tracks across episode transitions.
             if let Some(aid) = self
                 .user_audio_track_id
                 .or_else(|| old.get_property::<i64>("aid").ok())
@@ -280,7 +267,6 @@ impl PlayerCore {
             }
             let _ = old.set_property("pause", true);
         }
-        // Restore normal streaming buffer limits and clear one-shot seek props before unpausing.
         let _ = mpv.set_property("start", "none");
         let _ = mpv.set_property("hr-seek", "no");
         configure_stream_buffer(mpv, *self.network_cache.read(), &mut self.remote, path);
@@ -290,8 +276,6 @@ impl PlayerCore {
         self.seek_guard.lock().take();
         let title = clean_remote_media_title(&display_name_from_url(&path.to_string_lossy()));
         let _ = mpv.set_property("pause", false);
-        // Swap the active decoder and render context BEFORE publishing Playing so the
-        // UI never renders a stale context or freezes on the previous episode/logo frame.
         std::mem::swap(&mut self.mpv, &mut standby.mpv);
         std::mem::swap(&mut self.render_context, &mut standby.context);
         publish_item(
@@ -302,7 +286,6 @@ impl PlayerCore {
             &self.preferred_audio_device,
             PlaybackState::Playing,
         );
-        // Wake the UI thread immediately so the first frame of the promoted episode paints.
         if let Some(repaint) = &self.repaint {
             let _ = repaint.try_send(());
         }

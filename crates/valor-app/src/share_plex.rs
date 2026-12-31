@@ -1,5 +1,3 @@
-//! Direct Plex clients request XML by default or JSON by content negotiation.
-//! Translate the same scoped catalog, including all file lookups.
 use super::*;
 
 fn xml(tag: &str, data: &Value, out: &mut String) {
@@ -46,8 +44,6 @@ fn xml(tag: &str, data: &Value, out: &mut String) {
     out.push_str(tag);
     out.push('>');
 }
-// Plex defaults to XML. Prefer the first explicitly requested format at
-// the highest quality, even when another format appears later in Accept.
 fn wants_json(accept: &str) -> bool {
     let mut best = 0.;
     let mut json = false;

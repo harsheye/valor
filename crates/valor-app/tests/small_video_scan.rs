@@ -21,7 +21,6 @@ fn all_files_survive_rescan_and_appear_in_videos() {
         } else {
             format!("Clip {n}.mp4")
         };
-        // Clips 20 and 21 have identical contents but distinct paths.
         video(&name, n.min(20), floor);
     }
     video("sample.mp4", 1, floor - 1);

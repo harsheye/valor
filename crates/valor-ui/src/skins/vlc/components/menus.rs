@@ -3,7 +3,6 @@ use egui::{vec2, CornerRadius, Sense, Stroke, Ui};
 use super::super::tokens::VlcThemeTokens;
 use super::{option_row, OptionRight, OptionState};
 
-/// Entry inside a Figma floating menu.
 #[derive(Debug, Clone, Copy)]
 pub enum MenuEntry<'a> {
     Item {
@@ -57,8 +56,6 @@ impl<'a> MenuEntry<'a> {
     }
 }
 
-/// Render a floating menu container matching `Dark/BG/A3 Transparent`, r10, pad 4.
-/// Returns the clicked item index (counting `MenuEntry::Item` entries only).
 pub fn menu_panel(
     ui: &mut Ui,
     tk: &VlcThemeTokens,
@@ -114,7 +111,6 @@ pub fn menu_panel(
     clicked
 }
 
-/// Exact `View Options` menu (`design/screens/view-options.txt`: 265×104).
 pub fn view_options_menu(ui: &mut Ui, tk: &VlcThemeTokens, list_view: bool) -> Option<usize> {
     let entries = [
         MenuEntry::check_item(Some("icons/grid.svg"), "Grid View", !list_view),
@@ -123,7 +119,6 @@ pub fn view_options_menu(ui: &mut Ui, tk: &VlcThemeTokens, list_view: bool) -> O
     menu_panel(ui, tk, 265.0, &entries)
 }
 
-/// Exact `Sorting Options` menu (`design/screens/sorting-options.txt`: 265×776).
 pub const SORTING_OPTIONS: [&str; 16] = [
     "Unwatched First",
     "Watched First",
@@ -152,7 +147,6 @@ pub fn sorting_options_menu(ui: &mut Ui, tk: &VlcThemeTokens, selected: usize) -
     menu_panel(ui, tk, 265.0, &entries)
 }
 
-/// Exact `folder context menu` (`design/screens/folder-context-menu.txt`: 265×296).
 pub fn folder_context_menu(ui: &mut Ui, tk: &VlcThemeTokens) -> Option<usize> {
     const ITEMS: [MenuEntry<'static>; 6] = [
         MenuEntry::item("icons/add.svg", "Add File"),
@@ -165,7 +159,6 @@ pub fn folder_context_menu(ui: &mut Ui, tk: &VlcThemeTokens) -> Option<usize> {
     menu_panel(ui, tk, 265.0, &ITEMS)
 }
 
-/// Exact `file context menu` (`design/screens/file-context-menu.txt`: 265×584).
 pub fn file_context_menu(ui: &mut Ui, tk: &VlcThemeTokens) -> Option<usize> {
     const ITEMS: [MenuEntry<'static>; 12] = [
         MenuEntry::item("icons/playback-two-tone.svg", "Play"),
@@ -184,7 +177,6 @@ pub fn file_context_menu(ui: &mut Ui, tk: &VlcThemeTokens) -> Option<usize> {
     menu_panel(ui, tk, 265.0, &ITEMS)
 }
 
-/// Exact `playlist context menu` (`design/screens/playlist-context-menu.txt`: 265×392).
 pub fn playlist_context_menu(ui: &mut Ui, tk: &VlcThemeTokens) -> Option<usize> {
     const ITEMS: [MenuEntry<'static>; 8] = [
         MenuEntry::item("icons/playback-two-tone.svg", "Play"),
@@ -199,7 +191,6 @@ pub fn playlist_context_menu(ui: &mut Ui, tk: &VlcThemeTokens) -> Option<usize> 
     menu_panel(ui, tk, 265.0, &ITEMS)
 }
 
-/// Exact `menu` (`design/screens/menu.txt`: 375×585).
 pub fn main_menu(ui: &mut Ui, tk: &VlcThemeTokens, profile_label: &str) -> Option<usize> {
     let profile_text = format!("Profile ({profile_label})");
     let items = [
@@ -220,7 +211,6 @@ pub fn main_menu(ui: &mut Ui, tk: &VlcThemeTokens, profile_label: &str) -> Optio
     menu_panel(ui, tk, 375.0, &items)
 }
 
-/// Exact `Profiles` submenu (`design/screens/profiles.txt`: 265×249).
 pub fn profiles_submenu(ui: &mut Ui, tk: &VlcThemeTokens, active: usize) -> Option<usize> {
     let items = [
         MenuEntry::Item {
@@ -253,7 +243,6 @@ pub fn profiles_submenu(ui: &mut Ui, tk: &VlcThemeTokens, active: usize) -> Opti
     menu_panel(ui, tk, 265.0, &items)
 }
 
-/// Exact `right-click menu` (`design/screens/right-click-menu.txt`: 292×683).
 pub fn right_click_menu(ui: &mut Ui, tk: &VlcThemeTokens) -> Option<usize> {
     const ITEMS: [MenuEntry<'static>; 17] = [
         MenuEntry::shortcut("icons/playback-two-tone.svg", "Play", "Space"),

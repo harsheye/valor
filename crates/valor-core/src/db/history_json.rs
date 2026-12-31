@@ -4,8 +4,6 @@ use std::io::{BufReader, BufWriter, Write};
 use std::path::Path;
 
 impl Database {
-    // Only recover into a new library. An intentionally cleared database
-    // must never be repopulated from an older snapshot.
     pub(super) fn initialize_history_json(&self, new_library: bool) {
         let Some(path) = self.path.as_ref().map(|p| p.with_extension("history.json")) else {
             return;
@@ -29,8 +27,6 @@ impl Database {
         let Some(db) = &self.path else {
             return;
         };
-        // Serialize snapshots across UI and history workers. Never hold
-        // the SQLite connection while writing the file.
         let _guard = self.history_writer.lock();
         if let Err(error) = self.write_history_json(&db.with_extension("history.json")) {
             tracing::warn!(%error, "History saved in SQLite but JSON backup failed");
@@ -45,7 +41,6 @@ impl Database {
                 && fp.contains("://")
                 && !crate::network_history::reusable(fp)
             {
-                // Old session IDs and titles could also contain signed links.
                 session.id = format!("session_{}", blake3::hash(session.id.as_bytes()));
                 session.fingerprint = crate::network_history::key(fp);
                 session.item_title = "Temporary stream".into();

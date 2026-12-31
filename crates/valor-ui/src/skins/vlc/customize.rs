@@ -16,7 +16,6 @@ fn place(draft: &mut Vec<String>, key: &str, from: Option<usize>, target: Option
     }
 }
 
-/// The library card is the removal target. The full bottom bar overlay is the insertion target.
 pub(super) fn show(
     ui: &mut Ui,
     t: &VlcThemeTokens,
@@ -41,7 +40,6 @@ pub(super) fn show(
     let width = ui.available_width().min(1048.).min((screen.width() - 32.).max(320.));
     let height = if live { avail_h.min(650.) } else { 650. };
 
-    // Determine drag state early using a persisted temp ID so the card and bar both react cleanly.
     let drag_id = Id::unique("vlc_customize_drag_state");
     let mut active_drag: Option<(String, Option<usize>)> = ui
         .ctx()
@@ -60,10 +58,8 @@ pub(super) fn show(
     let footer_h = 68.;
     let card_r = 14.;
 
-    // Main card background (ToolbarEditor.qml: bgB1)
     p.rect_filled(panel, card_r, t.bg_b1);
 
-    // Header (ToolbarEditor.qml: bgB2, rounded top corners only)
     p.rect_filled(
         Rect::from_min_size(start, vec2(width, header_h)),
         egui::CornerRadius {
@@ -75,7 +71,6 @@ pub(super) fn show(
         t.bg_b2,
     );
 
-    // Title
     p.text(
         start + vec2(20., 26.),
         Align2::LEFT_CENTER,
@@ -84,7 +79,6 @@ pub(super) fn show(
         t.fg_a2,
     );
 
-    // Header right cluster: [Video player | Audio player] [Default Style v] [clone] [new] [del] [X]
     let close_r = Rect::from_center_size(start + vec2(width - 24., 26.), vec2(28., 28.));
     let close_resp = ui
         .interact(close_r, ui.scope_id().with("cust_close"), Sense::click())
@@ -106,7 +100,6 @@ pub(super) fn show(
     }
 
     if width >= 720. {
-        // Profile action icons (clone / new / delete)
         let mut ix = width - 58.;
         for (id_s, icon_name, tip) in [
             ("cust_del", "remove", "Reset layout"),
@@ -134,7 +127,6 @@ pub(super) fn show(
             ix -= 30.;
         }
 
-        // Profile dropdown pill ("Default Style")
         let drop_r = Rect::from_center_size(start + vec2(ix - 74., 26.), vec2(152., 30.));
         p.rect(
             drop_r,
@@ -158,7 +150,6 @@ pub(super) fn show(
             "chevron-down",
         );
 
-        // Segmented Video player / Audio player tabs
         let tab_id = Id::unique("vlc_customize_player_tab");
         let mut is_audio = ui.ctx().data(|d| d.get_temp::<bool>(tab_id)).unwrap_or(false);
         let tabs_r = Rect::from_center_size(start + vec2(drop_r.left() - start.x - 102., 26.), vec2(184., 30.));
@@ -191,7 +182,6 @@ pub(super) fn show(
         }
     }
 
-    // Helper subtitle (ToolbarEditor.qml)
     p.text(
         start + vec2(20., 66.),
         Align2::LEFT_CENTER,
@@ -200,14 +190,12 @@ pub(super) fn show(
         t.fg_a3,
     );
 
-    // Subtle divider under header
     p.hline(
         start.x..=panel.right(),
         start.y + header_h,
         Stroke::new(1., t.divider_dim),
     );
 
-    // Grid body (ToolbarEditorButtonList.qml: cellWidth 110, cellHeight 120, dashed boxes)
     let grid = Rect::from_min_max(
         start + vec2(0., header_h + 1.),
         panel.max - vec2(0., footer_h),
@@ -279,7 +267,6 @@ pub(super) fn show(
                     Stroke::new(1., frame_col),
                 );
 
-                // Icon inside dashed frame (Spacer is blank, Divider is vertical line, Thumbnail is square)
                 let icon_col = if is_placed {
                     t.accent_main
                 } else if hot {
@@ -313,7 +300,6 @@ pub(super) fn show(
                     }
                 }
 
-                // Centered 2-line label underneath
                 let clean_text = text.replace("  ", " ");
                 let galley = ui.painter().layout(
                     clean_text,
@@ -344,7 +330,6 @@ pub(super) fn show(
             }
         });
 
-    // Footer: Cancel (left) and Save (right, primary accent orange)
     let footer_y = panel.bottom() - footer_h;
     p.hline(
         start.x..=panel.right(),
@@ -381,7 +366,6 @@ pub(super) fn show(
         }
     }
 
-    // Dashed accent frame around the card while dragging a bar control over it to remove.
     if dragging_from_bar_over_card {
         crate::design_tokens::paint_dashed_border(
             &p,
@@ -392,13 +376,10 @@ pub(super) fn show(
         );
     }
 
-    // Update active drag state.
     if let Some(d) = new_drag {
         active_drag = Some(d);
     }
 
-    // Live bottom bar overlay: WYSIWYG single 54px row when "seek" is in the layout,
-    // or 2-row 108px preview when "seek" is removed from the row (matching ControlBar.qml).
     if live {
         let bar_rect = Rect::from_min_size(
             pos2(screen.left(), screen.bottom() - bar_h),
@@ -471,7 +452,6 @@ pub(super) fn show(
             bar_rect.top() + 54. + 8.
         };
 
-        // Editable controls strip with drag-to-reorder and drag-to-add
         let strip = Rect::from_min_size(
             pos2(bar_rect.left() + 16., strip_top),
             vec2((bar_rect.width() - 32.).max(60.), 38.),
@@ -704,7 +684,6 @@ pub(super) fn show(
             }
         }
 
-        // Handle drop on pointer release
         if let Some((key, from)) = active_drag.clone() {
             if let Some(pos) = pointer_pos {
                 if pointer_released || !pointer_down {
@@ -724,7 +703,6 @@ pub(super) fn show(
                     }
                     active_drag = None;
                 } else {
-                    // Ghost dragged tile following pointer
                     let drag_p = bui.ctx().layer_painter(egui::LayerId::new(
                         Order::Tooltip,
                         Id::unique("drag_control"),

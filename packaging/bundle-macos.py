@@ -23,7 +23,7 @@ def bundle(source, dest):
     edits = []
     if dest.parent == frameworks:
         edits.extend(['-id', '@rpath/' + dest.name])
-        links = links[1:]  # LC_ID_DYLIB
+        links = links[1:]
     for line in links:
         name = line.strip().split(' (compatibility version')[0]
         if name.startswith(('/System/', '/usr/lib/')):

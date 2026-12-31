@@ -11,7 +11,6 @@ use super::settings::{
 };
 use super::tokens::VlcThemeTokens;
 
-/// Combined local state for all 12 non-Global Settings pages (`settings-*.txt`).
 #[derive(Debug, Clone, Default)]
 pub struct AllSettingsLocalState {
     pub interface: InterfaceState,
@@ -219,8 +218,6 @@ impl AllSettingsLocalState {
                 *value = number;
             }
         }
-        // The next frame can already belong to another file. Compare its
-        // values with the accepted edit, even if no intervening frame ran.
         self.audio.numeric_source = Some([fx.target_db, fx.replay_preamp, fx.pitch]);
         a.compressor_enabled = self.audio.compressor;
         a.widener_enabled = self.audio.stereo_widening;
@@ -470,12 +467,12 @@ impl Default for InterfaceState {
             fullscreen_screen_idx: 0,
             start_compact: false,
             auto_hide_controls_idx: 0,
-            hide_after_secs: 0.5, // matches settings-interface-2.txt fill 16/316
+            hide_after_secs: 0.5,
             show_controls_fullscreen: true,
             show_tray_icon: true,
             start_minimized_tray: false,
             track_popup_idx: 0,
-            popup_duration_secs: 4.0, // matches settings-interface-2.txt fill 130/316
+            popup_duration_secs: 4.0,
             playlist_tree: true,
             advanced_open: true,
             window_opacity: 100.0,
@@ -484,8 +481,8 @@ impl Default for InterfaceState {
             show_cover_art: true,
             file_browser_in_open: true,
             allow_app_icon_change: false,
-            fs_controls_opacity: 100.0, // matches settings-interface-2.txt fill 315/316
-            fs_controls_sensitivity: 1.0, // matches settings-interface-2.txt fill 158/316 (Medium)
+            fs_controls_opacity: 100.0,
+            fs_controls_sensitivity: 1.0,
         }
     }
 }
@@ -626,7 +623,6 @@ pub fn render_interface_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut Inter
     setting_row_spec(ui, tk, 32.0, "Start minimized to the tray", Some("Launch directly into the system tray without opening a window."), |ui| {
         changed |= toggle(ui, tk, &mut st.start_minimized_tray).clicked();
     });
-    // Preserves literal Figma typo "changew" verbatim from settings-interface-2.txt
     setting_row_spec(ui, tk, 36.0, "Show a popup when the track changes", Some("Display a notification popup when a new track begins."), |ui| {
         changed |= compact_dropdown(ui, tk, Id::unique("if_popup"), 310.0, POPUP, &mut st.track_popup_idx);
     });
@@ -673,7 +669,6 @@ pub fn render_interface_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut Inter
     changed
 }
 
-// ---------- Privacy (`settings-privacy.txt`) ----------
 #[derive(Debug, Clone)]
 pub struct PrivacyState {
     pub save_recent: bool,
@@ -794,7 +789,6 @@ pub fn render_privacy_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut Privacy
     changed
 }
 
-// ---------- Controls (`settings-controls.txt`) ----------
 #[derive(Debug, Clone)]
 pub struct ControlsState {
     pub reset_shortcuts: bool,
@@ -980,7 +974,6 @@ pub fn render_controls_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut Contro
     false
 }
 
-// ---------- Playback (`settings-playback-2.txt`) ----------
 #[derive(Debug, Clone)]
 pub struct PlaybackState {
     pub continue_idx: usize,
@@ -1127,7 +1120,6 @@ pub fn render_playback_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut Playba
     changed
 }
 
-// ---------- Video (`settings-video-2.txt`) ----------
 #[derive(Debug, Clone)]
 pub struct VideoState {
     pub enable_video: bool,
@@ -1355,13 +1347,11 @@ pub fn render_video_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut VideoStat
                 field.on_hover_text("Enter a pixel ratio between 1:32 and 32:1.");
             }
         });
-        // Literal label preserved verbatim from settings-video-2.txt
 
     }
     changed
 }
 
-// ---------- Audio (`settings-audio-2.txt`) ----------
 #[derive(Debug, Clone)]
 pub struct AudioState {
     numeric_source: Option<[f32; 3]>,
@@ -1402,7 +1392,7 @@ pub struct AudioState {
 impl Default for AudioState {
     fn default() -> Self {
         let mut eq = EqState::default();
-        eq.expanded = true; // matches settings-audio-2.txt
+        eq.expanded = true;
         Self {
             enable_audio: true,
             output_device_idx: 0,
@@ -1542,7 +1532,6 @@ pub fn render_audio_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut AudioStat
     changed
 }
 
-// ---------- Subtitles (`settings-subtitles-2.txt`) ----------
 #[derive(Debug, Clone)]
 pub struct SubtitlesState {
     pub colors: [[u8; 3]; 3],
@@ -1856,7 +1845,6 @@ pub fn render_subtitles_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut Subti
     false
 }
 
-// ---------- Library (`settings-library.txt`) ----------
 #[derive(Debug, Clone)]
 pub struct LibraryState {
     pub open: valor_core::settings::MediaOpenSettings,
@@ -1905,7 +1893,6 @@ pub fn render_library_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut Library
     false
 }
 
-// ---------- Network (`settings-network.txt`) ----------
 #[derive(Debug, Clone)]
 pub struct NetworkState {
     pub buffering_idx: usize,
@@ -2037,7 +2024,6 @@ pub fn render_network_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut Network
     false
 }
 
-// ---------- Performance (`settings-performance.txt`) ----------
 #[derive(Debug, Clone)]
 pub struct PerformanceState {
     average_source: Option<u16>,
@@ -2278,7 +2264,6 @@ pub fn render_performance_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut Per
     false
 }
 
-// ---------- Recording (`settings-recording.txt`) ----------
 #[derive(Debug, Clone)]
 pub struct RecordingState {
     pub save_folder: String,
@@ -2370,7 +2355,6 @@ pub fn render_recording_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut Recor
     setting_row_spec(ui, tk, 32.0, "Include video", None, |ui| {
         if toggle(ui, tk, &mut st.include_video).clicked() && !st.include_video { st.include_audio = true; }
     });
-    // Preserves literal lowercase "include subtitles" from settings-recording.txt
     setting_row_spec(ui, tk, 36.0, "Encoding preset", Some("Speed and compression for software x264 casting."), |ui| {
         compact_dropdown(ui, tk, Id::unique("rc_pre"), 310.0, PRES, &mut st.preset_idx);
     });
@@ -2382,7 +2366,6 @@ pub fn render_recording_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut Recor
     false
 }
 
-// ---------- Extensions (`settings-extensions.txt`) ----------
 #[derive(Debug, Clone)]
 pub struct ExtensionsState {
     pub search: String,

@@ -31,8 +31,6 @@ pub(super) fn reduced_motion(state: &valor_ui::shell_state::ShellState) -> bool 
     state.settings_reduce_motion || state.settings.prefers_reduced_motion
 }
 
-// Loading, selection and recovery share one layer and one opening clock.
-// Move the actual modal so the close target travels with the artwork.
 pub(super) fn contents<T>(
     parent: &Ui,
     reduced: bool,
@@ -55,8 +53,6 @@ pub(super) fn contents<T>(
             ui.visuals_mut().override_text_color = Some(Color32::WHITE);
         }
         let result = content(ui);
-        // An anchored Area starts with its previous size. Measure the new
-        // contents before displaying a transition between different heights.
         let ctx = ui.ctx();
         let target = ctx.content_rect().center() + offset;
         if ctx.current_pass_index() == 0 && ui.min_rect().center().distance(target) > 1. {
@@ -289,7 +285,6 @@ pub(super) enum Recovery<'a> {
     Back,
 }
 
-/// Only show the public explanation, never a raw backend message or signed URL.
 pub(super) fn remote_issue(
     parent: &Ui,
     reduced: bool,
@@ -387,7 +382,6 @@ mod tests {
                 }
                 heights.push(painted.height());
             }
-            // Recovery stays centered as loading resolves without an illustration.
             assert!((180.0..310.0).contains(&heights[2]), "{heights:?}");
             assert_eq!(heights[2], heights[3]);
             assert_eq!(heights[4], heights[1]);
@@ -616,7 +610,6 @@ mod tests {
     }
 }
 
-/// Dismissal always keeps the current playback session.
 pub(super) fn confirm_quit(ctx: &Context) -> Option<bool> {
     if let Some(tk) = vlc_theme(ctx) {
         return valor_ui::playback_dialog::vlc_confirm_quit(ctx,tk,width(ctx,384.));

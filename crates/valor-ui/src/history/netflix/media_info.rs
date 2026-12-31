@@ -97,7 +97,6 @@ pub(crate) fn media_info(
         )
         .show(ctx, |ui| {
             ui.set_width((screen.width() - 68.).clamp(170., 520.));
-            // Allow the scroll viewport to grow beyond egui's initial area size.
             ui.set_max_height((screen.height() - 76.).max(116.));
             ui.spacing_mut().item_spacing = vec2(10., 12.);
             ui.horizontal(|ui| {

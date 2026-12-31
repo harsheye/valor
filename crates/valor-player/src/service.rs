@@ -21,14 +21,9 @@ use std::{
 #[derive(Clone, Copy)]
 enum PendingSeekTarget {
     Absolute { seconds: f64, exact: bool },
-    /// Button, keyboard, and intro skips track the target until the seek settles.
     SkipAbsolute { seconds: f64, exact: bool },
 }
 
-/// Cross-platform cache root: %LOCALAPPDATA%\valor\Valor\cache on Windows,
-/// ~/Library/Caches/com.valor.Valor on macOS, $XDG_CACHE_HOME or
-/// ~/.cache/valor on Linux. (Was Windows-only; macOS recompiled all mpv
-/// shaders on every launch.)
 pub fn valor_cache_root() -> PathBuf {
     if let Ok(x) = std::env::var("LOCALAPPDATA") {
         return PathBuf::from(x).join("valor").join("Valor").join("cache");
@@ -61,8 +56,6 @@ struct SeekCoalesceSlot {
 
 impl SeekCoalesceSlot {
     fn schedule_skip(&mut self, token: u64, remote: bool, now: Instant) {
-        // Dispatch an isolated skip immediately. During a burst, wait briefly
-        // for the final target, with a deadline for a held key.
         let repeat = remote && self.last_remote_skip.is_some_and(|(id, last)| {
             id == token && now.duration_since(last) < Duration::from_millis(220)
         });
@@ -166,8 +159,6 @@ impl From<&valor_core::settings::Settings> for VideoPreferences {
     }
 }
 
-/// libmpv exposes automatic media classification and a separate mixer client name.
-/// It has no explicit communications category.
 pub fn configure_mixer(mpv: &Mpv, role: Option<u8>, music: bool) {
     let (name, classify) = match role {
         Some(0) => ("Valor Video", !music),
@@ -186,7 +177,6 @@ pub fn configure_mixer(mpv: &Mpv, role: Option<u8>, music: bool) {
 }
 
 fn apply_deinterlace(mpv: &Mpv, mode: u8, method: u8) -> Result<(), String> {
-    // Only replace our own filter. Flips, Dolby Vision and picture effects coexist.
     let _ = mpv.command("vf", &["remove", "@valor_deint"]);
     let native = match mode { 0 => "auto", 1 => "yes", _ => "no" };
     if mode <= 1 && matches!(method, 1 | 2) {
@@ -236,8 +226,6 @@ impl VideoPreferences {
             tracing::warn!(%error, "Could not set display sleep preference");
         }
         let _ = mpv.set_property("hwdec", self.hwdec());
-        // Keep the embedded SDR surface in Rec.709. The renderer cannot
-        // advertise HDR passthrough, even on an HDR-capable display.
         let tone = match self.tone.as_str() {
             "clip" | "hable" | "mobius" => self.tone.as_str(),
             _ if self.output == "auto" && self.tone == "auto" => "auto",
@@ -261,7 +249,6 @@ impl VideoPreferences {
             .and_then(|v| u32::from_str_radix(v, 16).ok()).unwrap_or(0xffffff).to_be_bytes();
         let foreground = rgba([text[1], text[2], text[3]], s.opacity);
         let outline = rgba(s.outline_rgb, 100);
-        // mpv shares sub-back-color between the shadow and the background box.
         let boxed = self.backdrop != "transparent";
         let back = if boxed {
             rgba(s.background_rgb, if self.backdrop == "opaque" { 100 } else { s.background_opacity })
@@ -293,7 +280,6 @@ struct PlayerCore {
     standby: Option<standby::Standby>,
     retired: Vec<standby::Standby>,
     network_cache: Arc<RwLock<NetworkCache>>,
-    // Stable address for libmpv until the render context is freed.
     repaint: Option<Box<Sender<()>>>,
     refresh_frame: bool,
     timeline_sub_pos: f64,
@@ -311,8 +297,6 @@ struct PlayerCore {
     server_started_stream: bool,
     seek_restart_in_flight: std::time::Instant,
     seek_slot: Arc<(StdMutex<SeekCoalesceSlot>, Condvar)>,
-    /// Newest seek target dropped by the 120ms restart gate; the pump
-    /// tail restarts at it once the gate opens.
     pending_restart_secs: Option<f64>,
     last_snapshot: Instant,
     last_tracks: Instant,
@@ -330,41 +314,22 @@ struct PlayerCore {
     auto_sub_resolved_path: Option<PathBuf>,
     subtitle_scan: Option<source_options::SubtitleScan>,
     directed_subtitles: Vec<tempfile::NamedTempFile>,
-    /// Explicit user track picks for the current item, remembered across
-    /// same-item restarts (quality switch, Auto-quality re-open, seek
-    /// restart, retry): a restart re-runs mpv's auto-selection from
-    /// `alang`/`slang`, which silently undid the user's audio/subtitle
-    /// choice — and because the server muxes tracks from the URL params,
-    /// a dropped `aid`/`sid` also changed what the stream carried.
-    /// Cleared on Open of a new item (and on Stop).
     user_audio_track_id: Option<i64>,
     user_sub_track_id: Option<i64>,
-    /// True once the user explicitly turned subtitles off this item;
-    /// distinguishes "off by choice" from "nothing picked yet" so
-    /// restarts don't resurrect subtitles via the auto-resolve below.
     user_subs_off: bool,
     seek_guard: Arc<Mutex<Option<(u64, f64, Instant)>>>,
-    /// Automatic recovery state for load failures (mpv EndFile(ERROR,..)
-    /// / loadfile errors): attempts made for `retry_path`, the next
-    /// scheduled attempt instant, and whether playback actually started
-    /// for the current attempt (a load that never reached FileLoaded).
     retry_count: u8,
     retry_path: Option<PathBuf>,
     next_retry_at: Option<Instant>,
     load_started_at: Instant,
     ever_loaded: bool,
-    /// Media time / quality to restore when retrying a server-started
-    /// (transcoded) stream whose restart failed mid-seek.
     retry_resume_secs: f64,
     auto: crate::auto_quality::AutoQuality,
     remote: crate::remote::Remote,
     recent_rates: crate::auto_quality::RecentRates,
-    /// Netflix-style skip transition (see `SkipTransition`). `None` when
-    /// the player is not skipping.
     skip: Option<SkipTransition>,
 }
 
-/// Tracks a dispatched seek without changing the user's pause state.
 struct SkipTransition {
     token: u64,
     started_at: Instant,
@@ -372,11 +337,8 @@ struct SkipTransition {
 
 unsafe impl Send for PlayerCore {}
 
-// Headless tests exercise the same load, cache and seek paths.
 const VIDEO_OUTPUT: &str = if cfg!(test) { "null" } else { "libmpv" };
 
-// The disk ring can evict bytes while mpv still holds timestamped packets.
-// Join touching windows only. Seeking across a gap would require a new download.
 fn cached_seek_window(
     disk: (f64, f64),
     packets: Option<(f64, f64)>,
@@ -393,13 +355,11 @@ fn cached_seek_window(
 }
 
 fn same_packet_window(ranges: &[(f64, f64)], current: f64, target: f64) -> bool {
-    // Leave preroll and a second of playable packets beyond the landing.
     ranges.iter().any(|&(a, b)| current >= a && current <= b
         && target >= a + 0.5 && target + 1. <= b)
 }
 
 fn supports_random_seek(mpv: &Mpv) -> bool {
-    // mpv also reports seekable for a sequential stream with a rolling cache.
     mpv.get_property::<bool>("seekable").unwrap_or(false)
         && !mpv.get_property::<bool>("partially-seekable").unwrap_or(true)
 }
@@ -443,22 +403,17 @@ impl PlayerService {
             #[cfg(test)]
             init.set_option("ao", "null")?;
             init.set_option("terminal", false)?;
-            // EOF must reach EndFile so the queue can advance or close.
             init.set_option("keep-open", "no")?;
             let _ = init.set_option("hwdec", "auto-safe");
             let _ = init.set_option("hwdec-codecs", "all");
             let _ = init.set_option("vd-lavc-film-grain", "yes");
             let _ = init.set_option("vd-lavc-dr", "yes");
-            // On macOS, mpv's PBO uploads and LIBASS glyph atlas packing can
-            // reuse stale glyphs or show noise rectangles across subtitle cues
-            // under Apple's OpenGL translator. Keep direct flat RGBA uploads.
             #[cfg(target_os = "macos")]
             {
                 let _ = init.set_option("opengl-pbo", "no");
                 let _ = init.set_option("force-rgba-osd-rendering", "yes");
             }
             let _ = init.set_option("fbo-format", "rgba16f");
-            // Start small until load_path selects local or configured network limits.
             let _ = init.set_option("demuxer-max-bytes", "32MiB");
             let _ = init.set_option("demuxer-max-back-bytes", "8MiB");
             let _ = init.set_option("scale", "bilinear");
@@ -471,25 +426,11 @@ impl PlayerService {
             let _ = init.set_option("hdr-contrast-recovery", 0.3_f64);
             let _ = init.set_option("hdr-peak-percentile", 99.995_f64);
             let _ = init.set_option("hdr-reference-white", 203.0_f64);
-            // Colour management per actual output surface:
-            // - embedded libmpv renders into an egui glow FBO (SDR, sRGB-ish,
-            //   rgba16f). Pinning target-prim=bt.709 + no hint is CORRECT here
-            //   and keeps macOS/Windows/Linux identical — mpv tonemaps PQ/HLG
-            //   and BT.2020 gamut into this surface itself.
-            // - Do NOT enable target-colorspace-hint: with libmpv that asks
-            //   the *window* for its primaries, which is wrong for an FBO and
-            //   caused washed/dark HDR on some setups.
             let _ = init.set_option("target-colorspace-hint", "no");
             let _ = init.set_option("target-prim", "bt.709");
             let _ = init.set_option("target-trc", "bt.709");
-            // Gamut mapping beyond simple clip: perceptual keeps saturated
-            // HDR colours from clipping to neon on SDR screens.
             let _ = init.set_option("gamut-mapping-mode", "perceptual");
             let _ = init.set_option("gamut-warning", "no");
-            // Deband only matters on gradients; keep on (cheap in gpu-next)
-            // but it is disabled automatically for Dolby Vision below.
-            // Cross-platform cache dirs (was LOCALAPPDATA-only → shaders
-            // recompiled every launch on macOS/Linux).
             {
                 let cache_root = valor_cache_root();
                 let shader_dir = cache_root.join("mpv-shaders");
@@ -506,12 +447,7 @@ impl PlayerService {
             let _ = init.set_option("sub-visibility", "yes");
             let _ = init.set_option("embeddedfonts", "no");
             let _ = init.set_option("sub-font-provider", "auto");
-            // Strip all format-embedded ASS/SSA styling, sizes, colors, and
-            // coordinates so player subtitle settings always win.
             let _ = init.set_option("sub-ass-override", "strip");
-            // Anchor subtitle size and aspect to the window rather than the video
-            // so Fit, Fill (panscan), Zoom, and Stretch (keepaspect=no) never
-            // resize, shift, or distort subtitles.
             let _ = init.set_option("sub-ass-scale-with-window", "yes");
             let _ = init.set_option("sub-scale-with-window", "yes");
             let _ = init.set_option("sub-scale-by-window", "yes");
@@ -522,8 +458,6 @@ impl PlayerService {
             let _ = init.set_option("image-subs-video-resolution", "no");
             let _ = init.set_option("sub-ass-force-margins", "yes");
             let _ = init.set_option("sub-use-margins", "yes");
-            // Drive vertical lift with sub-pos (works for SRT, ASS, and bitmap/PGS
-            // subtitles) and keep sub-margin-y at 0 to avoid double-offsetting SRT.
             let _ = init.set_option("sub-margin-y", 0_i64);
             let _ = init.set_option("sub-pos", sub_pos_from_margin_y(106));
             let _ = init.set_option("stop-screensaver", "yes");
@@ -533,14 +467,8 @@ impl PlayerService {
             init.set_option("cache-pause", "yes")?;
             init.set_option("cache-pause-initial", "yes")?;
             let _ = init.set_option("cache-pause-wait", 0.5_f64);
-            // The rolling cache lives upstream. Avoid mpv's unbounded second copy.
             let _ = init.set_option("cache-on-disk", "no");
             let _ = init.set_option("demuxer-readahead-secs", 30.0_f64);
-            // Cold Valor Share transcodes can take several seconds before
-            // the first byte arrives (ffmpeg startup + first segment).
-            // 20s aborted those opens with mpv error -13
-            // (MPV_ERROR_LOADING_FAILED) — "raw 13". 60s covers cold starts
-            // while still failing genuinely dead servers in good time.
             let _ = init.set_option("network-timeout", 60.0_f64);
             let _ = init.set_option("demuxer-seekable-cache", "yes");
             let _ = init.set_option("audio-buffer", 0.2_f64);
@@ -668,7 +596,6 @@ impl PlayerService {
                             continue;
                         }
                     }
-                    // Take the newest request only after the decoder becomes available.
                     let mut core = worker_core.lock();
                     let next = {
                         let Ok(mut slot) = worker_slot.0.lock() else { return };
@@ -690,8 +617,6 @@ impl PlayerService {
                     }
                 }
             });
-        // Serialize mpv track operations away from the render thread. A slow
-        // demuxer must not block the UI while it changes its selected streams.
         let (track_tx, track_rx) = std::sync::mpsc::channel::<(PlayerCommand, Arc<Mutex<TrackChange>>)>();
         let decoder = Arc::downgrade(&core);
         let _ = std::thread::Builder::new().name("valor-tracks".into()).spawn(move || {
@@ -787,7 +712,6 @@ impl PlayerService {
                 origin,
                 server_started,
             } => {
-                // File dialogs, IPC and queues can bypass the network link detector.
                 for path in &mut paths {
                     if let Some(file) = path.to_str().and_then(crate::remote_zip::pixeldrain_file) {
                         *path = PathBuf::from(file);
@@ -931,7 +855,6 @@ impl PlayerService {
                         snap.position_secs = target;
                         snap.cache_pause = None;
                         snap.queued_range = None;
-                        // Keep the requested playhead position until the seek settles.
                         snap.seek_in_progress = true;
                         (target, snap.path.as_deref().is_some_and(is_remote_stream_path))
                     } else {
@@ -995,8 +918,6 @@ impl PlayerService {
                     }
                 }
                 if matches!(command, PlayerCommand::Stop { .. }) {
-                    // Don't block the UI behind a network open. Its token may
-                    // have advanced by the time the decoder lock is released.
                     *self.snapshot.write() = PlayerSnapshot::default();
                     let core = self.core.clone();
                     let generation = self.open_generation.clone();
@@ -1092,7 +1013,6 @@ impl PlayerService {
         self.core.try_lock()?.recent_rates.get(url, Instant::now())
     }
 
-    /// Apply a short-lived hint only to the peer and rendition being played.
     pub fn encoder_slow(&self, base: &str, height: u32) {
         let mut core = self.core.lock();
         let Some(path) = core.active_path.as_ref() else { return };
@@ -1104,8 +1024,6 @@ impl PlayerService {
         }
     }
 
-    /// Discard observations from the previous network. Rebase active
-    /// playback too, so a retry after DHCP renewal uses the new address.
     pub fn network_changed(&self, rebase: Option<(&str, &str)>) {
         let mut core = self.core.lock();
         core.auto = Default::default();
@@ -1131,8 +1049,6 @@ impl PlayerService {
         if core.next_retry_at.is_some() {
             core.next_retry_at = Some(Instant::now());
         } else if matches!(state, PlaybackState::Playing | PlaybackState::Buffering | PlaybackState::Loading) {
-            // mpv still holds the old playlist origin, even when the local
-            // queue URL is updated. Leave deliberately paused media paused.
             let resume = position.max(core.start_offset_secs).max(core.pending_seek_secs);
             core.restart_at_media_time(resume);
         }
@@ -1243,7 +1159,6 @@ impl Drop for PlayerService {
 }
 
 impl RenderBridge {
-    /// A busy decoder leaves the caller's previous framebuffer untouched.
     pub fn render_frame(&self, fbo: i32, width: i32, height: i32, cached: bool) -> Result<bool, String> {
         if width <= 0 || height <= 0 { return Ok(false); }
         let Some(mut core) = self.core.try_lock() else { return Ok(false) };
@@ -1302,9 +1217,7 @@ impl PlayerCore {
                     return Err("Open request contains no playable path".into());
                 };
                 self.token = self.token.saturating_add(1);
-                // A new item cancels any in-flight skip transition.
                 self.skip = None;
-                // Only create GL resources on the thread with the current context.
                 self.pending_restart_secs = None;
                 let queue_items = paths
                     .into_iter()
@@ -1362,11 +1275,6 @@ impl PlayerCore {
                     self.start_offset_secs = if server_started { start_position_secs.max(0.0) } else { 0.0 };
                     self.server_started_stream = server_started;
                     self.auto = Default::default();
-                    // Original/direct streams ignore `t` server-side, so the
-                    // client must apply the resume seek after FileLoaded;
-                    // transcoded sessions start at the offset themselves.
-                    // Always let FileLoaded apply the resume seek unless `load_path`
-                    // confirmed `mpv.set_property("start", ...)` succeeded.
                     let is_original = quality_token_of(&path.to_string_lossy())
                         .map(|q| q.eq_ignore_ascii_case("original"))
                         .unwrap_or(false);
@@ -1375,10 +1283,6 @@ impl PlayerCore {
                     } else {
                         start_position_secs.max(0.0)
                     };
-                    // A fresh Open (new item, episode hop, quality switch
-                    // from the shell) starts track selection clean: the
-                    // shell re-applies saved per-file prefs via
-                    // SelectTrack, and mpv alang/slang covers the rest.
                     self.user_audio_track_id = None;
                     self.user_sub_track_id = None;
                     self.user_subs_off = false;
@@ -1415,9 +1319,6 @@ impl PlayerCore {
                         None => Err("libmpv is unavailable".to_owned()),
                     };
                     if let Err(_reason) = load_result {
-                        // Synchronous loadfile failure: schedule through
-                        // the same retry engine as async EndFile errors
-                        // (remote cold transcodes get fresh attempts).
                         self.active_path = Some(path);
                         self.load_started_at = Instant::now();
                         self.ever_loaded = false;
@@ -1471,8 +1372,6 @@ impl PlayerCore {
                     state: new_state,
                 });
             }
-            // The UI clears its snapshot before the stop worker gets the lock.
-            // Only the decoder still owns the token of the playing item.
             PlayerCommand::Stop { token } if token == self.token => {
                 let _ = self.mpv().and_then(|m| m.command("stop", &[]).map_err(|e|e.to_string()));
                 self.pending_restart_secs = None;
@@ -1485,8 +1384,6 @@ impl PlayerCore {
                 self.user_subs_off = false;
                 *self.snapshot.write() = PlayerSnapshot::default();
                 self.active_path = None;
-                // Cancel any pending automatic retry / watchdog state so
-                // a stopped player can never resurrect itself.
                 self.retry_count = 0;
                 self.retry_path = None;
                 self.next_retry_at = None;
@@ -1580,16 +1477,6 @@ impl PlayerCore {
                 .set_property("vid", if enabled { "no" } else { "auto" })
                 .map_err(|e| e.to_string())?,
             PlayerCommand::SelectTrack { token, id, kind } if token == active_token => {
-                // The kind comes from the caller (the list the user
-                // clicked). Only legacy external callers that send an
-                // empty kind fall back to resolving it from the current
-                // track list — and even then the lookup is kind-agnostic
-                // by id, never guessed. Deriving the kind from the
-                // (possibly stale) snapshot list was the root cause of
-                // "picking a subtitle changes the audio (and vice
-                // versa)": during a load/restart the list is empty or
-                // belongs to the previous file, so the pick silently
-                // no-opped or landed on the wrong track.
                 let kind = if kind == "audio" || kind == "sub" {
                     kind
                 } else {
@@ -1616,16 +1503,10 @@ impl PlayerCore {
                 if property == "sid" {
                     self.auto_sub_resolved_path = self.active_path.clone();
                     self.user_sub_track_id = Some(id);
-                    // A fresh explicit pick wins over an earlier
-                    // "subs off" this item: without this the track pump
-                    // re-applies sid=no within 250ms and the picked
-                    // subtitle visibly snaps back to Off.
                     self.user_subs_off = false;
                 } else {
                     self.user_audio_track_id = Some(id);
                 }
-                // All mapped audio tracks can be selected directly in mpv.
-                // Reopening here would discard the stream query and cache.
                 let mpv = self.mpv()?;
                 if property == "sid" {
                     let _ = mpv.set_property("sub-visibility", true);
@@ -2006,10 +1887,6 @@ impl PlayerCore {
                 self.preferred_audio_lang = default_audio_lang.clone();
                 self.preferred_sub_lang = default_sub_lang.clone();
                 self.subtitles_enabled = subtitles_enabled;
-                // Changing the global subtitle preference must not undo
-                // an explicit per-item pick (or an explicit Off): the
-                // pump re-applies picks every 250ms, so only adopt the
-                // new default when the user has not chosen this item.
                 if self.user_sub_track_id.is_none() && !self.user_subs_off {
                     self.auto_sub_resolved_path = None;
                 }
@@ -2143,8 +2020,6 @@ impl PlayerCore {
             | PlayerCommand::SetSubMarginY { .. }
             | PlayerCommand::SetAudioDevice { .. } => {}
             PlayerCommand::Retry { token } if token == 0 || token == active_token => {
-                // Manual retry: fresh automatic-retry budget, reload the
-                // current path at the last known media time.
                 self.retry_count = 0;
                 self.next_retry_at = None;
                 self.retry_now(true);
@@ -2206,8 +2081,6 @@ impl PlayerCore {
         if self.seek_slot.0.lock().is_ok_and(|slot| slot.pending.is_some()) {
             return;
         }
-        // An exact seek on a slow link can still be decoding from the prior
-        // keyframe after two seconds. Keep the requested base until it settles.
         if skip.token == self.token && skip.started_at.elapsed().as_secs() < 30
             && self.mpv.as_ref().is_some_and(|mpv| mpv.get_property::<bool>("seeking").unwrap_or(false)) {
             return;
@@ -2270,8 +2143,6 @@ impl PlayerCore {
         }
     }
 
-    // mpv packet timestamps are relative to the current server start.
-    // Reuse a local window only when the decoder and target share that window.
     fn seek_transcode(&mut self, target: f64, exact: bool) {
         if self.ever_loaded && self.remote.fallback.is_none() && self.next_retry_at.is_none() {
             if let Some(mpv) = &self.mpv {
@@ -2293,15 +2164,8 @@ impl PlayerCore {
         self.restart_at_media_time(target);
     }
 
-    /// Seek on an unseekable server-transcoded stream = reopen the URL
-    /// at the target media time. The server answers with ffmpeg `-ss`
-    /// before input (instant start); mpv must not seek afterwards.
-    /// Debounced: rapid scrubbing coalesces to the last target.
     fn restart_at_media_time(&mut self, target_secs: f64) {
         if self.seek_restart_in_flight.elapsed() < std::time::Duration::from_millis(120) {
-            // Record the newest target: snapshot shows it immediately and
-            // the pump tail re-fires restart once the 120ms gate opens,
-            // so the burst's final target always wins (previously dropped).
             self.snapshot.write().position_secs = target_secs;
             self.pending_restart_secs = Some(target_secs.max(0.0));
             return;
@@ -2358,8 +2222,6 @@ impl PlayerCore {
     fn restart_url(&self, url: &str, pos: f64) -> String {
         let q = quality_token_of(url);
         let mut next = valor_stream_url_with_bw(url, pos, q.as_deref(), self.auto.kbps.round() as u32);
-        // mpv numbers audio and subtitle tracks from 1. The server uses
-        // zero-based indices within each kind.
         let index = |id: i64| id.saturating_sub(1).max(0) as usize;
         let aid = self.user_audio_track_id.map(index).or_else(|| stream_track_index_of(url, "aid"));
         let sid = if self.user_subs_off { None } else {
@@ -2371,10 +2233,6 @@ impl PlayerCore {
         next
     }
 
-    /// Reload the current path immediately (used by automatic retries and
-    /// the manual Retry command). For server-started streams the resume
-    /// media time is encoded back into the URL; for seekable streams the
-    /// pending-seek restores the position after FileLoaded.
     fn retry_now(&mut self, manual: bool) {
         let Some(current) = self.active_path.clone() else { return };
         self.next_retry_at = None;
@@ -2471,11 +2329,6 @@ impl PlayerCore {
         }
     }
 
-    /// Handle a failed load / failed restart (mpv EndFile with a non-EOF
-    /// reason, or a loadfile command error). Schedules automatic retries
-    /// with backoff for transient stream failures, then surfaces a
-    /// friendly, recoverable error. Already-loaded playback that ends in
-    /// an error mid-stream is treated as a failure too (the stream died).
     fn handle_load_failure(&mut self, mpv_code: i32, detail: &str) {
         if self.snapshot.read().state == PlaybackState::Error { return; }
         self.remote.switch=None;
@@ -2492,19 +2345,13 @@ impl PlayerCore {
             return;
         }
         let Some(path) = self.active_path.clone() else { return };
-        // A retry is already scheduled: further EndFile(ERROR) events
-        // for the dead load must not consume more of the budget or
-        // reset the backoff timer (mpv can emit duplicates).
         if self.next_retry_at.is_some() {
             return;
         }
         let issue = self.remote.disk.as_ref().and_then(|cache| cache.issue());
         let friendly = issue.map(str::to_owned).unwrap_or_else(|| friendly_load_error(mpv_code, detail));
         let is_remote = is_remote_stream_path(&path);
-        // Format/codec problems won't fix themselves; surface them at
-        // once instead of burning retries (manual Retry still works).
         let retryable = issue.is_none() && is_retryable_load_error(mpv_code);
-        // Resume point for a possible retry of a server-started stream.
         if self.server_started_stream {
             self.retry_resume_secs = self
                 .snapshot
@@ -2552,7 +2399,6 @@ impl PlayerCore {
             )));
             return;
         }
-        // Budget exhausted: terminal, friendly, recoverable error.
         self.next_retry_at = None;
         self.halt_decoder_on_error();
         {
@@ -2592,7 +2438,6 @@ impl PlayerCore {
         let stalled = mpv.get_property::<bool>("paused-for-cache").unwrap_or(false);
         let ceiling = auto_ceiling(&url);
         let current = stream_track_index_of(&url, "rung").map(|v| v as u32).unwrap_or(height).min(ceiling);
-        // A fully buffered tail drains even on a fast link. Never reopen it.
         let tail = duration > pos && buffer.is_some_and(|s| s >= duration - pos - 0.5);
         let next = self.auto.observe(now, current, ceiling, kbps, buffer, stalled);
         if stalled || next.is_some_and(|h| h < current) {
@@ -2607,7 +2452,6 @@ impl PlayerCore {
         }
         let Some(want) = next else { return };
         if tail { return; }
-        // Keep the user's mode and requested rendition independent.
         let mode = if stalled && want < current { SwitchMode::Urgent } else { SwitchMode::Automatic };
         self.request_switch(PathBuf::from(with_auto_rung(&url, want)), mode);
     }
@@ -2621,7 +2465,6 @@ impl PlayerCore {
     }
 
     fn play_queue_path(&mut self, path: Option<PathBuf>, token: u64) -> Result<(), String> {
-        // Queue transitions reuse the token, so invalidate both stages of a seek.
         self.seek_slot.0.lock().unwrap_or_else(|e| e.into_inner()).pending = None;
         self.seek_guard.lock().take();
         self.skip = None;
@@ -2704,10 +2547,6 @@ impl PlayerCore {
                 let mut ended = self.snapshot.write();
                 ended.state = PlaybackState::Finished;
                 ended.token = token;
-                // Only snap to EOF when playback genuinely reached the end.
-                // A premature HTTP EOF/disconnect must not overwrite the real
-                // position with duration_secs (which marks Trakt watched and
-                // wipes the resume checkpoint).
                 if ended.duration_secs > 0.0
                     && (ended.position_secs / ended.duration_secs >= 0.95
                         || ended.duration_secs - ended.position_secs <= 5.0)
@@ -2773,8 +2612,6 @@ impl PlayerCore {
         loop {
             let event = match self.mpv.as_mut().and_then(|mpv| mpv.wait_event(0.0)) {
                 Some(Ok(event)) => event,
-                // libmpv2 returns a failed EndFile as Error::Raw before
-                // constructing Event::EndFile. Preserve its actual error code.
                 Some(Err(libmpv2::Error::Raw(code @ (-20..=-13 | -2 | -1)))) => {
                     self.handle_load_failure(code, "");
                     continue;
@@ -2785,7 +2622,6 @@ impl PlayerCore {
                 }
                 None => break,
             };
-            // Drain late decoder events without reopening a stopped player.
             if self.active_path.is_none() || self.snapshot.read().state == PlaybackState::Error { continue; }
             match event {
                 Event::FileLoaded => {
@@ -2802,14 +2638,11 @@ impl PlayerCore {
                             prefs.source, &prefs.sub_folders)
                     });
                     self.last_meter_miss = None;
-                    // Allow a full buffer wait even after a slow handshake.
                     self.load_started_at = Instant::now();
                     self.ever_loaded = true;
                     self.retry_count = 0;
                     self.retry_path = None;
                     self.next_retry_at = None;
-                    // A (re)load supersedes any skip transition: the new
-                    // file/URL already starts at the requested time.
                     self.skip = None;
                     self.snapshot.write().seek_in_progress = false;
                     if let Some(mpv) = self.mpv.as_mut() {
@@ -2823,10 +2656,6 @@ impl PlayerCore {
                                 tracing::warn!(%error, token = self.token, "Could not mute disabled output");
                             }
                         }
-                        // Re-apply explicit picks after a same-file
-                        // restart (retry / queue replay): loadfile resets
-                        // aid/sid to auto-selection, which made the
-                        // user's sub/audio choices silently revert.
                         if let Some(aid) = self.user_audio_track_id {
                             let _ = mpv.set_property("aid", aid);
                         }
@@ -2861,9 +2690,6 @@ impl PlayerCore {
                         cached_resume,
                         self.mpv.as_ref().is_some_and(supports_random_seek),
                     );
-                    // Sequential sources expose their packet window after FileLoaded.
-                    // Keep the checkpoint until the target becomes seekable, unless
-                    // the disk cache or local ZIP proxy already holds the resume position.
                     if (!seek_blocked || cached_resume) && self.pending_seek_secs > 0.0 {
                         let target = self.pending_seek_secs;
                         let seek_mode = if zip_stream { "absolute+keyframes" } else { "absolute+exact" };
@@ -2966,8 +2792,6 @@ impl PlayerCore {
                 }
                 Event::PlaybackRestart => {
                     self.remote.mark("playback-restart");
-                    // Force a fresh render and wake the UI thread after any handoff or
-                    // intro/preview skip finishes seeking so the video frame never freezes.
                     self.refresh_frame = true;
                     if let Some(repaint) = &self.repaint {
                         let _ = repaint.try_send(());
@@ -2999,14 +2823,6 @@ impl PlayerCore {
                     self.publish_queue();
                 }
                 Event::EndFile(reason) => {
-                    // mpv sends EndFile(STOP=2) for the *previous* file
-                    // when a quality switch / seek-restart / retry does
-                    // loadfile-replace. That stale event must never count
-                    // as a failure of the new load — only ERROR (4) and
-                    // other genuine failures do. Non-EOF endings used to
-                    // be swallowed (`EndFile(_) => {}`), which is exactly
-                    // how a failed stream start surfaced as an infinite
-                    // spinner / the raw "-13" with no recovery path.
                     const END_FILE_REASON_STOP: u32 = 2;
                     const END_FILE_REASON_QUIT: u32 = 3;
                     const END_FILE_REASON_REDIRECT: u32 = 5;
@@ -3032,11 +2848,7 @@ impl PlayerCore {
                 _ => {}
             }
         }
-        // A terminal load stays idle until Retry or a new open changes state.
         if self.snapshot.read().state == PlaybackState::Error { return; }
-        // Before FileLoaded, publish disk cache issues immediately instead of
-        // waiting for mpv's network timeout. Once playback is already loaded,
-        // keep draining cached frames until the decoder stalls on a missing gap.
         let disk_issue = self
             .remote
             .disk
@@ -3053,13 +2865,7 @@ impl PlayerCore {
             self.handle_load_failure(-13, "");
             return;
         }
-        // Scheduled automatic retries (backoff) fire here; pump() runs
-        // every UI frame, so no extra thread/timer is needed.
         self.pump_retries();
-        // Watchdog: a stream (especially a cold transcode) that never
-        // reaches FileLoaded is a load failure, not an endless spinner.
-        // mpv normally also emits EndFile(ERROR) for this; the watchdog
-        // covers the cases where it does not (e.g. stalled open).
         if !self.ever_loaded
             && self.active_path.is_some()
             && self.next_retry_at.is_none()
@@ -3069,19 +2875,12 @@ impl PlayerCore {
         }
         self.advance_skip();
         if self.last_snapshot.elapsed().as_millis() >= 34 {
-            // While a skip transition runs, the snapshot position is the
-            // committed target held by the UI; mpv's time-pos still reports
-            // the pre-seek frame, so do not overwrite it mid-transition.
             let skip_running = self.skip.is_some();
-            // During a remote reopen mpv can still report the prior stream's
-            // timestamps. Don't combine them with the new stream's offset.
             if let Some(mpv) = self.mpv.as_mut().filter(|_| self.ever_loaded) {
                 let (limited, position) = {
                     let snap = self.snapshot.read();
                     (snap.seek_blocked || snap.buffered_seek.is_some(), snap.position_secs)
                 };
-                // While restoring, the snapshot holds the requested time. Locate
-                // retained packets using the decoder's actual playhead instead.
                 let position = if self.pending_seek_secs > 0. {
                     mpv.get_property::<f64>("time-pos").unwrap_or_default()
                 } else {
@@ -3144,9 +2943,6 @@ impl PlayerCore {
                     .is_some_and(crate::disk_cache::Session::supports_ranges);
                 let disk_window = self.remote.disk.as_ref().and_then(|cache| {
                     cache.sequential_window(duration).or_else(|| {
-                        // Only clamp seeking to a warm disk-cached span when random
-                        // seeking is not yet available (e.g., while the server handshake
-                        // is still in flight during resume).
                         if !limited && self.pending_seek_secs <= 0. {
                             return None;
                         }
@@ -3206,7 +3002,6 @@ impl PlayerCore {
                             cache.finish_resume();
                         }
                         if !issued && finite {
-                            // Never silently replace a saved checkpoint with playback at zero.
                             self.halt_decoder_on_error();
                             let mut snap = self.snapshot.write();
                             if snap.state != PlaybackState::Error {
@@ -3326,7 +3121,6 @@ impl PlayerCore {
                 if let Ok(value) = mpv.get_property::<bool>("mute") {
                     self.snapshot.write().muted = value;
                 }
-                // Metadata is unavailable until the first decoded audio frame.
                 if self.last_meter_miss.is_none_or(|t| t.elapsed().as_millis() >= 150) {
                     let peak = meter_peak(mpv);
                     self.last_meter_miss = peak.is_none().then(Instant::now);
@@ -3334,8 +3128,6 @@ impl PlayerCore {
                 }
                 if let Ok(paused) = mpv.get_property::<bool>("pause") {
                     let cache_paused = mpv.get_property::<bool>("paused-for-cache").unwrap_or(false);
-                    // mpv reports progress toward its active cache-pause threshold,
-                    // including changes to the wait target during recovery.
                     let filling = cache_paused && !paused
                         && !mpv.get_property::<bool>("seeking").unwrap_or(true);
                     let percent = if filling && mpv.get_property::<f64>("demuxer-cache-duration")
@@ -3362,10 +3154,6 @@ impl PlayerCore {
                         source_options::limit_timeshift(mpv, size, used, self.token);
                     }
                     let mut tracks = read_tracks(mpv, false);
-                    // Explicit user picks (this item) beat the one-shot
-                    // auto-resolve below: applying them here keeps the
-                    // snapshot truthful and stops the auto path from
-                    // stomping a subtitle/audio choice made moments ago.
                     if let Some(aid) = self.user_audio_track_id {
                         if tracks.iter().any(|t| t.kind == "audio" && t.id == aid) {
                             let audio_sel = tracks.iter().any(|t| t.kind == "audio" && t.id == aid && t.selected);
@@ -3439,8 +3227,6 @@ impl PlayerCore {
                         }
                         self.auto_sub_resolved_path = self.active_path.clone();
                     }
-                    // PGS already positions its pixels within a full-frame canvas.
-                    // Only use the measured window when the track is unambiguous.
                     let pgs = |t: &&crate::PlayerTrack| t.kind == "sub" && !t.external
                         && matches!(t.codec.as_deref(), Some("hdmv_pgs_subtitle" | "pgs"));
                     let mut bitmap_tracks = tracks.iter().filter(pgs);
@@ -3540,8 +3326,6 @@ impl PlayerCore {
             get_proc_address: Some(mpv_get_gl_proc),
             get_proc_address_ctx: std::ptr::null_mut(),
         };
-        // The render thread also reads synchronous mpv properties. Advanced
-        // control can deadlock those reads while mpv waits for a frame update.
         let mut advanced_control: std::os::raw::c_int = 0;
         let mut params = [
             mpv_sys::mpv_render_param {
@@ -3586,7 +3370,6 @@ impl PlayerCore {
         let _ = mpv.set_property("vid", "auto");
         let _ = mpv.set_property("hr-seek", "no");
         let _ = mpv.set_property("hr-seek-framedrop", "yes");
-        // Render context creation can follow load_path. Keep its per-source cache limits.
         NonNull::new(context).ok_or_else(|| "missing render context".into())
     }
 
@@ -3608,8 +3391,6 @@ impl PlayerCore {
             h: height,
             internal_format: 0,
         };
-        // The macOS window thread must keep dispatching events even if the
-        // display clock stalls during a minimize/restore transition.
         let mut block_for_target = i32::from(!cfg!(target_os = "macos")
             && self.snapshot.read().state == PlaybackState::Playing);
         let mut flip_y = 1;
@@ -3640,7 +3421,6 @@ impl PlayerCore {
         if self.refresh_frame {
             let mut snap = self.snapshot.write();
             if let Some(crate::VideoTransition::AwaitingFrame(at)) = snap.video_transition {
-                // A late frame must not restart an already expired fade.
                 snap.video_transition = (at.elapsed() < Duration::from_millis(350))
                     .then(|| crate::VideoTransition::Presented(Instant::now()));
             }
@@ -3668,8 +3448,6 @@ fn media_position(time_pos: f64, stream_start: f64) -> f64 {
     time_pos + stream_start
 }
 
-// Measure only the overall peak, resetting each audio frame so a loud
-// sample cannot pin the indicator for the rest of the episode.
 const AUDIO_METER: &str = "@valor-meter:lavfi=[astats=metadata=1:reset=1:measure_perchannel=none:measure_overall=Peak_level]";
 
 fn meter_peak(mpv: &Mpv) -> Option<f32> {
@@ -3853,7 +3631,6 @@ unsafe fn node_string(node: &mpv_sys::mpv_node) -> Option<String> {
 }
 
 unsafe extern "C" fn on_mpv_update(context: *mut c_void) {
-    // Only signal the UI here. Calling mpv or waiting on its lock can deadlock.
     if let Some(tx) = unsafe { context.cast::<Sender<()>>().as_ref() } {
         let _ = tx.try_send(());
     }
@@ -4062,16 +3839,10 @@ fn rebase_valor_path(path: &std::path::Path, old: &str, new: &str) -> Option<Pat
     rest.starts_with("/api/valor/stream/").then(|| PathBuf::from(format!("{}{rest}", new.trim_end_matches('/'))))
 }
 
-/// Rebuild a Valor Share stream URL at a new media time / quality.
-/// Preserves the `st` auth token; drops any previous `t`/`quality`.
-/// Returns the input unchanged for non-Valor URLs.
 pub fn valor_stream_url_with(url: &str, t_secs: f64, quality: Option<&str>) -> String {
     valor_stream_url_with_bw(url, t_secs, quality, 0)
 }
 
-/// Same as `valor_stream_url_with`, plus the measured `bw_kbps` hint the
-/// server uses when `quality=auto` to pick the first transcode height
-/// (server-side twin of the client ladder in `auto_height_for_bw`).
 pub fn valor_stream_url_with_bw(url: &str, t_secs: f64, quality: Option<&str>, bw_kbps: u32) -> String {
     let (base, query) = match url.split_once('?') {
         Some((b, q)) => (b, q),
@@ -4123,8 +3894,6 @@ pub fn with_auto_rung(url: &str, height: u32) -> String {
     format!("{base}?{}&rung={height}", params.join("&"))
 }
 
-/// Share serves a file directly at native resolution. Only a server seek
-/// changes the origin of the decoded timeline.
 pub fn valor_server_started(url: &str) -> bool {
     let Some(q) = quality_token_of(url) else { return false };
     let limit = auto_ceiling(url);
@@ -4150,16 +3919,12 @@ pub fn auto_height_for_bw(bw_kbps: u32, src_height: u32) -> u32 {
     want.min(max_h.max(360))
 }
 
-/// Next Auto move from `current` given EWMA throughput: only step one
-/// rung at a time (down fast for stalls, up cautiously), never above
-/// the source. Returns `current` when no move is warranted.
 pub fn auto_next_height(current: u32, bw_kbps: u32, src_height: u32) -> u32 {
     let target = auto_height_for_bw(bw_kbps, src_height);
     if current == 0 {
         return target;
     }
     if target < current {
-        // Step down immediately to the target rung (stall avoidance).
         for h in AUTO_LADDER.iter().rev() {
             if *h <= target && *h < current {
                 return *h;
@@ -4168,7 +3933,6 @@ pub fn auto_next_height(current: u32, bw_kbps: u32, src_height: u32) -> u32 {
         return target.min(current);
     }
     if target > current {
-        // Step up one rung only.
         for h in AUTO_LADDER.iter() {
             if *h > current {
                 return (*h).min(if src_height > 0 { src_height } else { *h });
@@ -4178,7 +3942,6 @@ pub fn auto_next_height(current: u32, bw_kbps: u32, src_height: u32) -> u32 {
     current
 }
 
-/// Parse the `quality=` token out of a Valor Share stream URL.
 pub fn quality_token_of(url: &str) -> Option<String> {
     let query = url.split_once('?').map(|(_, q)| q).unwrap_or(url);
     for pair in query.split('&') {
@@ -4194,7 +3957,6 @@ pub fn quality_token_of(url: &str) -> Option<String> {
     None
 }
 
-/// Server-side track indexes for same-item restarts.
 fn stream_track_params(audio_idx: usize, sub_idx: Option<usize>) -> String {
     let mut out = format!("&aid={audio_idx}");
     if let Some(sid) = sub_idx {
@@ -4203,9 +3965,6 @@ fn stream_track_params(audio_idx: usize, sub_idx: Option<usize>) -> String {
     out
 }
 
-/// Parse an `aid=`/`sid=` per-kind index back out of a stream URL.
-/// Used to keep restart URLs carrying the tracks the current session
-/// was muxed with when the user has not made an explicit pick.
 fn stream_track_index_of(url: &str, key: &str) -> Option<usize> {
     let query = url.split_once('?').map(|(_, q)| q).unwrap_or(url);
     for pair in query.split('&') {
@@ -4220,20 +3979,11 @@ fn stream_track_index_of(url: &str, key: &str) -> Option<usize> {
     None
 }
 
-/// Estimate LAN throughput (kbps) from a completed/playing item's size
-/// and elapsed wall time is unreliable inside mpv; instead callers pass
-/// the snapshot file size + duration for direct streams. 0 = unknown.
 pub fn estimate_bw_kbps(file_size_bytes: u64, duration_secs: f64) -> u32 {
     if file_size_bytes == 0 || duration_secs <= 0.0 { return 0; }
     ((file_size_bytes as f64 * 8.0 / 1000.0) / duration_secs) as u32
 }
 
-/// Map an mpv end-file reason / raw mpv error code to a friendly,
-/// user-facing sentence. The raw numeric code is never the headline —
-/// "-13" (MPV_ERROR_LOADING_FAILED) is what users were seeing as
-/// "raw 13"; it now reads as a plain-language explanation. Transient
-/// codes (loading failed, generic, event queue full) are retryable;
-/// format/codec problems are not worth auto-retrying aggressively.
 pub fn friendly_load_error(code: i32, _detail: &str) -> String {
     match code {
         -13 => "The stream could not be loaded. The server may still be \
@@ -4263,13 +4013,10 @@ pub fn friendly_load_error(code: i32, _detail: &str) -> String {
     }
 }
 
-/// Whether a failed load with this mpv code is worth automatic retries.
-/// Loading failures on cold transcodes are the classic transient case.
 pub fn is_retryable_load_error(code: i32) -> bool {
     matches!(code, -13 | -20 | -1 | -16)
 }
 
-/// Fallback for an EndFile reason with no detailed mpv error.
 fn mpv_error_from_end_file(reason: u32) -> i32 {
     match reason {
         4 => -13,
@@ -4278,7 +4025,6 @@ fn mpv_error_from_end_file(reason: u32) -> i32 {
     }
 }
 
-/// Epoch millis `ms` from now, for snapshot `next_retry_at_ms`.
 fn unix_millis_from_now(ms: u64) -> u64 {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -4291,7 +4037,6 @@ fn is_remote_stream_path(path: &std::path::Path) -> bool {
     crate::is_network_source(path)
 }
 
-/// Returns true when a title/segment is generic, a raw URL, or an opaque token/hash.
 pub fn is_generic_or_opaque_remote_title(title: &str) -> bool {
     let trimmed = title.trim();
     if trimmed.is_empty() {
@@ -4355,8 +4100,6 @@ pub fn is_generic_or_opaque_remote_title(title: &str) -> bool {
     if clean.len() >= 16 && clean.bytes().all(|b| b.is_ascii_hexdigit()) {
         return true;
     }
-    // Reject long opaque tokens/hashes (e.g. base64/signature segments >= 20 chars)
-    // while allowing dotted release filenames ("Show.S01E01.1080p") or multi-word titles.
     let raw_stem = trimmed
         .rsplit_once('.')
         .filter(|(_, ext)| {
@@ -4418,7 +4161,6 @@ fn decode_base64_str(input: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// Checks if a URL path segment is Base64/Base64URL encoded and carries an embedded path or media filename.
 fn try_decode_base64_segment(segment: &str) -> Option<String> {
     let candidate = segment.trim();
     if candidate.is_empty() {
@@ -4456,7 +4198,6 @@ fn try_decode_base64_segment(segment: &str) -> Option<String> {
     None
 }
 
-/// Strips a trailing media extension from a resolved header filename.
 pub fn clean_title_from_filename(file_name: &str) -> String {
     let trimmed = file_name.trim();
     if trimmed.is_empty() {
@@ -4481,7 +4222,6 @@ pub fn clean_title_from_filename(file_name: &str) -> String {
     }
 }
 
-/// Parses HTTP Content-Disposition (`filename*=UTF-8''...` or `filename="..."`) matching Valor Devs.
 pub fn parse_content_disposition(header: &str) -> Option<String> {
     let header = header.trim();
     if header.is_empty() {
@@ -4560,10 +4300,6 @@ fn read_mpv_remote_title(mpv: &Mpv, active_path: Option<&std::path::Path>) -> Op
     None
 }
 
-/// Display name for a remote URL, following Valor Devs + VLC naming rules:
-/// `/api/valor/stream/` -> `"Shared video"`; query `title`/`name`/`file`/`filename`;
-/// base64-encoded media filename segments; right-to-left non-generic/non-opaque path segments;
-/// bare host when path is empty; and `"Remote Media"` when no readable name can be derived.
 pub fn display_name_from_url(url: &str) -> String {
     let url = url.trim();
     let after_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
@@ -4618,9 +4354,6 @@ pub fn display_name_from_url(url: &str) -> String {
     "Remote Media".to_owned()
 }
 
-/// Regex-style remote media filename/title cleaner matching Valor Devs (`classifyVideoTitle`):
-/// strips extensions, bracketed release tags, website prefixes, codec/resolution junk,
-/// and formats series (`Title · S01E08`) or movies (`Title (2026)` / `Title`).
 pub fn clean_remote_media_title(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -4629,7 +4362,6 @@ pub fn clean_remote_media_title(raw: &str) -> String {
     if trimmed.eq_ignore_ascii_case("Remote Media") || trimmed.eq_ignore_ascii_case("Shared video") {
         return trimmed.to_string();
     }
-    // Preserve bare host[:port] names (when a URL had no path).
     if !trimmed.contains(' ') && !trimmed.contains('/') && trimmed.contains(':') {
         let host_like = trimmed
             .bytes()
@@ -4669,7 +4401,6 @@ pub fn clean_remote_media_title(raw: &str) -> String {
         ) {
             return true;
         }
-        // DDP5.1 / AAC5.1 / 2.0 trailing number parts after normalizing '.' -> ' '
         low.starts_with("ddp5") || low.starts_with("aac2") || low.starts_with("aac5")
     }
 
@@ -4797,18 +4528,15 @@ pub fn clean_remote_media_title(raw: &str) -> String {
         }
     }
 
-    // 1. Strip media extension
     let without_ext = trimmed
         .rsplit_once('.')
         .filter(|(_, ext)| is_media_ext(ext))
         .map_or(trimmed, |(stem, _)| stem)
         .trim();
 
-    // 2. Strip bracketed tags `[...]` / `{...}` and leading website domain prefixes.
     let no_brackets = strip_brackets(without_ext);
     let no_site = strip_leading_site_prefix(&no_brackets);
 
-    // 3. Normalize '.' and '_' into spaces (scene names use dots between every word)
     let normalized: String = no_site
         .chars()
         .map(|c| if c == '.' || c == '_' { ' ' } else { c })
@@ -4818,7 +4546,6 @@ pub fn clean_remote_media_title(raw: &str) -> String {
         return trimmed.to_string();
     }
 
-    // 4. Detect TV patterns: `S01E08`, `1x08`, `S01 E08`, `Season 1 Episode 8`, `Episode 8`
     for i in 0..tokens.len() {
         if let Some((s, e)) = parse_se_token(&tokens[i]) {
             let (series_raw, year) = clean_title_tokens(&tokens[..i]);
@@ -4867,7 +4594,6 @@ pub fn clean_remote_media_title(raw: &str) -> String {
         }
     }
 
-    // 5. Movie / general title cleanup
     let (movie_title, year) = clean_title_tokens(&tokens);
     let final_title = if movie_title.is_empty() {
         tokens.join(" ")
@@ -4881,7 +4607,6 @@ pub fn clean_remote_media_title(raw: &str) -> String {
     }
 }
 
-/// Best human-readable playback title for UI overlays and player skins.
 pub fn resolve_snapshot_title(snapshot: &crate::PlayerSnapshot, remote_title: Option<&str>) -> String {
     let is_remote = snapshot.path.as_deref().is_some_and(is_remote_stream_path);
     if let Some(rt) = remote_title.map(str::trim).filter(|s| !s.is_empty()) {
@@ -4922,10 +4647,6 @@ pub fn resolve_snapshot_title(snapshot: &crate::PlayerSnapshot, remote_title: Op
     }
 }
 
-/// Strict RFC 3986 percent-decoding for a URI component: only "%XX"
-/// sequences are decoded ('+' is a literal plus outside form bodies),
-/// invalid escapes are kept verbatim, and the result is UTF-8 (lossy
-/// only when the escapes encode invalid UTF-8 bytes).
 fn percent_decode_uri_component(s: &str) -> String {
     fn hex_val(c: u8) -> Option<u8> {
         match c {
@@ -4952,15 +4673,10 @@ fn percent_decode_uri_component(s: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
-// sub-pos shifts a bitmap relative to its authored position. Subtract the
-// built-in padding from the requested lift and never push it below native.
 fn subtitle_position(preferred: f64, timeline: f64, authored_inset: f64) -> f64 {
     preferred.min(timeline + authored_inset)
 }
 
-/// Converts a 720-unit bottom margin into mpv's `sub-pos` percentage (0=top, 100=bottom).
-/// Using `sub-pos` ensures ASS and bitmap (PGS/VobSub) subtitles lift above the timeline
-/// just like SRT subtitles, which `sub-margin-y` alone does not move in mpv 0.42.
 fn sub_pos_from_margin_y(margin_y: i64) -> f64 {
     100.0 - margin_y.clamp(0, 360) as f64 * 100.0 / 720.0
 }
@@ -4973,7 +4689,6 @@ fn apply_deband(mpv: &Mpv, post: bool, picture: bool, dolby_vision: bool) {
 
 fn configure_local_buffer(mpv: &Mpv) {
     let _ = mpv.set_property("demuxer-donate-buffer", "yes");
-    // Local files are seekable and already benefit from the OS file cache.
     let _ = mpv.set_property("cache-pause-wait", 0.1_f64);
     let _ = mpv.set_property("cache-secs", 12.0_f64);
     let _ = mpv.set_property("demuxer-readahead-secs", 8.0_f64);
@@ -4982,16 +4697,13 @@ fn configure_local_buffer(mpv: &Mpv) {
 }
 
 fn zip_ahead_seconds(config: NetworkCache, until_skip: Option<f64>, playlist: bool) -> u32 {
-    // Leave room above the 30 s staging threshold between packet samples.
     let normal = if !config.disk_enabled { 180 }
         else if playlist { 40 }
         else { 30 };
-    // Leave room for decoding and cache-pause recovery at the boundary.
     until_skip.map_or(normal, |secs| (secs.floor() as u32).clamp(2, normal))
 }
 
 fn configure_zip_buffer(mpv: &Mpv, config: NetworkCache, seconds: u32) {
-    // Keep unconsumed forward capacity from becoming extra history.
     let _ = mpv.set_property("demuxer-donate-buffer", "no");
     let (_, ahead, back) = crate::remote_zip::ram_budget(config);
     let _ = mpv.set_property("demuxer-max-bytes", i64::from(ahead) * 1_048_576);
@@ -5006,8 +4718,6 @@ fn configure_stream_buffer(mpv: &Mpv, config: NetworkCache, remote: &mut crate::
     configure_remote_buffer(mpv, config, config.disk_enabled && (zip || remote.disk.is_some()));
     remote.direct_config = (!zip).then_some(config);
     remote.zip_buffer = zip.then(|| {
-        // Avoid filling the whole buffer before the first bookmark lookup, and
-        // start playback as soon as buffered frames arrive.
         let window = 6;
         configure_zip_buffer(mpv, config, window);
         (config, window)
@@ -5047,10 +4757,6 @@ fn load_path(
     subtitles_enabled: bool,
     audio_device: &str,
 ) -> Result<(), String> {
-    // VLC-style display name for remote sources: a URL has no meaningful
-    // "file name" (Path::file_name on "http://host:9472/api/valor/stream/fp"
-    // yields just the fingerprint), so remote titles use the last URL path
-    // segment with any query stripped, percent-decoded, and '/' -> ' '.
     let title = if is_remote_stream_path(&path) {
         clean_remote_media_title(&display_name_from_url(&path.to_string_lossy()))
     } else {
@@ -5080,7 +4786,6 @@ fn load_path(
     let _ = mpv.set_property("vid", "auto");
     let mut source_settings = preferences.map(|p| p.source).unwrap_or_default();
     if preferences.is_some_and(|p| p.vlc.is_some()) && matches!(source_settings.subtitle_match, 3 | 4) {
-        // Rust handles these two modes because mpv exact also accepts language suffixes.
         source_settings.load_subtitles = false;
     }
     let folders = preferences.map_or("", |p| p.sub_folders.as_str());
@@ -5094,9 +4799,6 @@ fn load_path(
         audio_device,
     );
     let subs_on = subtitles_enabled && !default_sub_lang.eq_ignore_ascii_case("off");
-    // NOTE: callers that reload the same item (retry) patch sid/aid back
-    // to the remembered picks on FileLoaded and in the track pump; a
-    // fresh Open clears those picks first, so auto-selection applies.
     let _ = mpv.set_property("sid", if subs_on { "auto" } else { "no" });
     let _ = mpv.set_property("aid", "auto");
     let original = path.to_string_lossy();
@@ -5144,7 +4846,6 @@ fn publish_item(
     let mut state = snapshot.write();
     state.token = token;
     state.state = initial;
-    // Only a promoted standby publishes directly into Playing.
     state.video_transition = (initial == PlaybackState::Playing)
         .then(|| crate::VideoTransition::AwaitingFrame(Instant::now()));
     state.seek_blocked = is_remote;
@@ -5212,8 +4913,6 @@ fn native_gl_proc(_: &(), name: &str) -> *mut c_void {
     }
     #[cfg(target_os = "macos")]
     {
-        // libmpv calls the supplied loader even for core OpenGL symbols.
-        // Keep the framework loaded for the lifetime of both render contexts.
         static OPENGL: OnceLock<usize> = OnceLock::new();
         let handle = *OPENGL.get_or_init(|| unsafe {
             libc::dlopen(c"/System/Library/Frameworks/OpenGL.framework/OpenGL".as_ptr(), libc::RTLD_LAZY) as usize
@@ -5405,16 +5104,12 @@ mod tests {
 
     #[test]
     fn range_capable_cache_prevents_seek_clamping() {
-        // Confirmed byte-range cache overrides stale/errored mpv partially-seekable.
         assert!(!super::remote_seek_blocked(true, false, false, true, false, false));
-        // Unconfirmed remote stream without random seek remains blocked.
         assert!(super::remote_seek_blocked(true, false, false, false, false, false));
-        // Other seek-capable sources stay unblocked.
         assert!(!super::remote_seek_blocked(true, true, false, false, false, false));
         assert!(!super::remote_seek_blocked(true, false, true, false, false, false));
         assert!(!super::remote_seek_blocked(true, false, false, false, true, false));
         assert!(!super::remote_seek_blocked(true, false, false, false, false, true));
-        // Local files are never seek-blocked.
         assert!(!super::remote_seek_blocked(false, false, false, false, false, false));
     }
 
@@ -5514,7 +5209,6 @@ mod tests {
         core.active_path = Some(old.clone());
         core.snapshot.write().state = PlaybackState::Paused;
         for mode in [SwitchMode::Manual, SwitchMode::Automatic] {
-            // An invalid preparation URL fails locally without contacting a server.
             core.remote.switch = Some(crate::remote::Switch::prepare(
                 "new".into(), "invalid\nurl".into(), mode,
             ));
@@ -5582,7 +5276,6 @@ mod tests {
         }
         assert_eq!(disk.issue(), Some("VAL-115"));
 
-        // Load a real playable source into mpv so it is actively playing (not paused-for-cache).
         core.active_path = Some(PathBuf::from(&url));
         core.mpv()
             .unwrap()
@@ -5597,13 +5290,10 @@ mod tests {
         assert_eq!(core.snapshot.read().state, PlaybackState::Playing);
         assert!(!core.mpv.as_ref().unwrap().get_property::<bool>("idle-active").unwrap_or(true));
 
-        // Attach the rate-limited disk cache mid-playback while decoder still has cached frames.
-        // While not paused-for-cache, pump() must NOT abort prematurely.
         core.remote.disk = Some(disk);
         core.pump();
         assert_eq!(core.snapshot.read().state, PlaybackState::Playing);
 
-        // Once playback actually fails/stalls on the uncached gap, terminal error halts mpv immediately.
         core.handle_load_failure(-13, "");
         assert_eq!(core.snapshot.read().state, PlaybackState::Error);
         assert_eq!(core.snapshot.read().error_message.as_deref(), Some("VAL-115"));
@@ -5759,7 +5449,6 @@ mod tests {
         })
         .unwrap();
 
-        // Switch through Stretch, Fit, and Fill; subtitle appearance & window anchoring must not change.
         for (keep, panscan, zoom) in [(false, 0.0, 0.0), (true, 0.0, 0.0), (true, 1.0, 0.0)] {
             core.handle_command(super::PlayerCommand::SetKeepAspect { token, keep })
                 .unwrap();
@@ -6264,7 +5953,6 @@ mod tests {
 
     #[test]
     fn remote_display_name_follows_vlc_item_naming() {
-        // Last path segment, query stripped, percent-decoded, '/' -> ' '.
         assert_eq!(
             display_name_from_url("http://192.168.31.10:9472/api/valor/stream/abc123?st=42&quality=auto"),
             "Shared video"
@@ -6273,28 +5961,23 @@ mod tests {
             display_name_from_url("http://h:9472/files/My%20Movie%20(2020).mkv"),
             "My Movie (2020).mkv"
         );
-        // Valid UTF-8 multi-byte escapes decode as text, not mojibake.
         assert_eq!(
             display_name_from_url("http://h:9472/files/Caf%C3%A9%20Society.mkv"),
             "Café Society.mkv"
         );
-        // '+' in a path is a literal plus (RFC 3986), never a space.
         assert_eq!(
             display_name_from_url("http://h:9472/files/C%2B%2B%20Primer.mp4"),
             "C++ Primer.mp4"
         );
         assert_eq!(display_name_from_url("http://h:9472/a+b.mkv"), "a+b.mkv");
-        // No path -> host is the name.
         assert_eq!(display_name_from_url("http://myhost:9472/"), "myhost:9472");
         assert_eq!(display_name_from_url("http://myhost:9472"), "myhost:9472");
-        // Invalid escapes stay verbatim.
         assert_eq!(percent_decode_uri_component("100%zz"), "100%zz");
         assert_eq!(percent_decode_uri_component("100%25"), "100%");
     }
 
     #[test]
     fn remote_display_name_handles_tokens_base64_and_fallback() {
-        // Opaque token/hash path segments fall back to "Remote Media".
         assert_eq!(
             display_name_from_url(
                 "https://cdn.example.com/v2/MTc5NzQ0MTkxOTpkODdlVXc4QUdudmRMRURoV2VMVjFGdms4ZnAtazdTSF3VVVNGRzZ"
@@ -6305,14 +5988,12 @@ mod tests {
             display_name_from_url("https://cdn.example.com/stream/master.m3u8"),
             "Remote Media"
         );
-        // Base64-encoded embedded path yields the filename cleanly.
         assert_eq!(
             display_name_from_url(
                 "https://cdn.example.com/MTc5NDk5L2VjaG8xMS9raURuYXAuR0FNRS5TMDFFMDYubWt2"
             ),
             "kiDnap.GAME.S01E06.mkv"
         );
-        // Query title overrides generic path segments.
         assert_eq!(
             display_name_from_url("https://cdn.example.com/watch?title=Spirited%20Away"),
             "Spirited Away"
@@ -6324,7 +6005,6 @@ mod tests {
             Some("Spirited Away (2001).mkv")
         );
         assert_eq!(clean_title_from_filename("Spirited Away (2001).mkv"), "Spirited Away (2001)");
-        // Regex cleaner formats remote series & movie filenames just like Valor Devs.
         assert_eq!(
             clean_remote_media_title("kiDnap.GAME.S01E08.VIU.x264.1080p[MkvDrama.net].mkv"),
             "kiDnap GAME · S01E08"
@@ -6406,13 +6086,11 @@ mod tests {
 
     #[test]
     fn raw_13_is_friendly_and_retryable() {
-        // -13 == MPV_ERROR_LOADING_FAILED: the "raw 13" users saw.
         let msg = friendly_load_error(-13, "");
         assert!(!msg.contains("13"), "raw code leaked into message: {msg}");
         assert!(!msg.contains("-13"));
         assert!(msg.contains("could not be loaded"));
         assert!(is_retryable_load_error(-13));
-        // EndFile ERROR reason (4) must land on the loading-failed text.
         assert_eq!(mpv_error_from_end_file(4), -13);
         assert!(friendly_load_error(mpv_error_from_end_file(4), "")
             .contains("could not be loaded"));
@@ -6421,8 +6099,6 @@ mod tests {
     #[test]
     fn restart_urls_carry_track_params_and_drop_stale_ones() {
         use super::{stream_track_index_of, stream_track_params, valor_stream_url_with};
-        // Rebuilds drop previous aid/sid so a stale pick can never ride
-        // along after the user switched tracks.
         let rebuilt = valor_stream_url_with(
             "http://h/api/valor/stream/x?st=tok&aid=1&sid=2&quality=720p&t=9",
             42.0,
@@ -6432,7 +6108,6 @@ mod tests {
         assert!(!rebuilt.contains("sid="), "{rebuilt}");
         assert!(rebuilt.contains("quality=480p"), "{rebuilt}");
         assert!(rebuilt.contains("st=tok"), "{rebuilt}");
-        // The suffix every restart path appends carries both kinds.
         let suffix = stream_track_params(2, Some(1));
         assert_eq!(suffix, "&aid=2&sid=1");
         let with_tracks = format!("{rebuilt}{suffix}");
@@ -6440,7 +6115,6 @@ mod tests {
         assert_eq!(stream_track_index_of(&with_tracks, "sid"), Some(1));
         assert_eq!(stream_track_index_of(&with_tracks, "AID"), Some(2));
         assert_eq!(stream_track_index_of("http://h/x", "aid"), None);
-        // Subs-off restarts carry audio only.
         assert_eq!(stream_track_params(0, None), "&aid=0");
     }
 

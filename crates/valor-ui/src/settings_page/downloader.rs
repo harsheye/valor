@@ -35,7 +35,6 @@ fn trial(
     cancel: &mpsc::Receiver<()>,
     send: impl Fn(Reading) + Send,
 ) -> std::io::Result<String> {
-    // The parent owns the scratch folder so even cancelling a stuck worker cleans up its cache.
     let dir = tempfile::tempdir()?;
     let mut cmd = Command::new(std::env::current_exe()?);
     #[cfg(windows)]
@@ -165,7 +164,6 @@ impl Tester {
         let ctrl_r: u8 = if is_vlc { 4 } else { 10 };
         ui.spacing_mut().item_spacing.y = 12.;
 
-        // Header + global History selector
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("Downloader tester")
@@ -238,7 +236,6 @@ impl Tester {
             }
         }
 
-        // Global input bar + global clipboard paste icon + global Source selector + primary Compare button
         let mut compare = false;
         let id = ui.make_persistent_id("test_url");
         let saved_w = 132.;
@@ -262,7 +259,6 @@ impl Tester {
                 egui::StrokeKind::Inside,
             );
 
-            // Paste icon button inside right edge of the global input bar
             let paste_r = egui::Rect::from_center_size(
                 pos2(bar_r.right() - 19., bar_r.center().y),
                 vec2(26., 26.),
@@ -319,7 +315,7 @@ impl Tester {
                     ui.memory_mut(|m| m.request_focus(id));
                 }
             } else {
-                let edit = ui.put(
+                let edit = ui.place(
                     egui::Rect::from_center_size(
                         pos2(field_r.center().x, field_r.center().y),
                         vec2(field_r.width(), 20.),
@@ -424,6 +420,8 @@ impl Tester {
             && !link.contains(char::is_whitespace);
         let mut single = None;
         ui.horizontal_wrapped(|ui| {
+            ui.set_row_height(ctrl_h);
+            ui.spacing_mut().item_spacing.x = gap;
             if busy {
                 ui.spinner();
                 if let Some(i) = self.current {
@@ -448,13 +446,14 @@ impl Tester {
                     egui::StrokeKind::Inside,
                 );
                 if ui
-                    .put(
+                    .place(
                         egui::Rect::from_center_size(
                             rt_r.center(),
                             vec2((rt_r.width() - 20.).max(1.), 20.),
                         ),
                         egui::TextEdit::singleline(&mut self.run.duration)
                             .id(rt_id)
+                            .align(Align2::LEFT_CENTER)
                             .frame(egui::Frame::NONE)
                             .hint_text(
                                 known.map_or("Optional".into(), |s| format!("{:.1}", s / 60.)),
@@ -566,7 +565,6 @@ fn chart(ui: &mut Ui, t: &ShellTokens, run: &Run) {
         egui::StrokeKind::Inside,
     );
 
-    // Top legend bar inside the chart card
     let mut lx = outer.left() + 18.;
     let ly = outer.top() + 18.;
     for (label, color) in [
@@ -662,31 +660,15 @@ fn chart(ui: &mut Ui, t: &ShellTokens, run: &Run) {
 
     let empty = run.samples.iter().all(Vec::is_empty);
     if empty {
-        // Subtle preview wave + clean empty pill
-        let mut wave_pts = Vec::with_capacity(48);
-        for i in 0..48 {
-            let u = i as f32 / 47.;
-            let x = egui::lerp(r.left()..=r.right(), u);
-            let y = r.center().y + (u * std::f32::consts::TAU * 1.4).sin() * (r.height() * 0.14);
-            wave_pts.push(pos2(x, y));
-        }
-        p.extend(egui::Shape::dashed_line(
-            &wave_pts,
-            Stroke::new(1.5, t.accent.gamma_multiply(0.25)),
-            6.,
-            6.,
-        ));
-        let msg = "Paste a media URL and run a speed test";
+        let msg = if run.link.trim().is_empty() {
+            "Paste a media URL to test download speed"
+        } else {
+            "Speed samples appear here during a test"
+        };
         let g = p.layout_no_wrap(msg.into(), FontId::proportional(13.), t.text_secondary);
-        let pill = egui::Rect::from_center_size(r.center(), g.size() + vec2(28., 16.));
-        p.rect(
-            pill,
-            16,
-            t.field_fill.gamma_multiply(0.92),
-            Stroke::new(1., t.divider),
-            egui::StrokeKind::Inside,
-        );
-        p.galley(pill.center() - g.size() * 0.5, g, t.text_secondary);
+        let pos = r.center() - g.size() * 0.5;
+        p.rect_filled(egui::Rect::from_min_size(pos, g.size()).expand(4.), 0, t.card_fill);
+        p.galley(pos, g, t.text_secondary);
     } else {
         for (line, color) in run.samples.iter().zip([t.accent, t.text_primary, t.warning]) {
             if line.len() > 1 {
@@ -891,12 +873,13 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let labels = frame(vec![]);
+        let center_y = |label: &str| labels.iter().find(|(s, _)| s == label).unwrap().1.y;
+        assert!((center_y("Optional") - center_y("Test one")).abs() < 2., "{labels:?}");
         for text in ["yt-dlp", "Compare all", "3.25 MB/s", "0.93 s", "Playback 4.0 MB/s"] {
             assert!(labels.iter().any(|(s, _)| s == text), "{labels:?}");
         }
         for label in ["Throughput-based", "Save default"] {
             let labels = frame(vec![]);
-            // The chart legend repeats the mode name above the interactive row.
             let pos = labels.iter().rev().find(|(s, _)| s == label).unwrap().1;
             for pressed in [true, false] {
                 frame(vec![

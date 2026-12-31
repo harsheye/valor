@@ -45,13 +45,9 @@ pub struct CinemaState {
     pub volume_osd_until: Option<Instant>,
     pub volume_osd_value: Option<(f64, bool)>,
     pub report_toast_until: Option<Instant>,
-    /// Last frame's panel identity, used to animate fade/slide on open.
     pub panel_anim_last_shown: Option<CinemaPanel>,
-    /// Timestamp when the current panel last changed (open/switch).
     pub panel_anim_changed_at: Option<Instant>,
-    /// Timestamp when the panel started closing (fade-out running).
     pub panel_anim_closing_at: Option<Instant>,
-    /// Smoothed audio peaks (small/mid/large lanes) for the equalizer.
     pub eq_peaks: [f32; 3],
 }
 
@@ -186,18 +182,6 @@ pub fn panel_rect_with_anim(base_rect: Rect, anim: f32, tk: &CinemaTokens) -> Re
     base_rect.translate(egui::Vec2::new(0.0, dy))
 }
 
-/// Hard wheel fallback for the panel scroll areas.
-///
-/// The panels live in `egui::Area`s; depending on layer ordering egui
-/// hands the wheel to whatever claims it first, and the `ScrollArea`
-/// sometimes never receives a MouseWheel event at all — reported as
-/// "episodes / subtitles don't register the scroll". So while the
-/// pointer is over `region`, translate the raw wheel delta into a
-/// scroll offset ourselves. The stored offset only seeds the
-/// `ScrollArea`; the area's own (native) wheel handling still works
-/// when it does receive the event, and its state remains the source
-/// of truth rendered on screen. We persist the offset we applied so
-/// repeated wheel ticks accumulate instead of jumping back.
 pub(crate) fn panel_wheel_scroll<R>(
     ui: &mut Ui,
     offset_id: Id,
@@ -273,14 +257,12 @@ pub fn render_next_episode_panel(
         };
         ctx.data_mut(|d| d.insert_temp(last_seen_id, now_t));
 
-        // Fluid cubic ease-out shrink so motion starts immediately with no stall.
         let raw_pip = ((now_t - pip_start) / 0.72).clamp(0.0, 1.0) as f32;
         let pip_eased = if anim <= 0.001 {
             0.0
         } else {
             1.0 - (1.0 - raw_pip).powi(3)
         };
-        // Reveal the poster from the exact moment the shrink animation begins.
         let raw_poster = ((now_t - pip_start) / 0.85).clamp(0.0, 1.0) as f32;
         let poster_eased = if anim <= 0.001 {
             0.0
@@ -303,8 +285,6 @@ pub fn render_next_episode_panel(
         ctx.data_mut(|d| {
             d.insert_temp(Id::unique("cinema_next_ep_pip_state"), (pip_rect, pip_eased));
         });
-        // Anchor border & rating pill to the exact rect rendered for video_shape this frame
-        // so video, border, and pill move as a single locked body with zero 1-frame tearing.
         let (rendered_rect, rendered_dim) = ctx
             .data(|d| d.get_temp::<(Rect, f32)>(Id::unique("cinema_next_ep_rendered_rect")))
             .unwrap_or((win_rect, 0.0));
@@ -350,7 +330,6 @@ pub fn render_next_episode_panel(
         let mut watch_clicked = false;
         let mut next_clicked = false;
 
-        // Clickable PiP area to return to full-screen credits.
         egui::Area::new(Id::unique("cinema_next_ep_pip_area"))
             .fade_in(false)
             .order(Order::Foreground)
@@ -365,8 +344,6 @@ pub fn render_next_episode_panel(
                 }
             });
 
-        // Animated 5-level rating pill (`Like+`, `Like`, `Handshake`, `Dislike`, `Dislike+`)
-        // anchored to the exact rendered video rect so it moves in lockstep with the PiP.
         let scale = tk.scale.clamp(0.7, 1.35).min(win_rect.width() / 460.);
         let rating_alpha = ((rendered_dim - 0.30) / 0.70).clamp(0.0, 1.0);
         let (_rating_interacted, rating_changed) = if rating_alpha > 0.001 {
@@ -399,7 +376,6 @@ pub fn render_next_episode_panel(
             }
         }
 
-        // Bottom-right Skip Intro-style buttons: Watch Credits (normal) + Next Episode (solid white with red countdown bar).
         let btn_w = tk.px(200.0).max(132.0);
         let btn_h = tk.px(56.0).max(40.0);
         let btn_gap = tk.px(16.0).max(10.0);
@@ -493,12 +469,10 @@ pub fn render_next_episode_panel(
                 FontId::proportional(tk.px(36.0)),
                 fg,
             );
-            // Close affordance so the hover card is dismissable without Esc.
             let close_rect = Rect::from_min_size(
                 Pos2::new(header_rect.right() - tk.px(56.0), header_rect.top() + tk.px(14.0)),
                 Vec2::splat(tk.px(44.0)),
             );
-            // Register the button before re-borrowing the painter for the icon.
             let close_resp = accessible_button(ui, close_rect, Id::unique("cinema_next_ep_close"), "Dismiss next episode", tk);
             draw_icon(ui.painter(), close_rect.center(), tk.px(26.0), tk.px(3.0), fg, CinemaIcon::Close);
             if close_resp.clicked() {
@@ -607,9 +581,6 @@ pub fn render_next_episode_panel(
     panel_rect
 }
 
-/// Netflix-style 3-lane equalizer driven by the live output peak.
-/// `peaks` are smoothed (fast attack, slow release) so the lanes bounce
-/// with the actual sound instead of a fixed sine loop.
 #[expect(clippy::too_many_arguments, reason = "Keep the public visualizer inputs compatible with skin renderers.")]
 pub fn draw_now_playing_bars(
     painter: &egui::Painter,
@@ -624,14 +595,12 @@ pub fn draw_now_playing_bars(
     let lane_factors = [0.55f32, 1.0f32, 0.75f32];
     let max_h = tk.px(22.0);
     let min_h = tk.px(3.5);
-    // Expand quiet dialogue while leaving headroom for louder transients.
     let level = if !active { 0. } else if prefers_reduced { 0.55 } else {
         peak.clamp(0., 1.).sqrt()
     };
     for b in 0..3 {
         let target = (min_h + (max_h - min_h) * level * lane_factors[b]).max(min_h);
         let cur = peaks[b];
-        // Fast attack so loud hits register, gentle release so bars fall naturally.
         let next = if !active { min_h } else if prefers_reduced || target > cur {
             if prefers_reduced { target } else { cur + (target - cur) * 0.65 }
         } else {
@@ -858,9 +827,6 @@ pub fn render_episodes_panel(
                         .or_else(|| series.seasons.first())
                     {
                         for ep in &season.episodes {
-                            // Episodes known only from TMDB (not on disk /
-                            // not on the connected server) are listed but
-                            // greyed out and non-playable.
                             let unavailable = !ep.is_available && !ep.is_current;
                             let selected = state.selected_episode.as_ref().map_or(ep.is_current, |id| id == &ep.id);
                             let row_h = if selected {
@@ -895,9 +861,6 @@ pub fn render_episodes_panel(
                                 if let Some(url) = ep.thumbnail_url.as_deref().filter(|u| u.starts_with('/')) {
                                     crate::media_pages::request_still_fetch(ui, url);
                                 }
-                                // Netflix: current episode gets a solid panel, a
-                                // left white rail, and a dimmed thumbnail with
-                                // live equalizer + "Now Playing".
                                 ui.painter().rect_filled(row_rect, tk.panel_radius, fade_color(tk.body_bg, anim));
                                 ui.painter().rect_filled(
                                     Rect::from_min_size(
@@ -936,7 +899,6 @@ pub fn render_episodes_panel(
                                         fade_color(Color32::WHITE, anim),
                                     );
                                 }
-                                // Dim the current thumbnail; the live lanes sit on top.
                                 ui.painter().rect_filled(
                                     thumb_rect,
                                     CornerRadius::ZERO,
@@ -953,7 +915,6 @@ pub fn render_episodes_panel(
                                     let total_w = eq_total_w + gap + label_galley.size().x;
                                     let start_x = thumb_rect.center().x - total_w * 0.5;
                                     let eq_center = Pos2::new(start_x + eq_total_w * 0.5, thumb_rect.center().y);
-                                    // Audio-reactive lanes.
                                     draw_now_playing_bars(
                                         ui.painter(),
                                         &mut eq_peaks,
@@ -1195,7 +1156,6 @@ pub fn render_audio_subtitles_panel(
                 FontId::proportional(tk.px(34.0)),
                 fg,
             );
-            // Close affordance (clicking the button again also toggles).
             let close_rect = Rect::from_min_size(
                 Pos2::new(panel_rect.right() - tk.px(56.0), panel_rect.top() + tk.px(16.0)),
                 Vec2::splat(tk.px(40.0)),
@@ -1218,7 +1178,6 @@ pub fn render_audio_subtitles_panel(
             let audio_row_w = (audio_rect.width() - tk.px(14.0)).max(80.0);
             let sub_row_w = (sub_rect.width() - tk.px(14.0)).max(80.0);
 
-            // Subtle column divider
             ui.painter().line_segment(
                 [
                     Pos2::new(panel_rect.left() + audio_w, cols_top),
@@ -1274,7 +1233,6 @@ pub fn render_audio_subtitles_panel(
                             ui.painter().rect_filled(row_r, tk.panel_radius, hov);
                         }
                         if selected {
-                            // Netflix: solid left rail + filled row for the active track.
                             ui.painter().rect_filled(
                                 Rect::from_min_size(row_r.min, Vec2::new(tk.px(4.0), row_r.height())),
                                 0.0,
@@ -1427,10 +1385,10 @@ fn stats_buffer_ahead_stops_at_packet_gaps() {
         range_stats: Some(Default::default()),
         ..Default::default()
     };
-    assert!((stats_buffer_ahead(&snapshot) - 29.1).abs() < 0.001);
+    assert_eq!(stats_buffer_ahead(&snapshot), 120.);
     assert_eq!(crate::media_stats::buffer_times(&snapshot).1, 325.);
     assert_eq!(crate::media_stats::buffer_times(&snapshot).2, 5.);
-    snapshot.position_secs = 130.0;
+    snapshot.position_secs = 230.0;
     snapshot.ram_ranges.push((130.5, 140.0));
     assert_eq!(stats_buffer_ahead(&snapshot), 0.0);
 }
@@ -1452,7 +1410,6 @@ pub fn render_stats_panel(
     let top = (anchor_rect.bottom() + tk.px(14.0))
         .min((win_rect.bottom() - panel_h - tk.px(16.0)).max(win_rect.top() + tk.px(12.0)));
     let base_rect = Rect::from_min_size(Pos2::new(left, top), Vec2::new(panel_w, panel_h));
-    // Slide down subtly from the top-right `?` button while fading (mirroring bottom panels).
     let slide = if anim < 0.999 { (1.0 - anim) * tk.px(14.0) } else { 0.0 };
     let panel_rect = base_rect.translate(Vec2::new(0.0, -slide));
 

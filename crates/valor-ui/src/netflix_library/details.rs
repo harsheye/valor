@@ -1,4 +1,3 @@
-//! Netflix title overlays keep the browsing page mounted underneath.
 use super::{
     circle_action_button, render_netflix_movie_card, render_netflix_series_card, tech_pill,
     LruTextureCache, SeriesCardViewModel, ShellAction, ShellState,
@@ -58,7 +57,6 @@ impl Selection {
     }
 }
 
-// Shared list and search controls still emit a page selection.
 pub(crate) fn capture(ctx: &Context, state: &mut ShellState) {
     if state.selected_nav != crate::shell_state::NavItem::Library {
         return;
@@ -227,7 +225,6 @@ fn show_inner(
     let screen = ctx.content_rect();
     let target_rect = detail_rect(screen);
     let size = target_rect.size();
-    // Preserve a return destination for recommendations and titles opened without a tile.
     let return_rect = selection.origin.or_else(|| {
         let mut previous = selection.previous.as_deref();
         while let Some(parent) = previous {
@@ -331,7 +328,6 @@ fn show_inner(
                             start(item, positions),
                         );
                     }
-                    // Smooth Netflix bottom fade melting into BG (#181818)
                     let fade_top = r.bottom() - (h * 0.52).min(220.);
                     let mut mesh = Mesh::default();
                     let steps = 6;
@@ -847,7 +843,6 @@ fn show_inner(
                 selection.scroll_y = scrolled.state.clamped_offset().y;
             }
             if !animating {
-                // Allow global Netflix hover previews on "More Like This" tiles inside the modal.
                 ctx.data_mut(|d| d.insert_temp(Id::unique("nf_detail_preview"), true));
                 crate::showcase::previews(ui, state, cache, &mut action);
                 ctx.data_mut(|d| d.remove::<bool>(Id::unique("nf_detail_preview")));
@@ -877,7 +872,6 @@ fn show_inner(
         state.selected_media_info = Some(fp);
     }
 
-    // Check if a "More Like This" tile (direct click or hover-preview expand) triggered a new title.
     let movie_click = ctx.data_mut(|d| d.remove_temp::<String>(Id::unique("library_movie")));
     ctx.data_mut(|d| d.remove::<Rect>(Id::unique("library_detail_origin")));
     let replaced = state.netflix_detail.take().or_else(|| {
@@ -900,7 +894,6 @@ fn show_inner(
         }
     });
 
-    // should_close consumes Escape, so evaluate it exactly once per frame.
     let should_close = close || modal.should_close();
     if selection.closing.is_some() {
         if ease > 0. {
@@ -931,7 +924,6 @@ fn show_inner(
             if target.fp == selection.fp && target.series == selection.series {
                 state.netflix_detail = Some(selection);
             } else {
-                // Keep a single replacement chain so Back returns to the previous title without nesting modals.
                 let mut ancestor = selection.previous.as_deref();
                 let mut depth = 0;
                 while let Some(parent) = ancestor {
@@ -1105,7 +1097,6 @@ fn episodes(
     };
     ui.spacing_mut().item_spacing.y = 0.;
     let width = ui.available_width();
-    // Reserve the list once and only build the visible episode rows.
     let (list, _) = ui.allocate_exact_size(vec2(width, ROW * shown as f32), Sense::hover());
     let first = ((ui.clip_rect().top() - list.top()) / ROW).floor().max(0.) as usize;
     let end = ((ui.clip_rect().bottom() - list.top()) / ROW)
@@ -1395,7 +1386,6 @@ fn similar(
     let art_h = (width * 0.5625).round();
     let card_h = art_h + 156.;
 
-    // Render global Netflix tiles with hover preview and context actions.
     let saved_tab = state.library_tab;
     state.library_tab = LibraryTab::Movies;
     for row_items in matches.chunks(cols) {

@@ -1,8 +1,6 @@
 use super::*;
 use std::time::Instant;
 
-/// Only active encoding time counts. Suspend/resume and initialization
-/// should not turn a fast adapter into a slow one.
 #[derive(Default)]
 pub(super) struct Pace {
     baseline: Option<(Instant, f64)>,
@@ -43,7 +41,6 @@ pub(super) fn select(
         ("h264_amf", caps.amf),
         ("h264_videotoolbox", caps.videotoolbox),
     ];
-    // One ABR session may represent several hardware encoding contexts.
     let (name, (contexts, slow)) = devices
         .into_iter()
         .filter(|(_, ok)| *ok)
@@ -87,10 +84,6 @@ pub(super) fn schedule(
     }
 }
 
-// File names contain a digest of the source version and encoding policy.
-// They never grant HTTP access. Reopening requires the normal authorization
-// check and a fresh random session URL. Only complete zero-based TS output
-// with an intact playlist is eligible for cross-process reuse.
 pub(super) fn key(path: &Path, fp: &str, profile: &str) -> Option<String> {
     let meta = path.metadata().ok()?;
     let stamp = meta

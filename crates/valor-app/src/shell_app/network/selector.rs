@@ -26,8 +26,6 @@ fn focus_ring(ui: &Ui, resp: &egui::Response, radius: u8) {
     }
 }
 
-// Treat the virtualized list as one tab stop. Its children may disappear
-// during scrolling, so the keyboard cursor lives on the list itself.
 fn focus_cycle(ui: &Ui, controls: &[&str]) {
     let ids: Vec<_> = controls.iter().map(|key| ui.scope_id().with(*key)).collect();
     let (tab, back) = ui.input(|i| (i.key_pressed(egui::Key::Tab), i.modifiers.shift));
@@ -164,7 +162,6 @@ impl SelectorUiState {
                     }
                 })
                 .collect();
-            // Don't make the episode poster wait for unrelated movie results.
             if auto {
                 posters.sort_by_key(|(kind, id, _)| {
                     !results.iter().any(|hit| {
@@ -177,7 +174,6 @@ impl SelectorUiState {
                 count = results.len(),
                 "Selector metadata ready"
             );
-            // Results remain selectable even if the image CDN is slow.
             if tx.send(Some(results)).is_err() {
                 return;
             }
@@ -512,7 +508,6 @@ impl Preview {
         let gap = if short { 8. } else { 24. };
         ui.spacing_mut().item_spacing.y = gap;
         let ph = if short { 76. } else { 99. };
-        // Reserve the same five-row viewport before and after inspection.
         let max_h = (height - 66. - 12. - 36. - gap * 2. - 24.).max(ph + 30. + ROW + 52.);
         let h = if zip {
             (ph + 42. + ROW * 5. + 20. + 52.).min(max_h)
@@ -557,7 +552,6 @@ fn skeleton_rad(ui: &Ui, r: Rect, radius: f32, reduced: bool) {
         ui.painter().rect_filled(r, radius as u8, PLACEHOLDER);
         return;
     }
-    // One clamped, rounded highlight strip travels across the whole card.
     let id = egui::Id::unique("preview_shimmer");
     let texture = ui.data(|d| d.get_temp::<egui::TextureHandle>(id)).unwrap_or_else(|| {
         let pixels = (0..=64)
@@ -636,8 +630,6 @@ fn footer(ui: &mut Ui, remember: Option<&mut bool>, reduced: bool) {
         }
     });
 }
-/// Filename metadata is provisional. Only the verified ZIP directory can
-/// supply playable entries, fingerprints and saved matches.
 pub(super) struct ZipPreview {
     pub(super) info: valor_library::parser::ParsedFilename,
     lookup: SelectorUiState,
@@ -668,7 +660,6 @@ impl ZipPreview {
             }
             return preview;
         }
-        // Decode just the basename, never the signed path or query string.
         let mut path = url::Url::parse(link).ok()?;
         path.set_query(None);
         path.set_fragment(None);
@@ -734,8 +725,6 @@ impl ZipPreview {
         {
             return;
         }
-        // Retain the prepared episode map and watch history. Reuse both
-        // completed results and in-flight requests for the confirmed title.
         let lookup = self.lookup;
         target.auto_searched = true;
         target.auto = true;
@@ -1039,8 +1028,6 @@ fn progress(ui: &Ui, r: Rect, pos: Option<&PlaybackPosition>) {
             .rect_filled(Rect::from_min_size(r.min, vec2(r.width() * frac, r.height())), 2, RED);
     }
 }
-// Index into the original archive throughout. A visual sort must never
-// change the entry handed to the player or its history fingerprint.
 fn order_entries(items: &[SelectorItem], sel: &mut SelectorUiState) {
     if sel.order.len() == items.len() {
         return;
@@ -1697,7 +1684,7 @@ fn direct_movie_selector_displays_clean_title_without_episode_tags_or_add_part()
     assert!(texts.iter().any(|t| t == "Change TMDB"), "{texts:?}");
     assert!(texts.iter().any(|t| t == "35.34 GB"), "{texts:?}");
     assert_eq!(texts.iter().filter(|t| *t == "Anatomy of a Fall").count(), 1);
-    assert!(!texts.iter().any(|t| t.contains("TMDB")), "{texts:?}");
+    assert_eq!(texts.iter().filter(|t| t.contains("TMDB")).count(), 1, "{texts:?}");
     assert!(
         !texts.iter().any(|t| t == "+ Add part"),
         "direct stream must omit + Add part: {texts:?}"

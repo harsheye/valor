@@ -134,7 +134,7 @@ fn navigation(ui: &mut Ui, bar: Rect, state: &mut ShellState, action: &mut Shell
         select_page(ui.ctx(), state, NavItem::Home, None);
         *action = ShellAction::SelectNav(NavItem::Home);
     }
-    if !state.in_settings() || bar.width() >= 836. {
+    if !state.in_settings() {
         let collapsed = rail_collapsed(ui, state, bar.width());
         let rect = Rect::from_center_size(pos2(x+40.,y),vec2(32.,32.));
         let resp = ui.interact(rect, Id::unique("vlc_sidebar_toggle"), Sense::click())
@@ -234,7 +234,6 @@ pub(super) fn select_page(ctx: &egui::Context, state: &mut ShellState, nav: NavI
 
 fn rail_collapsed(ui: &Ui, state: &ShellState, width: f32) -> bool {
     if state.in_settings() {
-        // Leave room for the 200-point categories and the responsive settings pane.
         width < 836. || ui.data(|d| d.get_temp::<bool>(Id::unique("vlc_settings_rail_collapsed"))).unwrap_or(false)
     } else {
         state.settings.vlc_sidebar_collapsed
@@ -253,7 +252,6 @@ pub(super) fn rail(
     let w = if collapsed { metrics().rail_width } else { 216. };
     let panel = Rect::from_min_size(body.min, vec2(w, body.height()));
     ui.painter().rect_filled(panel, 0, metrics().sidebar_bg.unwrap_or(tk.bg_a5));
-    // Keep the separator inside the rail so the adjacent pane cannot cover it.
     ui.painter().vline(panel.right() - 0.5, panel.y_range(), Stroke::new(1., tk.divider_bright));
     let mut child = ui.new_child(
         UiBuilder::new().max_rect(panel.shrink2(vec2(if collapsed { 4. } else { 10. }, 12.))),
@@ -734,7 +732,6 @@ impl<'a> Card<'a> {
 fn column_count(w: f32, pad: f32, max_cols: usize, gap: f32) -> usize {
     let available = (w - 2. * pad + gap).max(1.);
     let target = (available / 216.).floor() as usize;
-    // Wide windows gain columns instead of stretching a fixed number of cards.
     let max_width = if max_cols >= 6 { 216. } else { 320. };
     target.clamp(1, max_cols).max((available / (max_width + gap)).ceil() as usize)
 }
@@ -950,54 +947,25 @@ fn videos_page(
         LibraryTab::Series => "Series",
         _ => "Videos",
     };
-
-    let (hdr, _) = ui.allocate_exact_size(vec2(w, 64.), Sense::hover());
-    let cy = hdr.center().y;
-    text(
-        ui,
-        pos2(hdr.left() + pad, cy),
-        w * 0.4,
-        &format!("{page_title} ({})", cards.len()),
-        20.,
-        true,
-        crate::skins::vlc::palette(ui).text_primary,
-    );
-
+    let count_sub = match s.library_tab {
+        LibraryTab::Series => format!("{} show{}", cards.len(), if cards.len() == 1 { "" } else { "s" }),
+        LibraryTab::Movies => format!("{} movie{}", cards.len(), if cards.len() == 1 { "" } else { "s" }),
+        _ => format!("{} file{}", cards.len(), if cards.len() == 1 { "" } else { "s" }),
+    };
+    let tk_tabs = crate::skins::vlc::palette(ui).tokens;
     let is_grid = s.library_view != crate::view_models::ViewMode::List;
-    if let Some(next_grid) = view_toggle_icons(ui, hdr.right() - pad, cy, is_grid) {
-        s.library_view = if next_grid {
-            crate::view_models::ViewMode::Grid
-        } else {
-            crate::view_models::ViewMode::List
-        };
-    }
+    let available = (w - pad * 2.).max(1.);
+    let content_w = if is_grid { available } else { available.min(1080.) };
+    let content_pad = ((w - content_w) * 0.5).max(pad);
 
-    let sort_r = Rect::from_center_size(pos2(hdr.right() - pad - 52., cy), vec2(32., 32.));
-    let sort_resp = ui.interact(sort_r, Id::unique("vlc_videos_sort_btn"), Sense::click());
-    draw_svg_icon(
-        ui.painter(),
-        sort_r.center(),
-        20.,
-        crate::skins::vlc::palette(ui).text_primary,
-        if sort_mode == 0 {
-            "sort"
-        } else {
-            "sort-active"
-        },
-    );
-    egui::Popup::menu(&sort_resp)
-        .frame(crate::skins::vlc::components::popup_frame(ui))
-        .show(|ui| {
-            for (mode, label) in [(0, "Date added"), (1, "Name"), (2, "Duration")] {
-                if crate::skins::vlc::components::choice(ui, sort_mode == mode, label).clicked() {
-                    sort_mode = mode;
-                    ui.data_mut(|d| d.insert_temp(sort_id, mode));
-                    ui.close();
-                }
-            }
-        });
+    let (hdr, _) = ui.allocate_exact_size(vec2(w, 102.), Sense::hover());
+    let x0 = hdr.left() + content_pad;
+    let title_y = hdr.top() + 26.;
+    text(ui, pos2(x0, title_y), content_w * 0.5, page_title, 24., true, tk_tabs.fg_1);
+    text(ui, pos2(x0, title_y + 24.), content_w * 0.5, &count_sub, 12.5, false, tk_tabs.fg_a2);
 
-    let play_all_r = Rect::from_min_size(pos2(sort_r.left() - 124., cy - 17.), vec2(110., 34.));
+    let right_x = x0 + content_w;
+    let play_all_r = Rect::from_min_size(pos2(right_x - 104., title_y - 10.), vec2(104., 34.));
     if action_button(ui, play_all_r, "▶  Play all", true) {
         let paths: Vec<PathBuf> = cards
             .iter()
@@ -1016,44 +984,63 @@ fn videos_page(
         }
     }
 
-    // Segmented Videos | Movies | Series tabs on the RIGHT side (left of Play all).
-    let tk_tabs = crate::skins::vlc::palette(ui).tokens;
-    let tab_w = 72.;
-    let seg_w = tab_w * 3. + 6.;
-    if play_all_r.left() - (hdr.left() + pad + 140.) >= seg_w + 12. {
-        let seg_r = Rect::from_min_size(pos2(play_all_r.left() - seg_w - 14., cy - 17.), vec2(seg_w, 34.));
-        ui.painter().rect_filled(seg_r, 8, tk_tabs.bg_a2);
-        ui.painter().rect_stroke(seg_r, 8, Stroke::new(1., tk_tabs.divider_dim), StrokeKind::Inside);
-        for (i, (tab, label)) in [
-            (LibraryTab::Videos, "Videos"),
-            (LibraryTab::Movies, "Movies"),
-            (LibraryTab::Series, "Series"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let tr = Rect::from_min_size(seg_r.min + vec2(3. + i as f32 * tab_w, 3.), vec2(tab_w, 28.));
-            let active_tab = s.library_tab == tab;
-            let hit = ui
-                .interact(tr, Id::unique(("vlc_right_tab", label)), Sense::click())
-                .on_hover_cursor(CursorIcon::PointingHand);
-            if active_tab {
-                ui.painter().rect_filled(tr, 6, tk_tabs.accent_main);
-            } else if hit.hovered() {
-                ui.painter().rect_filled(tr, 6, tk_tabs.bg_a1);
+    let sort_r = Rect::from_min_size(pos2(play_all_r.left() - 78., title_y - 10.), vec2(68., 34.));
+    let sort_resp = ui
+        .interact(sort_r, Id::unique("vlc_videos_sort_btn"), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    ui.painter().rect_filled(sort_r, 6, if sort_resp.hovered() { tk_tabs.bg_a4 } else { tk_tabs.bg_a2 });
+    ui.painter().rect_stroke(sort_r, 6, Stroke::new(1., tk_tabs.divider_dim), StrokeKind::Inside);
+    ui.painter().text(sort_r.center(), Align2::CENTER_CENTER, "Sort", fonts::inter_medium(12.5), tk_tabs.fg_1);
+    egui::Popup::menu(&sort_resp)
+        .frame(crate::skins::vlc::components::popup_frame(ui))
+        .show(|ui| {
+            for (mode, label) in [(0, "Date added"), (1, "Name"), (2, "Duration")] {
+                if crate::skins::vlc::components::choice(ui, sort_mode == mode, label).clicked() {
+                    sort_mode = mode;
+                    ui.data_mut(|d| d.insert_temp(sort_id, mode));
+                    ui.close();
+                }
             }
-            ui.painter().text(
-                tr.center(),
-                Align2::CENTER_CENTER,
-                label,
-                fonts::inter_medium(12.5),
-                if active_tab { Color32::WHITE } else { tk_tabs.fg_a2 },
-            );
-            if hit.clicked() {
-                s.library_tab = tab;
-                s.library_tab_user_picked = true;
-            }
+        });
+
+    if let Some(next_grid) = view_toggle_icons(ui, right_x, hdr.bottom() - 18., is_grid) {
+        s.library_view = if next_grid {
+            crate::view_models::ViewMode::Grid
+        } else {
+            crate::view_models::ViewMode::List
+        };
+    }
+
+    let tab_y = hdr.bottom() - 32.;
+    let mut tab_x = x0;
+    for (tab, label, tw) in [
+        (LibraryTab::Videos, "Videos", 68.),
+        (LibraryTab::Movies, "Movies", 68.),
+        (LibraryTab::Series, "Series", 64.),
+    ] {
+        let tr = Rect::from_min_size(pos2(tab_x, tab_y), vec2(tw, 28.));
+        let active_tab = s.library_tab == tab;
+        let hit = ui
+            .interact(tr, Id::unique(("vlc_right_tab", label)), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        if active_tab {
+            ui.painter().rect_filled(tr, 6, tk_tabs.bg_accent_bright);
+            ui.painter().rect_stroke(tr, 6, Stroke::new(1., tk_tabs.accent_main.gamma_multiply(0.35)), StrokeKind::Inside);
+        } else if hit.hovered() {
+            ui.painter().rect_filled(tr, 6, tk_tabs.bg_a2);
         }
+        ui.painter().text(
+            tr.center(),
+            Align2::CENTER_CENTER,
+            label,
+            fonts::inter_medium(12.5),
+            if active_tab { tk_tabs.accent_main } else { tk_tabs.fg_a2 },
+        );
+        if hit.clicked() {
+            s.library_tab = tab;
+            s.library_tab_user_picked = true;
+        }
+        tab_x += tw + 6.;
     }
 
     let mut filtered: Vec<Card<'_>> = cards.to_vec();
@@ -1086,26 +1073,63 @@ fn videos_page(
             Align2::CENTER_CENTER,
             empty_msg,
             bold(ui, 20.),
-            crate::skins::vlc::palette(ui).text_secondary,
+            tk_tabs.fg_a2,
         );
         return;
     }
 
     ui.add_space(6.);
     if is_grid {
-        grid(ui, s, cache, &filtered, 4, w, pad, positions, action);
+        grid(ui, s, cache, &filtered, 4, w, content_pad, positions, action);
     } else {
         for card in &filtered {
             let (r, _) = ui.allocate_exact_size(vec2(w, 60.), Sense::hover());
-            let inner = Rect::from_min_max(
-                pos2(r.left() + pad, r.top()),
-                pos2(r.right() - pad, r.bottom()),
-            );
+            let inner = Rect::from_min_size(pos2(x0, r.top() + 2.), vec2(content_w, 56.));
             let resp = ui
                 .interact(inner, ui.next_auto_id(), Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand);
             ui.skip_ahead_auto_ids(1);
-            if row(ui, card.title(), &card.info(s), "▶ Play", inner) || resp.clicked() {
+            let hovered = resp.hovered();
+            if hovered {
+                ui.painter().rect_filled(inner, 8, tk_tabs.bg_a2);
+                ui.painter().rect_stroke(inner, 8, Stroke::new(1., tk_tabs.divider_dim), StrokeKind::Inside);
+            }
+            let thumb = Rect::from_min_size(pos2(inner.left() + 8., inner.center().y - 19.), vec2(66., 38.));
+            if let Some(tex) = card.art(ui, s, cache) {
+                crate::design_tokens::paint_cover_image(ui, &tex, thumb, CornerRadius::same(5));
+            } else {
+                ui.painter().rect_filled(thumb, 5, tk_tabs.bg_a4);
+            }
+            if card.in_progress() {
+                let p = card.progress().clamp(0., 1.);
+                ui.painter().hline(thumb.x_range(), thumb.bottom(), Stroke::new(3., tk_tabs.fg_a4));
+                ui.painter().hline(thumb.left()..=thumb.left() + p * thumb.width(), thumb.bottom(), Stroke::new(3., tk_tabs.accent_main));
+            }
+            let missing_label = match card {
+                Card::Show(v) => {
+                    let n = v.episodes.iter().filter(|e| !e.is_missing).count();
+                    let total = s.tmdb_info_for(&v.series_key).map_or(0, |i| i.total_episodes as usize);
+                    let missing = total.max(v.episode_count).saturating_sub(n);
+                    (missing > 0).then(|| format!("{missing} missing"))
+                }
+                _ => None,
+            };
+            let right_reserve = if hovered { 98. } else { 12. } + if missing_label.is_some() { 92. } else { 0. };
+            let tx = thumb.right() + 14.;
+            let tw = (inner.right() - right_reserve - tx).max(40.);
+            let info_clean = card.info(s).replace(", ", " · ");
+            text(ui, pos2(tx, inner.center().y - 9.), tw, card.title(), 14., true, tk_tabs.fg_1);
+            text(ui, pos2(tx, inner.center().y + 10.), tw, &info_clean, 12., false, tk_tabs.fg_a2);
+            if let Some(miss) = missing_label {
+                let mx = if hovered { inner.right() - 102. } else { inner.right() - 14. };
+                ui.painter().text(pos2(mx, inner.center().y), Align2::RIGHT_CENTER, miss, fonts::inter_medium(12.), tk_tabs.accent_main);
+            }
+            let mut play_clicked = false;
+            if hovered {
+                let btn_r = Rect::from_center_size(pos2(inner.right() - 48., inner.center().y), vec2(78., 30.));
+                play_clicked = action_button(ui, btn_r, "▶ Play", false);
+            }
+            if play_clicked || resp.clicked() {
                 *action = card.play(positions);
             }
             match card {
@@ -1169,7 +1193,6 @@ pub(crate) fn folder_header(
                 ui.label(RichText::new(label).size(13.).color(crate::skins::vlc::palette(ui).text_primary));
             }
         } else {
-            // Nested folders: show "… › current folder" and open a themed parent list on click.
             let (ell_r, ell_resp) = ui.allocate_exact_size(vec2(28., 26.), Sense::click());
             if ell_resp.hovered() {
                 ui.painter().rect_filled(ell_r, 4, tk.bg_a1);
@@ -1229,7 +1252,6 @@ pub(crate) fn folder_header(
         }
     });
 
-    // Folder title + subtitle + "+ Add folder" pill on the right
     let title = segs.last().map(|(l, _)| l.as_str()).unwrap_or("Folder");
     let mut sub_parts = Vec::new();
     if folder_count > 0 {
@@ -1275,7 +1297,6 @@ pub(crate) fn folder_header(
         action = ShellAction::AddFolderPicker;
     }
 
-    // Controls bar: Play all + Shuffle + Queue on left; Sort + Grid/List on right
     let stacked = w < 480. && !all_scope_paths.is_empty();
     let ctrl_r = if w >= 800. {
         Rect::from_min_max(
@@ -1616,7 +1637,7 @@ fn vlc_settings_retains_rail_and_home_in_light_mode() {
         });
         out.textures_delta.clear();
         if press == Some(true) {
-            for label in ["Home", "General", "Global Settings", "Window"] {
+            for label in ["Home", "General", "Window", "Start in compact mode"] {
                 assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
                     egui::Shape::Text(t) if t.galley.text() == label)), "missing {label}");
             }
@@ -1695,7 +1716,6 @@ pub(crate) fn back_button(ui: &mut Ui, label: &str) -> bool {
 }
 
 pub(crate) fn page_back(ui: &mut Ui, label: &str) -> bool {
-    // No solid header band: float a compact, readable back control over the artwork.
     let (slot, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.), Sense::hover());
     let font = fonts::inter_regular(14.);
     let galley = ui.painter().layout_no_wrap(label.to_owned(), font, Color32::WHITE);

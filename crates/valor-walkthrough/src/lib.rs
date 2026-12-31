@@ -1,4 +1,3 @@
-//! A keyboard-accessible, replayable guided tour for egui.
 use egui::*;
 
 #[derive(Default, Clone, Debug)]

@@ -221,14 +221,10 @@ pub struct CastPreferences {
     #[serde(skip)]
     pub output: Option<CastOutput>,
     pub max_height: u32,
-    /// Optional explicit upscale target (0 = never upscale server-side;
-    /// receiver/TV scaling is preferred). Capped at 2× source in planner.
     pub upscale_height: u32,
     pub max_bitrate_mbps: u32,
     pub preferred_encoder: String,
     pub force_software_encode: bool,
-    /// false (default) = "auto": HDR passthrough to HDR-capable screens,
-    /// tonemap only for SDR-only targets. true = always force SDR.
     pub force_sdr: bool,
     pub always_burn_subtitles: bool,
     pub burned_subtitle_background: bool,
@@ -517,9 +513,6 @@ pub struct MediaServerConfig {
     pub password: String,
     #[serde(default = "default_true")]
     pub auto_sync: bool,
-    /// Unix seconds of the last successful poll/sync against this
-    /// server. 0 = never synced. Drives the 7-day remote-cache purge:
-    /// a server not polled for 7 days has its cached items dropped.
     #[serde(default)]
     pub last_seen_at: i64,
 }
@@ -563,11 +556,9 @@ pub struct NetworkCache {
     pub ram_mib: i32,
     pub ram_forward_pct: i32,
     pub retention_minutes: i32,
-    /// Maximum disk quota in GB for streamed torrent cache (0 = unlimited).
     pub torrent_cache_gb: i32,
 }
 
-// Only new configurations use the larger desktop budget. Persisted values win.
 fn default_player_ram() -> i32 {
     static BUDGET: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
     *BUDGET.get_or_init(|| {
@@ -815,7 +806,6 @@ fn window_geometry_preferences_roundtrip() {
     assert_eq!(toml::from_str::<VlcWindow>(&toml::to_string(&prefs).unwrap()).unwrap(), prefs);
 }
 
-/// Media-open defaults. Read-ahead percentages scale time, never the RAM budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PlaybackSource {
@@ -849,7 +839,6 @@ impl Default for PlaybackSource {
 }
 
 impl PlaybackSource {
-    /// HTTP(S) authorities only. Never persist userinfo or URL parameters.
     pub fn valid_proxy(value: &str) -> bool {
         if value.is_empty() { return true; }
         let Some(authority) = value.strip_prefix("http://").or_else(|| value.strip_prefix("https://")) else { return false };
@@ -862,8 +851,6 @@ impl PlaybackSource {
             && url::Url::parse(value).is_ok_and(|u| u.host().is_some())
     }
 
-    /// Accept up to eight sibling directories, separated by semicolons.
-    /// Never interpret media metadata as a path or expand shell syntax.
     pub fn subtitle_folders(input: &str) -> Option<Vec<&str>> {
         if input.len() > 2048 { return None; }
         let mut folders = Vec::new();
@@ -1468,7 +1455,6 @@ impl Settings {
     pub fn save_to_path<P: AsRef<Path>>(&self, path: P) -> Result<(), SettingsError> {
         use std::io::Write;
         let path = path.as_ref();
-        // Never overwrite a damaged config with the defaults used for this launch.
         if path.try_exists()? {
             let _: Settings = toml::from_str(&fs::read_to_string(path)?)?;
         }

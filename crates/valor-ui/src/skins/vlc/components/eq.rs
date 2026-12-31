@@ -4,12 +4,10 @@ use super::super::fonts;
 use super::super::icons::draw_svg_icon;
 use super::super::tokens::VlcThemeTokens;
 
-/// Exact equalizer band labels from `design/screens/eq.txt` (starts at 60 Hz, NOT 32 Hz).
 pub const EQ_BANDS: [&str; 10] = [
     "60 Hz", "170 Hz", "310 Hz", "600 Hz", "1 KHz", "3 KHz", "6 KHz", "12 KHz", "14 KHz", "16 KHz",
 ];
 
-/// State for the `EQ` component (`design/screens/eq.txt`).
 #[derive(Debug, Clone)]
 pub struct EqState {
     pub expanded: bool,
@@ -27,7 +25,6 @@ impl Default for EqState {
     }
 }
 
-/// Interactive vertical equalizer slider matching `eq.txt` (`320×16` rotated vertically, thumb `8×24`).
 fn vertical_eq_slider(
     ui: &mut Ui,
     tk: &VlcThemeTokens,
@@ -66,7 +63,6 @@ fn vertical_eq_slider(
 
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
-        // Track (bg=Dark/BG/B2, r=6)
         p.rect_filled(track_rect, CornerRadius::same(6), tk.bg_b2);
 
         let frac = ((*value_db + 20.0) / 40.0).clamp(0.0, 1.0);
@@ -88,12 +84,10 @@ fn vertical_eq_slider(
             );
         }
 
-        // Thumb (24×8 when vertical, bg=Dark/Accent/Dim, r=4)
         let thumb_y = track_rect.bottom() - 4.0 - frac * (track_rect.height() - 8.0);
         let thumb = Rect::from_center_size(pos2(track_rect.center().x, thumb_y), vec2(24.0, 8.0));
         p.rect_filled(thumb, CornerRadius::same(4), tk.accent_dim);
 
-        // Label (Inter Regular 14px, Dark/FG/A3)
         p.text(
             pos2(rect.center().x, rect.top() + 353.0 + 8.5),
             Align2::CENTER_CENTER,
@@ -102,7 +96,6 @@ fn vertical_eq_slider(
             tk.fg_a3,
         );
 
-        // Value box (60×32, r=6, bg=Dark/BG/B2, Inter Regular 12px Dark/FG/A2)
         let box_rect = Rect::from_min_size(pos2(rect.left(), rect.top() + 383.0), vec2(60.0, 32.0));
         p.rect_filled(box_rect, CornerRadius::same(6), tk.bg_b2);
         p.text(
@@ -117,10 +110,6 @@ fn vertical_eq_slider(
     changed
 }
 
-/// `EQ` component (`design/screens/eq.txt`: 784px wide).
-///
-/// - `expanded == false` (`Property 1=Default`): 784×36, `bg=Dark/BG/B2`, `"Open Equalizer"` + `chevron-down.svg`
-/// - `expanded == true` (`Property 1=Variant2`): 784×489, `bg=Dark/BG/A4`, `"Close Equalizer"` + `chevron-down.svg` + 11 vertical sliders
 pub fn equalizer(ui: &mut Ui, tk: &VlcThemeTokens, width: f32, state: &mut EqState) -> bool {
     let mut changed = false;
     let total_h = if state.expanded { 489.0 } else { 36.0 };
@@ -129,7 +118,6 @@ pub fn equalizer(ui: &mut Ui, tk: &VlcThemeTokens, width: f32, state: &mut EqSta
     ui.painter()
         .rect_filled(rect, CornerRadius::same(2), bg);
 
-    // Header toggle bar
     let hdr_rect = Rect::from_min_size(rect.min, vec2(width, 36.0));
     let hdr_resp = ui
         .interact(hdr_rect, ui.scope_id().with("eq_toggle"), Sense::click())
@@ -161,7 +149,7 @@ pub fn equalizer(ui: &mut Ui, tk: &VlcThemeTokens, width: f32, state: &mut EqSta
     }
 
     if state.expanded {
-        let strip_w = 11.0 * 60.0 + 10.0 * 8.0; // 740px
+        let strip_w = 11.0 * 60.0 + 10.0 * 8.0;
         let start_x = rect.center().x - strip_w * 0.5;
         let strip_rect = Rect::from_min_size(pos2(start_x, rect.top() + 54.0), vec2(strip_w, 415.0));
         let mut child = ui.new_child(

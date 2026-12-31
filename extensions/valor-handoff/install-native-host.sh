@@ -7,23 +7,30 @@ if [[ $# -lt 1 ]]; then
 fi
 
 EXT_ID="$1"
+if [[ ! "$EXT_ID" =~ ^[a-p]{32}$ ]]; then
+  echo "Invalid Chromium extension ID" >&2
+  exit 1
+fi
+supports_handoff() {
+  [[ -x "$1" ]] && LC_ALL=C grep -aq 'invalid_message_size' "$1"
+}
 VALOR_BIN="${2:-}"
 if [[ -z "$VALOR_BIN" ]]; then
   SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
   REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
   for candidate in \
-    "/Applications/Valor.app/Contents/MacOS/valor" \
-    "$REPO_ROOT/target/release/valor" \
-    "$REPO_ROOT/target/debug/valor"; do
-    if [[ -x "$candidate" ]]; then
+    "$REPO_ROOT/target/release/valor-app" \
+    "$REPO_ROOT/target/debug/valor-app" \
+    "/Applications/Valor.app/Contents/MacOS/Valor"; do
+    if supports_handoff "$candidate"; then
       VALOR_BIN="$candidate"
       break
     fi
   done
 fi
 
-if [[ -z "$VALOR_BIN" || ! -x "$VALOR_BIN" ]]; then
-  echo "Valor binary not found. Pass its path as the second argument." >&2
+if ! supports_handoff "$VALOR_BIN"; then
+  echo "Build valor-app with native messaging support first." >&2
   exit 1
 fi
 
@@ -32,10 +39,7 @@ HOST_WRAPPER="$HOST_DIR/valor-handoff"
 mkdir -p "$HOST_DIR"
 chmod 700 "$HOST_DIR"
 
-cat > "$HOST_WRAPPER" <<EOF
-#!/bin/sh
-exec "$VALOR_BIN" --valor-native-messaging
-EOF
+printf '#!/bin/bash\nexec %q --valor-native-messaging\n' "$VALOR_BIN" > "$HOST_WRAPPER"
 chmod 755 "$HOST_WRAPPER"
 
 MANIFEST_JSON=$(cat <<EOF

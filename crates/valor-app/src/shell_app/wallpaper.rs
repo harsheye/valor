@@ -11,8 +11,6 @@ struct Frame {
     height: i32,
 }
 
-// eframe's immediate viewports share one GL context on the UI thread.
-// Borrow the last completed player frame, never a library preview or UI texture.
 thread_local! {
     static FRAME: Cell<Option<Frame>> = const { Cell::new(None) };
     static FAILED: Cell<bool> = const { Cell::new(false) };
@@ -48,8 +46,6 @@ pub(super) fn show(ctx: &egui::Context, settings: &Settings, snap: &PlayerSnapsh
     if FAILED.get() { return; }
     let token = snap.token;
     if snap.state == PlaybackState::Paused {
-        // The desktop pass precedes player paint. Allow one more pass to
-        // present the last frame even when the playback clock just stopped.
         if PAUSED_TOKEN.replace(Some(token)) != Some(token) { ctx.request_repaint(); }
     } else {
         PAUSED_TOKEN.set(None);
@@ -67,7 +63,6 @@ pub(super) fn show(ctx: &egui::Context, settings: &Settings, snap: &PlayerSnapsh
         let callback = egui_glow::CallbackFn::new(move |info, painter| {
             let Some(frame) = current(token) else { return };
             unsafe extern "C" { fn valor_place_wallpaper() -> bool; }
-            // AppKit checks both the main thread and the current GL window.
             if !unsafe { valor_place_wallpaper() } {
                 if !FAILED.replace(true) {
                     tracing::warn!(token, "Desktop video disabled: native wallpaper window unavailable");
@@ -81,8 +76,6 @@ pub(super) fn show(ctx: &egui::Context, settings: &Settings, snap: &PlayerSnapsh
             let x = (w - (scale * frame.width as f64).round() as i32) / 2;
             let y = (h - (scale * frame.height as f64).round() as i32) / 2;
             let gl = painter.gl();
-            // The draw target is the current desktop viewport. Restore the read
-            // binding before returning control to egui's painter.
             unsafe {
                 let old = gl.get_parameter_i32(glow::READ_FRAMEBUFFER_BINDING);
                 gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(frame.fbo));

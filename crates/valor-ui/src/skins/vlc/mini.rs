@@ -162,7 +162,6 @@ pub fn controls(
         }
         a.lists = button(lists_icon, card.max - vec2(31., 28.), 24., tk.fg_a1);
     } else {
-        // Single compact row: streaming icon + ellipsized title + queue icon aligned on one line.
         let row_y = card.bottom() - 48.;
         let lists_pos = pos2(card.right() - 31., row_y);
         let mut origin = pos2(card.left() + 16., row_y);

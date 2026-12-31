@@ -243,7 +243,6 @@ fn titlebar_and_history_labels_are_visible_and_separate_at_each_scale() {
         };
         let file = label("File", titlebar);
         assert!(file.right() < titlebar.right() - dimensions::WINDOW_BUTTON_WIDTH * 3.);
-        // History appears in the navigation/content area below the title bar.
         let body = Rect::from_min_max(titlebar.left_bottom(), Pos2::new(w / scale, h / scale));
         let history = label("History", body);
         assert!(file.bottom() < history.top());

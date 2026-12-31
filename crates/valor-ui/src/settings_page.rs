@@ -138,8 +138,8 @@ pub const SETTINGS_THEMES: &[ThemeOption] = &[
     ThemeOption {
         id: "tissuepaper",
         name: "Tissuepaper",
-        bg: Color32::from_rgb(27, 27, 27),
-        accent: Color32::from_rgb(211, 121, 24),
+        bg: Color32::BLACK,
+        accent: Color32::from_rgb(128, 229, 206),
     },
     ThemeOption {
         id: "amber-dark",
@@ -414,7 +414,6 @@ pub fn render(
     }
     let mt = &page_tokens;
 
-    // The cinema shell paints a continuous background beneath the rail and page.
     if !state.settings.skin_id.eq_ignore_ascii_case("netflix") {
         ui.painter().rect_filled(window_rect, 0, mt.content_surface);
     }
@@ -426,11 +425,24 @@ pub fn render(
     let mut inner_ui = ui.new_child(egui::UiBuilder::new().max_rect(content));
     inner_ui.set_clip_rect(content.intersect(ui.clip_rect()));
     if !mt.is_light_mode {
-        inner_ui.visuals_mut().hyperlink_color = Color32::from_rgb(255, 120, 128);
+        inner_ui.visuals_mut().hyperlink_color = if mt.skin.id == "tissuepaper" { mt.accent } else { Color32::from_rgb(255, 120, 128) };
     }
     let target = render_header(&mut inner_ui, state, mt, icons);
+    if mt.skin.id == "tissuepaper" && state.settings_section == 0 {
+        if let Some(term) = target {
+            let section = match term {
+                t if t.starts_with("Network cache") => 2usize,
+                "Keyboard shortcuts" => 1,
+                t if t.contains("Downloader") => 3,
+                _ => 0,
+            };
+            ui.data_mut(|d|d.insert_temp(Id::unique("tissuepaper_playback_section"),section));
+        }
+    }
     inner_ui.add_space(8.);
-    render_tab_strip(&mut inner_ui, state, mt, icons);
+    if state.settings.skin_id != "tissuepaper" {
+        render_tab_strip(&mut inner_ui, state, mt, icons);
+    }
     inner_ui.add_space(16.);
     let active_idx = state.settings_section.min(SETTINGS_CATEGORIES.len() - 1);
     let cat = &SETTINGS_CATEGORIES[active_idx];
@@ -616,7 +628,6 @@ pub fn render(
     action
 }
 
-// Keep the index free of credentials, paths and other user data.
 const SEARCH_TERMS: [&str; 9] = [
     "Keep window above other windows|Always on top|Subtitle timeline|Waveform seekbar|Statistics overlay|Default audio track language|Default subtitle language|Skip step|Play next episode|Skip intros|Skip outros|Resume playback|Media keys|Confirm quit|Queue end repeat|Keyboard shortcuts|Downloader tester adaptive conservative speed test|Network cache RAM disk retention torrent",
     "Video defaults|HDR tone mapping|Hardware decode decoder|Timeline previews|Ambient glow|Display output",
@@ -650,6 +661,16 @@ pub(crate) fn search_matches(query: &str) -> Vec<(usize, &'static str)> {
         .collect()
 }
 
+fn focus_settings_search(ui: &Ui) {
+    if ui.input_mut(|i| {
+        i.consume_key(egui::Modifiers::CTRL, Key::K)
+            || i.consume_key(egui::Modifiers::COMMAND, Key::K)
+            || i.consume_key(egui::Modifiers::COMMAND, Key::F)
+    }) {
+        ui.memory_mut(|m| m.request_focus(Id::unique("settings_search")));
+    }
+}
+
 fn render_header(
     ui: &mut Ui,
     state: &mut ShellState,
@@ -658,12 +679,7 @@ fn render_header(
 ) -> Option<&'static str> {
     let mut target = None;
     let id = Id::unique("settings_search");
-    if ui.input_mut(|i| {
-        i.consume_key(egui::Modifiers::COMMAND, Key::F)
-            || i.consume_key(egui::Modifiers::COMMAND, Key::K)
-    }) {
-        ui.memory_mut(|m| m.request_focus(id));
-    }
+    focus_settings_search(ui);
     let mut enter = false;
     let cat = &SETTINGS_CATEGORIES[state.settings_section.min(SETTINGS_CATEGORIES.len() - 1)];
     let reset = |ui: &mut Ui, state: &mut ShellState| {
@@ -676,7 +692,7 @@ fn render_header(
     };
     let compact = ui.available_width() < 510.;
     ui.allocate_ui_with_layout(vec2(ui.available_width(), 40.), Layout::left_to_right(Align::Center), |ui| {
-        ui.label(RichText::new("Settings")
+        ui.label(RichText::new(if tokens.skin.id == "tissuepaper" {cat.title} else {"Settings"})
             .font(crate::cnx_theme::font_outfit_semibold(if compact { 23. } else { 28. }))
             .color(tokens.text_primary));
         if !compact {
@@ -719,7 +735,7 @@ fn render_header(
                                 .desired_width(width)
                                 .frame(Frame::NONE)
                                 .hint_text(
-                                    RichText::new("Search settings").color(tokens.text_secondary),
+                                    RichText::new(if tokens.skin.id == "tissuepaper" { "Find a setting" } else { "Search settings" }).color(tokens.text_secondary),
                                 )
                                 .text_color(tokens.text_primary),
                         );
@@ -913,7 +929,7 @@ fn two_columns(
     mut col: impl FnMut(usize, &mut Ui),
 ) {
     let avail = ui.available_width();
-    if avail < 744.0 {
+    if avail < 744.0 || tokens.skin.id == "tissuepaper" {
         ui.vertical(|ui| {
             ui.set_width(avail);
             col(0, ui);
@@ -1298,9 +1314,6 @@ fn ghost_icon_link(
     resp
 }
 
-// ---------------------------------------------------------------------------
-// TAB 1: Playback
-// ---------------------------------------------------------------------------
 
 fn playback_select(
     ui: &mut Ui,
@@ -1774,7 +1787,70 @@ fn render_playback_tab(
     slider_is_dragging: &mut bool,
     action: &mut ShellAction,
 ) {
+    let paper = tokens.skin.id == "tissuepaper";
+    let section_id = Id::unique("tissuepaper_playback_section");
+    let mut section = ui.data(|d|d.get_temp::<usize>(section_id)).unwrap_or_default();
+    if paper {
+        ui.horizontal_wrapped(|ui| {
+            for (idx,label) in ["Behavior","Shortcuts","Network cache","Downloader"].into_iter().enumerate() {
+                if crate::skins::tissuepaper::pill(ui,tokens,label,section == idx).clicked() {
+                    section = idx;
+                    ui.data_mut(|d|d.insert_temp(section_id,idx));
+                }
+            }
+        });
+        ui.add_space(16.);
+        if section == 0 {
+            let settings = &mut state.settings;
+            group_heading(ui, "Watching", tokens);
+            let mut resume = settings.vlc_defaults.resume_mode != 2;
+            for (label, value, hint) in [
+                ("Resume playback", &mut resume, "Pick up where you left off"),
+                ("Play next episode", &mut settings.auto_next, "Continue the series automatically"),
+                ("Skip intros", &mut settings.auto_skip_intro, "Skip the opening when timestamps are available"),
+                ("Skip credits", &mut settings.auto_skip_outro, "Skip the credits when timestamps are available"),
+            ] {
+                let width = ui.available_width();
+                ui.allocate_ui_with_layout(vec2(width, 56.),Layout::left_to_right(Align::Center),|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_max_width((width - 72.).max(80.));
+                        ui.label(RichText::new(label).color(tokens.text_primary).strong());
+                        ui.label(RichText::new(hint).color(tokens.text_secondary).size(12.));
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center),|ui| {
+                        toggle(ui,Id::unique(("paper_watching",label)),value,label,tokens);
+                    });
+                });
+                hairline(ui,tokens);
+            }
+            if resume != (settings.vlc_defaults.resume_mode != 2) {
+                settings.vlc_defaults.resume_mode = if resume {0} else {2};
+            }
+            ui.add_space(16.);
+            group_heading(ui,"Controls",tokens);
+            let step = format!("{} seconds",settings.skip_secs);
+            if let Some(i) = playback_select(ui,tokens,"Skip interval",&step,&["5 seconds","10 seconds","15 seconds","30 seconds"]) {
+                settings.skip_secs = [5,10,15,30][i];
+            }
+            flat_toggle_row(ui,tokens,Id::unique("paper_top"),"Always on top",&mut settings.always_on_top);
+        }
+        if section == 1 {
+            if crate::skins::tissuepaper::pill(ui,tokens,"Keyboard shortcuts",false).clicked() {
+                *shortcuts_open = true;
+            }
+            return;
+        }
+        if section == 2 {
+            network_cache_controls(ui,tokens,&mut state.settings.network_cache,state.torrent_cache_bytes,slider_is_dragging,action);
+            return;
+        }
+        if section == 3 {
+            state.downloader_test.show(ui,tokens,&mut state.settings.network_cache,&state.all_remote_items);
+            return;
+        }
+    }
     let settings = &mut state.settings;
+    if !paper {
     two_columns(ui, tokens, 0.5, |col_idx, ui| match col_idx {
         0 => {
             group_heading(ui, "Video", tokens);
@@ -1853,6 +1929,7 @@ fn render_playback_tab(
     hairline(ui, tokens);
     ui.add_space(14.0);
 
+    }
     group_heading(ui, "Language & controls", tokens);
     two_columns(ui, tokens, 0.5, |col_idx, ui| match col_idx {
         0 => {
@@ -1938,6 +2015,11 @@ fn render_playback_tab(
         }
     });
     ui.add_space(14.);
+    if paper {
+        group_heading(ui,"Video",tokens);
+        video_processing_rows(ui,tokens,settings);
+        return;
+    }
     ui.scope(|ui| state.downloader_test.show(ui, tokens, &mut settings.network_cache, &state.all_remote_items));
     ui.add_space(14.);
     network_cache_controls(
@@ -1950,9 +2032,6 @@ fn render_playback_tab(
     );
 }
 
-// ---------------------------------------------------------------------------
-// TAB 2: Picture
-// ---------------------------------------------------------------------------
 
 fn ensure_picture_preview_textures(ctx: &egui::Context) -> (TextureHandle, TextureHandle) {
     let sdr_key = Id::unique("valor_picture_preview_sdr_v1");
@@ -1980,7 +2059,6 @@ fn ensure_picture_preview_textures(ctx: &egui::Context) -> (TextureHandle, Textu
         for px in 0..w {
             let u = px as f32 / (w - 1) as f32;
 
-            // Mountain silhouette profile across horizontal axis.
             let ridge1 = 0.44
                 - 0.17 * ((u - 0.18) * 5.5).cos().max(0.0)
                 - 0.13 * ((u - 0.60) * 6.2).cos().max(0.0)
@@ -1992,7 +2070,6 @@ fn ensure_picture_preview_textures(ctx: &egui::Context) -> (TextureHandle, Textu
                 + 0.015 * (u * 38.0).sin();
             let water_y = 0.59;
 
-            // Right shore cabin & pines geometry.
             let cabin_x0 = 0.645;
             let cabin_x1 = 0.775;
             let cabin_y0 = 0.485;
@@ -2022,7 +2099,6 @@ fn ensure_picture_preview_textures(ctx: &egui::Context) -> (TextureHandle, Textu
             let sunset_glow = (-((u - 0.48).powi(2) * 3.5 + (v - 0.40).powi(2) * 18.0)).exp();
 
             let (mut hr, mut hg, mut hb) = if v < water_y {
-                // Sky + mountains + cabin.
                 if in_win1 || in_win2 {
                     (255.0, 212.0, 128.0)
                 } else if in_cabin_roof {
@@ -2040,7 +2116,6 @@ fn ensure_picture_preview_textures(ctx: &egui::Context) -> (TextureHandle, Textu
                     let base_b = 78.0 + snow * 124.0 + sunset_glow * 18.0;
                     (base_r, base_g, base_b)
                 } else {
-                    // Twilight sky.
                     let sky_t = (v / water_y).clamp(0.0, 1.0);
                     let r = 14.0 + sky_t * 34.0 + sunset_glow * 165.0;
                     let g = 24.0 + sky_t * 48.0 + sunset_glow * 76.0;
@@ -2048,7 +2123,6 @@ fn ensure_picture_preview_textures(ctx: &egui::Context) -> (TextureHandle, Textu
                     (r, g, b)
                 }
             } else {
-                // Reflective lake water with gentle horizontal ripples.
                 let ref_v = (water_y - (v - water_y) * 0.85).clamp(0.0, water_y - 0.001);
                 let ripple = (v * 180.0 + (u * 35.0).sin() * 2.0).sin() * 0.5 + 0.5;
                 let lake_t = ((v - water_y) / (1.0 - water_y)).clamp(0.0, 1.0);
@@ -2062,7 +2136,6 @@ fn ensure_picture_preview_textures(ctx: &egui::Context) -> (TextureHandle, Textu
                 (r, g, b)
             };
 
-            // Subtle shore rock band along bottom.
             if v > 0.88 + 0.02 * (u * 21.0).sin() {
                 let dither = (hash(px as i32, py as i32) - 0.5) * 14.0;
                 hr = 26.0 + dither;
@@ -2070,13 +2143,11 @@ fn ensure_picture_preview_textures(ctx: &egui::Context) -> (TextureHandle, Textu
                 hb = 42.0 + dither;
             }
 
-            // HDR image (right side): vivid warm contrast.
             let hdr_c = Color32::from_rgb(
                 hr.clamp(0.0, 255.0) as u8,
                 hg.clamp(0.0, 255.0) as u8,
                 hb.clamp(0.0, 255.0) as u8,
             );
-            // SDR clipped/muted version (left side): cooler, flatter dynamic range.
             let lum = 0.299 * hr + 0.587 * hg + 0.114 * hb;
             let sr = (lum * 0.42 + hr * 0.58) * 0.78;
             let sg = (lum * 0.42 + hg * 0.58) * 0.84;
@@ -2160,7 +2231,6 @@ fn render_picture_tab(
             let split_x = rect.left() + rect.width() * split;
             let p = ui.painter().clone();
 
-            // Left SDR half.
             let left_clip =
                 p.with_clip_rect(Rect::from_min_max(rect.min, pos2(split_x, rect.max.y)));
             left_clip.image(
@@ -2170,7 +2240,6 @@ fn render_picture_tab(
                 Color32::WHITE,
             );
 
-            // Right HDR half.
             let right_clip =
                 p.with_clip_rect(Rect::from_min_max(pos2(split_x, rect.min.y), rect.max));
             let hdr_tint = match state.settings.tone_mapping_mode.as_str() {
@@ -2207,7 +2276,6 @@ fn render_picture_tab(
                     Color32::WHITE,
                 );
             }
-            // Outer rounded border + crisp split line + circular handle.
             p.rect_stroke(
                 rect,
                 CornerRadius::same(12),
@@ -2315,9 +2383,6 @@ fn render_picture_tab(
     );
 }
 
-// ---------------------------------------------------------------------------
-// TAB 3: Audio
-// ---------------------------------------------------------------------------
 
 const EQ_PRESETS: &[(&str, [i32; 10])] = &[
     ("Flat", [0; 10]),
@@ -2335,7 +2400,6 @@ fn render_audio_tab(
 ) {
     two_columns(ui, tokens, 0.54, |col_idx, ui| match col_idx {
         0 => {
-            // Equalizer header: Equalizer | Preset [dropdown]  Reset
             ui.allocate_ui_with_layout(
                 vec2(ui.available_width(), 34.0),
                 Layout::left_to_right(Align::Center),
@@ -2643,9 +2707,6 @@ fn render_audio_eq_graph(
     dragging
 }
 
-// ---------------------------------------------------------------------------
-// TAB 4: Subtitles
-// ---------------------------------------------------------------------------
 
 fn ensure_subtitle_preview_texture(ctx: &egui::Context) -> TextureHandle {
     let key = Id::unique("valor_subtitle_preview_bg_v1");
@@ -2662,7 +2723,6 @@ fn ensure_subtitle_preview_texture(ctx: &egui::Context) -> TextureHandle {
         for px in 0..w {
             let u = px as f32 / (w - 1) as f32;
 
-            // Misty mountain ridges + fog layers + evergreen slope.
             let ridge_far =
                 0.24 - 0.14 * ((u - 0.62) * 5.0).cos().max(0.0) + 0.02 * (u * 23.0).sin();
             let ridge_mid =
@@ -2984,9 +3044,6 @@ fn render_subtitles_tab(
     after != before
 }
 
-// ---------------------------------------------------------------------------
-// TAB 5: Streaming
-// ---------------------------------------------------------------------------
 
 fn stream_choice<T: PartialEq + Clone>(
     ui: &mut Ui,
@@ -3204,9 +3261,6 @@ fn render_streaming_tab(ui: &mut Ui, state: &mut ShellState, tokens: &ShellToken
     }
 }
 
-// ---------------------------------------------------------------------------
-// TAB 6: Library
-// ---------------------------------------------------------------------------
 
 fn format_excluded_folder(
     excluded: &std::path::Path,
@@ -3379,11 +3433,13 @@ fn render_library_tab(
                         }
                     } else {
                         egui::Popup::menu(&button)
-                            .frame(
+                            .frame(if crate::more::netflix(ui.ctx()) {
+                                crate::more::menu_frame(ui.ctx())
+                            } else {
                                 egui::Frame::popup(ui.style())
                                     .fill(tokens.card_fill)
-                                    .corner_radius(5),
-                            )
+                                    .corner_radius(5)
+                            })
                             .show(|ui| {
                                 ui.set_width(220.);
                                 ui.label(if state.root_folders.is_empty() {
@@ -3470,9 +3526,6 @@ fn render_library_tab(
     out
 }
 
-// ---------------------------------------------------------------------------
-// TAB 7: Integrations
-// ---------------------------------------------------------------------------
 
 fn any_api_checking(state: &ShellState) -> bool {
     state.api_connection_checking.iter().any(|id| state.can_check_integration(id))
@@ -3694,9 +3747,6 @@ fn render_integrations_tab(
     );
 }
 
-// ---------------------------------------------------------------------------
-// TAB 8: General
-// ---------------------------------------------------------------------------
 
 fn render_theme_preview_grid(
     ui: &mut Ui,
@@ -3771,6 +3821,7 @@ fn paint_mini_player_card(
             Color32::from_rgb(76, 8, 12),
         ),
         "oled-black" => (Color32::BLACK, Color32::from_rgb(8, 8, 10), Color32::BLACK),
+        "tissuepaper" => (theme.bg, theme.accent, theme.accent.gamma_multiply(0.25)),
         "vlc" => (
             Color32::from_rgb(38, 18, 4),
             Color32::from_rgb(245, 130, 12),
@@ -3808,7 +3859,6 @@ fn paint_mini_player_card(
         clipped.add(mesh);
     }
 
-    // Top mini chrome ("Valor   -  []  x").
     let top_y = rect.top() + 14.0;
     clipped.text(
         pos2(rect.left() + 12.0, top_y),
@@ -3825,7 +3875,6 @@ fn paint_mini_player_card(
         Color32::from_white_alpha(200),
     );
 
-    // Mini scrubber bar & transport icons.
     let bar_y = rect.bottom() - 26.0;
     let bar_l = rect.left() + 10.0;
     let bar_r = rect.right() - 10.0;
@@ -4091,7 +4140,6 @@ fn render_general_tab(
                 ui.ctx().data_mut(|d| d.insert_temp(whats_new_id, true));
             }
             if whats_new_open {
-                // Published notes: docs/releases/v1.3.0.md and the v1.3.0 package tag.
                 let mut close = false;
                 let bounds = ui.ctx().content_rect();
                 let modal = crate::skin_layout::for_skin(&state.settings.skin_id).modals
@@ -4104,7 +4152,7 @@ fn render_general_tab(
                                 close = ui.button("×").on_hover_text("Dismiss").clicked();
                             });
                         });
-                        ui.colored_label(tokens.text_secondary, "Version 1.3.0   ·   December 31, 2026");
+                        ui.colored_label(tokens.text_secondary, concat!("Version ", env!("CARGO_PKG_VERSION"), "   ·   December 31, 2026"));
                         ui.add_space(14.);
                         egui::ScrollArea::vertical().max_height((bounds.height()-210.).max(80.)).show(ui, |ui| {
                             Frame::new().fill(tokens.card_fill).inner_margin(16).corner_radius(8).show(ui, |ui| {
@@ -4191,9 +4239,6 @@ fn render_general_tab(
     out_action
 }
 
-// ---------------------------------------------------------------------------
-// TAB 9: Permissions
-// ---------------------------------------------------------------------------
 
 fn render_permissions_tab(
     ui: &mut Ui,
@@ -4500,9 +4545,6 @@ fn render_permissions_tab(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Dialogs & Toasts
-// ---------------------------------------------------------------------------
 
 fn render_integration_dialog(
     ui: &mut Ui,
@@ -5397,7 +5439,7 @@ mod tests {
     }
 
     #[test]
-    fn only_vlc_uses_playback_preferences_when_switching_themes() {
+    fn settings_search_shortcut_and_header_when_switching_themes() {
         let ctx = egui::Context::default();
         let icons = IconRegistry::new();
         let mut state = ShellState::new();
@@ -5407,7 +5449,10 @@ mod tests {
             state.settings.skin_id = skin.into();
             let tokens = ShellTokens::from_skin_id(skin);
             let renderer = ShellRenderer::new(&tokens, &icons);
+            ctx.memory_mut(|m| m.surrender_focus(Id::unique("settings_search")));
             let mut out = ctx.run_ui(egui::RawInput {
+                events: vec![egui::Event::Key { key: Key::K, physical_key: None, pressed: true,
+                    repeat: false, modifiers: egui::Modifiers::CTRL }],
                 screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1280., 930.))),
                 ..Default::default()
             }, |ui| {
@@ -5417,7 +5462,9 @@ mod tests {
             let has = |label: &str| out.shapes.iter().any(|s| {
                 matches!(&s.shape, Shape::Text(t) if t.galley.text() == label)
             });
-            assert_eq!(has("Playback Preferences"), skin == "vlc", "{skin}");
+            assert!(!has("Playback Preferences"), "{skin}");
+            assert!(ctx.memory(|m| m.has_focus(Id::unique("settings_search"))), "{skin}");
+            if skin == "vlc" { assert!(has("Back"), "{skin}"); }
             if skin != "vlc" {
                 assert!(has("Settings") && has("Reset playback"), "{skin}");
             }
@@ -5596,7 +5643,6 @@ mod tests {
                 out.textures_delta.clear();
                 let center = out.shapes.iter().find_map(|s| match &s.shape {
                     egui::Shape::Text(t) if t.galley.text() == label => {
-                        // Wrapped links share a line origin. Click only the visible glyphs.
                         Some(t.galley.rows[0].rect_without_leading_space().center() + t.pos.to_vec2())
                     }
                     _ => None,

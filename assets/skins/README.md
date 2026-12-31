@@ -4,7 +4,7 @@
 
 In the directory containing Valor's `config.toml`, create one of these files.
 
-- `skin-overrides/default/global.json` for Default or Custom (`amber-dark`)
+- `skin-overrides/default/global.json` for Default (`amber-dark`)
 - `skin-overrides/vlc/global.json` for VLC Classic
 - `skin-overrides/tissuepaper/global.json` for Tissuepaper (black and mint library with VLC Classic playback)
 - `skin-overrides/netflix/global.json` for Netflix
@@ -28,8 +28,9 @@ Edit `default/global.json` for Default (also called `amber-dark`),
 `netflix/global.json` for Netflix,
 `youtube/global.json` for YouTube Player, `cinema/global.json` for Cinema,
 or `oled-black/global.json` for OLED Black. All inherit `base/global.json`.
-Rebuild Valor after editing. Existing JSON manifests and imported bundles
-still supply their own colors, icons and player options.
+Rebuild Valor after editing. Imported manifests can supply colors and player
+options. Icon paths are metadata in 1.3.1. See the [creator guide](https://github.com/harsheye/valor/blob/v1.3.1/docs/skin-studio.md)
+for an agent prompt and instructions for including artwork.
 
 For example, to change video spacing and use the same spacing for square
 tiles, merge these keys into the selected sheet, keeping its other tokens.
@@ -136,7 +137,7 @@ my-theme.valorskin (ZIP archive)
 
 1. Export the closest built-in theme via **Settings → Appearance → Export theme**.
 2. Unzip the `.valorskin` file, edit `skin.json` (colors/metadata) and `global.json` (spacing/radii/typography).
-3. Test layout changes live by copying `global.json` into `skin-overrides/<id>/global.json` and refocusing Valor.
+3. Test layout changes with a built-in skin by copying `global.json` into its override folder above and refocusing Valor. Back up existing overrides first. Importing a custom bundle does not activate its layout sheet.
 4. Re-zip with `skin.json` at the archive root (no outer wrapper folder), rename to `.valorskin`, and test loading it via **Settings → Appearance → Import theme**.
 
 ### Security & contribution rules

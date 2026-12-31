@@ -29,8 +29,6 @@ pub(super) fn browser_target(value: &str) -> bool {
         && validate(value).is_ok()
 }
 
-/// Normalize a single pasted link: reject control chars and whitespace in the authority,
-/// and percent-encode literal spaces only inside the query string of an HTTP(S) URL.
 fn normalize_single_http(value: &str) -> Result {
     if value.is_empty() || value.len() > 16384 || value.chars().any(char::is_control) {
         return Err("VAL-118");
@@ -45,7 +43,6 @@ fn normalize_single_http(value: &str) -> Result {
     {
         return Err("VAL-118");
     }
-    // Reject stray whitespace outside the query string so plain text pasted after a URL fails.
     if rest.chars().any(char::is_whitespace) {
         let has_query_space = rest
             .split_once('?')
@@ -71,8 +68,6 @@ fn validate(value: &str) -> Result {
             .then(|| value.to_owned())
             .ok_or("VAL-118");
     }
-    // Let the playback connection identify the media, including extensionless URLs
-    // and signed query strings containing spaces.
     normalize_single_http(value)
 }
 
@@ -109,11 +104,8 @@ pub(super) fn pasted_link(input: &str) -> Result {
 fn stream_target(input: &str) -> Result {
     let value = input.trim();
     if value.is_empty() { return Err("VAL-120"); }
-    // Preserve single URLs whose query string contains unencoded spaces (e.g. R2 signed links).
     let links = split_links(value);
     if links.len() > 1 {
-        // Validate the transport here. Only the proxy knows whether opaque
-        // download URLs actually contain archives.
         if links.len() > 16 {
             return Err("VAL-118");
         }
@@ -122,7 +114,6 @@ fn stream_target(input: &str) -> Result {
             .collect::<std::result::Result<Vec<_>, _>>()
             .map(|v| v.join("\n"));
     }
-    // Validate the single normalized link (with any query-string spaces encoded as `%20`).
     let single = links.into_iter().next().ok_or("VAL-118")?;
     let (scheme, rest) = single.split_once("://").ok_or("VAL-118")?;
     let scheme = scheme.to_ascii_lowercase();
@@ -139,7 +130,6 @@ fn stream_target(input: &str) -> Result {
     }
     match scheme.as_str() {
         "http" | "https" => validate(&single),
-        // Live endpoints may only allow a single connection. Let the player open it.
         "rtsp" | "rtmp" if !rest.chars().any(char::is_whitespace) => {
             Ok(format!("{scheme}://{rest}"))
         }
@@ -155,7 +145,6 @@ impl StreamBar {
         }
     }
     pub(super) fn with_parts(input: &str, resume: bool, add_part: bool) -> Self {
-        // Use query-aware splitting so editing a signed URL with spaces keeps it intact.
         let mut parts = split_links(input).into_iter();
         let first = parts.next().unwrap_or_default();
         let mut extra: Vec<_> = parts.collect();
@@ -216,8 +205,6 @@ impl StreamBar {
                 }
                 ui.add_space(if roomy && netflix {22.}else{6.});
 
-                // macOS delivers Ctrl+V as a key event. Feed it through the
-                // same paste handling as Cmd+V without duplicating native pastes.
                 let ctrl_paste = ui.input_mut(|i| {
                     i.consume_key(egui::Modifiers::CTRL, Key::V)
                         && !i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))
@@ -228,9 +215,6 @@ impl StreamBar {
                         Err(code) => self.error = Some(code),
                     }
                 }
-                // Primary link slot: clean single-line card (no ugly 5-line raw dump, no floating Done button)
-                // A single-line TextEdit strips line breaks before validation. Route
-                // multi-part pastes through the same fields as the ZIP editor.
                 if (!self.focused && self.extra.is_empty()) || ui.memory(|m| m.has_focus(id.with("url")) || m.focused().is_none()) {
                     let pasted = ui.input_mut(|i| {
                         let index = i.events.iter().position(|event|
@@ -363,7 +347,6 @@ impl StreamBar {
                 }
                 self.raw_edit = raw_edit;
 
-                // A second URL can be an alternate source or another archive part.
                 let zip_parts = valor_player::remote_zip::url_hints_zip(self.input.trim());
                 let row_label = if zip_parts { "Part" } else { "Link" };
                 let mut remove = None;
@@ -690,14 +673,11 @@ mod tests {
 
     #[test]
     fn accepts_signed_r2_zip_url_with_unencoded_space_in_query() {
-        // Reproduce the exact Cloudflare R2 URL shape with a literal space in
-        // `response-content-disposition=attachment%3B filename%3D%22...zip%22`.
         let r2 = "https://example.r2.cloudflarestorage.com/hub/3d65a1bc?X-Amz-Algorithm=AWS4-HMAC-SHA256&response-content-disposition=attachment%3B filename%3D%22Show.S01P03.zip%22&X-Amz-Signature=abc123";
         let normalized = pasted_link(r2).expect("signed R2 ZIP URL should be accepted");
         assert!(normalized.contains("attachment%3B%20filename%3D"));
         assert!(!normalized.contains(' '));
         assert!(valor_player::remote_zip::url_hints_zip(&normalized));
-        // Random trailing text without a query string must still be rejected.
         assert!(pasted_link("https://example.com hello world").is_err());
     }
 }

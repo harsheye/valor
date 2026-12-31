@@ -52,7 +52,6 @@ impl ValorShellApp {
         title(source, tmdb_name).or_else(|| title(source, cached))
     }
 
-    // Keep direct links out of filesystem scans, sharing and local episode queues.
     pub(super) fn rebuild_network_tiles(&mut self) {
         let mut built = Vec::new();
         for session in &self.sessions {
@@ -68,9 +67,6 @@ impl ValorShellApp {
             }
             let now_unix = chrono::Utc::now().timestamp();
             let reusable = valor_core::network_history::reusable(fp);
-            // Include unexpired temporary links (persisted in live_temp_links_v1
-            // and auto-pruned once expires_at_unix passes) so they appear as normal
-            // tiles in Home, Movies, and Shows until expiry.
             let live_url = if reusable {
                 Some(fp.as_str())
             } else if let Some((url, exp)) = self.state.live_temp_links.get(fp) {
@@ -185,7 +181,6 @@ fn preserves_resolved_title_for_temporary_stream_key() {
     );
 }
 
-/// Match the entire release title while allowing filename separators and TMDB punctuation.
 pub(super) fn title_pattern(title: &str) -> Option<regex::Regex> {
     let words: Vec<_> = title
         .split(|c: char| !c.is_alphanumeric())
@@ -284,7 +279,6 @@ fn remote_match_requires_unique_full_title_and_year() {
     assert!(title_pattern("...").is_none());
 }
 
-// ZIP inspection uses the entry name as the lookup path before a stream exists.
 pub(super) fn is_remote(item: &valor_core::models::MediaItem) -> bool {
     valor_core::network_history::is_network(&item.file_path)
         || item.fingerprint.starts_with("zip-")

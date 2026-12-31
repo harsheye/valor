@@ -24,7 +24,6 @@ fn candidates(state: &ShellState, items: &[MediaItem], files: bool) -> Vec<(Stri
         if files {
             paths.insert(file.to_owned());
         } else if let Some(parent) = file.parent() {
-            // Stop at the indexed root. Never offer unrelated parent directories.
             let root = state
                 .root_folders
                 .iter()

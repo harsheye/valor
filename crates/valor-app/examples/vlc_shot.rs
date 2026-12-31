@@ -17,7 +17,8 @@ struct ShotApp {
 
 impl eframe::App for ShotApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        valor_ui::icons::Icon::set_theme(ui.ctx(), "vlc");
+        let skin = if self.mode.starts_with("paper-") { "tissuepaper" } else { "vlc" };
+        valor_ui::icons::Icon::set_theme(ui.ctx(), skin);
         self.frames += 1;
         valor_ui::skins::vlc::fonts::install_vlc_fonts(ui.ctx());
 
@@ -37,7 +38,7 @@ impl eframe::App for ShotApp {
                 "shortcuts"|"context"=>valor_ui::skins::vlc::gallery::render_panel_sample(ui,&self.mode),
                 "quit"=>{valor_ui::playback_dialog::vlc_confirm_quit(ui.ctx(),valor_ui::skins::vlc::tokens::VlcThemeTokens::DARK,384.);}
                 m if matches!(m,"customize" | "queue" | "bookmarks" | "chapters") || m.starts_with("tracks-") || m.starts_with("quick-") => valor_ui::skins::vlc::gallery::render_panel_sample(ui, &self.mode),
-                "mini"|"mini-hover"|"mini-ended"|"mini-queue"|"mini-queue-hover"|"mini-remote"|"player"|"player-customize"|"player-remote"|"player-fs"|"about"=>{
+                "paper-player"|"mini"|"mini-hover"|"mini-ended"|"mini-queue"|"mini-queue-hover"|"mini-remote"|"player"|"player-customize"|"player-remote"|"player-fs"|"about"=>{
                     let id=egui::Id::unique("player_sample_art");
                     let tex=ui.data(|d|d.get_temp::<egui::TextureHandle>(id)).unwrap_or_else(||{
                         let art=image::load_from_memory(include_bytes!("../../valor-ui/assets/vlc/images/6b15ac5ab68a43557d24836ab39407fb95bc14ea.png")).unwrap().into_rgba8();
@@ -45,7 +46,29 @@ impl eframe::App for ShotApp {
                         ui.data_mut(|d|d.insert_temp(id,tex.clone()));
                         tex
                     });
-                    if self.mode.starts_with("mini"){
+                    if self.mode == "paper-player" {
+                        let snapshot = valor_player::PlayerSnapshot {
+                            token: 1,
+                            path: Some("Moon.mp4".into()),
+                            title: Some("Moon".into()),
+                            state: valor_player::PlaybackState::Paused,
+                            volume: 75.,
+                            speed: 1.,
+                            duration_secs: 5400.,
+                            position_secs: 1230.,
+                            ..Default::default()
+                        };
+                        let mut player = valor_ui::player_ui::PlayerUiState::default();
+                        player.player_skin = skin.into();
+                        let tokens = valor_ui::shell_tokens::ShellTokens::from_skin_id(skin);
+                        let shape = egui::Shape::image(tex.id(),ui.max_rect(),
+                            egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1.,1.)),egui::Color32::WHITE);
+                        let mut send = |_| {};
+                        let mut controller = valor_ui::player_controller::PlayerController::new(
+                            &snapshot,&tokens,Some(shape),&mut player,None,&mut send);
+                        valor_ui::skins::SkinHost::render(ui,skin,&mut controller);
+                        assert_eq!(player.mounted_skin_id,skin);
+                    } else if self.mode.starts_with("mini"){
                         use valor_ui::skins::vlc::{tokens,mini};
                         let tk=tokens::VlcPalette::resolve(ui.ctx(),"dark",tokens::raw::DARK_ACCENT_MAIN).tokens;
                         let card=ui.max_rect();
@@ -122,8 +145,33 @@ impl eframe::App for ShotApp {
                 "gallery" => render_gallery(ui, &mut self.gallery),
                 _ => {
                     use valor_ui::{shell::ShellRenderer,shell_state::{ShellState,NavItem},shell_tokens::ShellTokens,icons::IconRegistry,texture_cache::LruTextureCache};
-                    let mut state=ShellState::new();state.settings.skin_id="vlc".into();state.selected_nav=NavItem::Home;state.settings_reduce_motion=true;
+                    let mut state=ShellState::new();state.settings.skin_id=skin.into();state.selected_nav=NavItem::Home;state.settings_reduce_motion=true;
                     match self.mode.as_str() {
+                        "paper-home" => {}
+                        "paper-history" => state.selected_nav=NavItem::History,
+                        "paper-network" => state.selected_nav=NavItem::Servers,
+                        "paper-settings" => {state.open_settings(); state.settings_section=0;}
+                        "paper-downloads" => {
+                            state.selected_nav = NavItem::Library;
+                            state.add_folder("/Downloads".into());
+                            state.selected_folder = Some("/Downloads".into());
+                        }
+                        "paper-series" => {
+                            state.selected_nav = NavItem::Library;
+                            state.library_tab_user_picked = true;
+                            state.library_tab = LibraryTab::Series;
+                        }
+                        "paper-videos" | "paper-movies" => {
+                            state.selected_nav=NavItem::Library;
+                            state.library_tab_user_picked=true;
+                            state.library_tab=if self.mode=="paper-videos" {LibraryTab::Videos} else {LibraryTab::Movies};
+                        }
+                        #[cfg(debug_assertions)]
+                        "paper-music" => {
+                            state.selected_nav=NavItem::Music;
+                            ShellRenderer::new(&ShellTokens::from_skin_id(skin),&IconRegistry::new()).show_with_music(ui,&mut state,0,0,&[],&[],&[],&Default::default(),&mut LruTextureCache::new(),None,|ui,s|valor_app::shell_app::render_vlc_music_sample(ui,s,&[]));
+                            return;
+                        }
                         "sources" | "server" | "sync" | "quality" => {
                             state.selected_nav = NavItem::Servers;
                             state.network_active_section = match self.mode.as_str() { "server"=>1, "quality"=>2, "sync"=>3, _=>0 };
@@ -170,7 +218,15 @@ impl eframe::App for ShotApp {
 
 
                     let mut clip=sample_item("c","Clip","c","/Movies/clip.mp4");clip.duration=25.;
-                    let items=[clip,sample_item("m","Moon","m","/Movies/Moon.2009.mp4")];
+                    if self.mode=="paper-downloads" {clip.file_path="/Downloads/clip.mp4".into();}
+                    let mut items=vec![clip,sample_item("m","Moon","m","/Movies/Moon.2009.mp4")];
+                    if self.mode=="paper-series" {
+                        let mut episode=sample_item("s","River","s","/Shows/River.S01E01.mp4");
+                        episode.series_id=Some("River".into());
+                        episode.season_number=Some(1);
+                        episode.episode_number=Some(1);
+                        items.push(episode);
+                    }
                     if matches!(self.mode.as_str(),"playlists-shell"|"videos-shell"){
                         state.selected_nav=NavItem::Library;state.library_tab_user_picked=true;
                         state.library_tab=if self.mode=="playlists-shell"{LibraryTab::Playlists}else{LibraryTab::Videos};
@@ -183,7 +239,7 @@ impl eframe::App for ShotApp {
                         ShellRenderer::new(&ShellTokens::from_skin_id("vlc"),&IconRegistry::new()).show_with_music(ui,&mut state,0,0,&tracks,&[],&[],&Default::default(),&mut LruTextureCache::new(),None,|ui,s|valor_app::shell_app::render_vlc_music_sample(ui,s,&tracks));
                         return;
                     }
-                    ShellRenderer::new(&ShellTokens::from_skin_id("vlc"),&IconRegistry::new()).show_with_data(ui,&mut state,items.len(),0,&items,&[],&[],&Default::default(),&mut LruTextureCache::new());
+                    ShellRenderer::new(&ShellTokens::from_skin_id(skin),&IconRegistry::new()).show_with_data(ui,&mut state,items.len(),0,&items,&[],&[],&Default::default(),&mut LruTextureCache::new());
                 }
             });
 

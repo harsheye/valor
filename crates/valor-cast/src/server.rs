@@ -27,8 +27,6 @@ pub struct ServerSharedState {
     pub media_path: Option<PathBuf>,
     pub hls_dir: Option<PathBuf>,
     pub subtitle_source: Option<SubtitleServeSpec>,
-    /// Live transcode session (throttle frontier + segment-ready condvar).
-    /// Set when an HLS encode is running; cleared on stop/disconnect.
     pub hls_session: Option<Arc<crate::transcode::HlsTranscodeSession>>,
 }
 
@@ -83,7 +81,6 @@ fn handle_client(mut stream: TcpStream, state: Arc<RwLock<ServerSharedState>>) {
     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_nodelay(true);
     let mut buf = [0u8; 8192];
-    // Receivers can split the request line and range headers across TCP writes.
     let mut n = 0usize;
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -113,7 +110,6 @@ fn handle_client(mut stream: TcpStream, state: Arc<RwLock<ServerSharedState>>) {
         write_simple(&mut stream, "405 Method Not Allowed", "text/plain", b"Method not allowed");
         return;
     }
-    // Take the resource handles and check the session in the same lock scope.
     let access = {
         let current = state.read();
         let token = match path_only.strip_prefix("/hls/") {
@@ -158,10 +154,6 @@ fn handle_client(mut stream: TcpStream, state: Arc<RwLock<ServerSharedState>>) {
         }
         if let Some(dir) = hls_dir {
             let target = dir.join(file_part);
-            // Cold transcode: first segment can lag well past 6s. Wait on the
-            // session's segment-ready condvar (notified by the progress
-            // reader) with a coarse filesystem re-check fallback — replaces
-            // the old 80ms busy-poll that tied up a thread per request.
             let deadline = Instant::now() + Duration::from_secs(15);
             while !target.is_file() && Instant::now() < deadline {
                 match &hls_session {
@@ -258,9 +250,6 @@ fn serve_file_range(stream: &mut TcpStream, path: &Path, head_only: bool, range_
     };
 
     let len = if total == 0 { 0 } else { end.saturating_sub(start) + 1 };
-    // HLS segments are immutable once written (seg_NNNNN.* names); long-lived
-    // caching is safe and saves re-downloads on replay/seek-back. Direct-play
-    // files (/file) never match the seg_ name, so they stay uncached.
     let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let is_hls_segment = fname.contains("seg_");
     let cache_hdr = if is_hls_segment {
@@ -335,8 +324,6 @@ fn subtitle_body(raw: String, target_fmt: &str) -> String {
 }
 
 fn load_subtitle_payload(spec: &SubtitleServeSpec, target_fmt: &str) -> Option<String> {
-    // Cache embedded extraction: previously EVERY /subtitle hit spawned
-    // ffmpeg and re-extracted the whole track. Key = path + track + fmt.
     match spec {
         SubtitleServeSpec::Embedded { media_path, track_idx } => {
             type SubtitleCache = HashMap<(PathBuf, usize, bool), Arc<String>>;
@@ -423,8 +410,6 @@ fn write_bytes_with_cache_gz(
     no_cache: bool,
     accept_gzip: bool,
 ) {
-    // Playlists advance as encoding proceeds: short public cache.
-    // Live playlists must not be cached.
     let cache = if mime.contains("mpegurl") {
         "Cache-Control: public, max-age=4\r\n"
     } else if no_cache {

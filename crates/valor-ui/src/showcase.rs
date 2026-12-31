@@ -47,7 +47,6 @@ pub fn ambient(ui: &Ui, tex: Option<&TextureHandle>, home: bool) {
             let u = x as f32 / 24.;
             let v = y as f32 / 16.;
             let glow = if home {
-                // Rich top ambient glow that settles smoothly into deep obsidian below (no muddy slab).
                 0.40 * (1. - v).powi(3)
             } else {
                 (0.58 - 0.16 * (u * std::f32::consts::PI).sin()) * (1. - v * v * 0.85)
@@ -89,10 +88,14 @@ pub fn feature(
     preview: Option<&mut dyn crate::hero_preview::HeroPreviewSource>,
 ) -> bool {
     let tex = art(ui, state, cache, &item.fingerprint, key, !home);
-    ambient(ui, tex.as_ref(), home);
+    let paper = state.settings.skin_id == "tissuepaper";
+    if !paper { ambient(ui, tex.as_ref(), home); }
     let info = crate::title_art::info(state, &item.fingerprint, key);
     let available = ui.available_width();
-    let r = if home {
+    let r = if paper && home {
+        let height = (ui.available_height().min(ui.ctx().content_rect().height()) * 0.52).min(available * 0.49);
+        ui.allocate_exact_size(vec2(available, height), Sense::hover()).0
+    } else if home {
         crate::hero_preview::billboard(ui, available)
     } else {
         ui.add_space(14.);
@@ -200,7 +203,7 @@ pub fn feature(
         text.galley(pos2(x, y + 12.), g, Color32::WHITE);
     };
     if let Some(i) = info {
-        line(i.overview.clone(), 16., if home { 3 } else { 5 });
+        if !paper { line(i.overview.clone(), 16., if home { 3 } else { 5 }); }
         if !home && !i.directors.is_empty() {
             line(format!("Directed by {}", i.directors.join(", ")), 14., 1);
         }
@@ -461,7 +464,6 @@ pub fn resume(
         let mut current = item.clone();
         current.duration = duration;
         tile(ui, state, Entry::new(&current, key, title, start), r, response);
-        // The preview owns the artwork, badge, clicks and progress until it closes.
         if ui.ctx().data(|d| d.get_temp::<Arc<Tile>>(Id::unique("nf_active"))
             .is_some_and(|active| active.id == response.id)) {
             return false;
@@ -536,7 +538,6 @@ fn clip_rows(item: &MediaItem, state: &ShellState) -> Vec<String> {
     if let Some(date) = info.and_then(|m| m.recorded) {
         rows.push(format!("Recorded  {}", date.format("%d %b %Y · %H:%M")));
     } else {
-        // Forwarded videos often have a dated filename but no recording tags.
         let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
         let digits = stem.split(|c: char| !c.is_ascii_digit()).find(|s| s.len() == 8);
         if let Some(date) = digits.and_then(|s| chrono::NaiveDate::parse_from_str(s, "%Y%m%d").ok()) {
@@ -726,12 +727,6 @@ pub fn previews(
     };
     let end = expanded(tile, ui.ctx().content_rect().shrink(6.));
     let over = ui.input(|i| i.pointer.hover_pos().is_some_and(|p| end.contains(p)));
-    // Once the tile has expanded, the expanded panel IS the tile:
-    // staying anywhere inside it (or back over the original tile)
-    // keeps it open. The old logic keyed `want` off `target` — the
-    // tile registered under the *small* rect — so moving into the
-    // expanded area (where no tile registers hover) set target=None
-    // and fired the close animation.
     let within = over || target.as_ref().is_some_and(|next| next.id == tile.id);
     let want = within;
     let now = ui.input(|i| i.time);
@@ -753,7 +748,6 @@ pub fn previews(
     if !want && t <= 0. {
         ui.ctx().data_mut(|d| d.remove::<Arc<Tile>>(active));
         ui.ctx().request_repaint();
-        // Draw the collapsed image for this last frame before the row takes over.
     } else {
         ui.ctx().data_mut(|d| {
             d.insert_temp(active, tile.clone());
@@ -802,8 +796,6 @@ pub fn previews(
     let mut popup = ui.new_child(UiBuilder::new().max_rect(panel).id_salt(("preview_panel",id)));
     if !want { popup.disable(); }
     popup.set_clip_rect(panel);
-    // Swallow clicks on empty preview card surface (and open details for movies/series)
-    // so they never pass through to cards underneath.
     let bg_shield = popup
         .interact(panel, id.with("panel_bg"), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
@@ -859,7 +851,6 @@ pub fn previews(
             return;
         }
     }
-    // Keep the artwork in place as the controls fade in under it.
     let reveal = ((t - 0.48) / 0.52).clamp(0., 1.);
     if reveal <= 0. { return; }
     painter.set_opacity(reveal);
@@ -927,9 +918,6 @@ pub fn previews(
             .iter()
             .any(|m| m.primary_fingerprint == item.fingerprint);
     if (key.is_some() && !episode_card) || movie {
-        // Icon-only affordance: a round button carrying a downward chevron
-        // (⌄) instead of a "More details" pill — it reads as "expand this
-        // tile" without spending horizontal space on a text label.
         let details = Rect::from_center_size(
             pos2(panel.right() - 33., p.y + 17.),
             vec2(34., 34.),

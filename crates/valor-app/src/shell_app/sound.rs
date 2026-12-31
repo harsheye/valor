@@ -51,8 +51,6 @@ pub(super) fn pick_saved_track(
     if candidates.is_empty() {
         return None;
     }
-    // 1. Exact language + title match at the remembered occurrence (distinguishes
-    //    duplicate labels like "English" #1 vs "English" #2).
     if let Some(t) = candidates
         .get(occurrence)
         .filter(|tr| {
@@ -63,7 +61,6 @@ pub(super) fn pick_saved_track(
     {
         return Some(t.id);
     }
-    // 2. Same title within that language.
     if let Some(wt) = wanted_title.as_deref() {
         if let Some(t) = candidates
             .iter()
@@ -72,7 +69,6 @@ pub(super) fn pick_saved_track(
             return Some(t.id);
         }
     }
-    // 3. Same occurrence within that language, else first track of that language.
     candidates
         .get(occurrence)
         .or_else(|| candidates.first())
@@ -296,7 +292,6 @@ impl SoundPreferences {
         }
     }
 
-    // The Settings page can also change these controls outside the player.
     fn apply_output(&mut self, player: &PlayerService, s: &Settings) {
         if self
             .applied
@@ -389,7 +384,6 @@ fn series_track_pref_picks_hindi_audio_and_second_english_subtitle() {
     let dir = tempfile::tempdir().unwrap();
     let db = valor_core::db::Database::open(dir.path().join("test.db")).unwrap();
     let mut mem = SeriesTrackMemory::default();
-    // User selects Hindi audio (id 1) and the 2nd full English subtitle (id 12, occurrence 2 in "eng").
     mem.record_command("Our Sticky Love", &tracks, &PlayerCommand::SelectTrack { token: 1, kind: "audio".into(), id: 1 }, &db);
     mem.record_command("Our Sticky Love", &tracks, &PlayerCommand::SelectTrack { token: 1, kind: "sub".into(), id: 12 }, &db);
 

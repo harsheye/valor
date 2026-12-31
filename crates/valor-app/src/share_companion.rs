@@ -1,4 +1,3 @@
-// Never accept a player path or a signed URL from a controller.
 use super::*;
 use valor_player::{PlaybackState, PlayerCommand, PlayerSnapshot};
 
@@ -115,7 +114,6 @@ impl ValorShareManager {
                     | PlaybackState::Buffering
             )
         });
-        // Re-resolve only when playback or the catalog changes.
         let fp = if let Some(path) = active_path {
             if let Some((_, _, id)) = s
                 .bridge

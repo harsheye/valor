@@ -9,7 +9,10 @@ pub struct Icon;
 
 impl Icon {
     pub fn set_theme(ctx:&Context, skin:&str){
-        ctx.data_mut(|d|d.insert_temp(egui::Id::unique("valor_icon_theme"),skin.eq_ignore_ascii_case("vlc")));
+        ctx.data_mut(|d| {
+            d.insert_temp(egui::Id::unique("valor_icon_theme"), skin.eq_ignore_ascii_case("vlc"));
+            d.insert_temp(egui::Id::unique("netflix_menus"), skin.eq_ignore_ascii_case("netflix"));
+        });
     }
 
     pub fn is_vlc(ctx: &Context) -> bool {
@@ -283,8 +286,6 @@ fn render_svg_to_image(svg: &str, width: u32, height: u32) -> Result<ColorImage,
     let opt = usvg::Options::default();
     let tree = usvg::Tree::from_str(&normalized_svg, &opt).map_err(|e| e.to_string())?;
 
-    // Average full pixel coverage before uploading. GPU bilinear filtering
-    // samples only four texels, missing thin strokes during minification.
     const SS: u32 = 4;
     let w = width.checked_mul(SS).ok_or("icon too wide")?;
     let h = height.checked_mul(SS).ok_or("icon too tall")?;
@@ -298,7 +299,6 @@ fn render_svg_to_image(svg: &str, width: u32, height: u32) -> Result<ColorImage,
 
     resvg::render(&tree, transform, &mut pixmap.as_mut());
 
-    // tiny-skia already premultiplies RGB by alpha. Filter in that space.
     let mut pixels = Vec::with_capacity(width as usize * height as usize);
     let stride = w as usize * 4;
     let samples = (SS * SS) as u16;
@@ -645,7 +645,6 @@ mod tests {
     }
 }
 
-// Embed the supplied monochrome icons so installations need no asset directory.
 macro_rules! icon_assets {
     ($($name:literal),* $(,)?) => {
         fn asset(name: &str) -> Option<&'static str> {
@@ -814,7 +813,6 @@ fn supplied(id: &str) -> Option<&'static str> {
     })
 }
 
-// Carets have generous whitespace in their square SVG view boxes.
 fn caret_bounds(rect: Rect, name: &str) -> Rect {
     if name.contains("chevron") || name.starts_with("caret-") || name == "sort" {
         let side = rect.width().max(rect.height()).clamp(18., 32.);
@@ -824,8 +822,6 @@ fn caret_bounds(rect: Rect, name: &str) -> Rect {
     }
 }
 
-// Align the texture to device pixels so fractional placement doesn't
-// filter the antialiased edges a second time.
 fn icon_pixels(ctx: &Context, rect: Rect) -> (Rect, u32) {
     let scale = ctx.pixels_per_point();
     let min = (rect.min * scale).round();
@@ -856,7 +852,6 @@ pub fn paint_asset(painter: &egui::Painter, rect: Rect, name: &'static str, tint
                 .replace("#fff", "white");
             render_svg_to_image(&svg, size, size).ok()?
         } else if matches!(name, "trakt" | "trakt-watched") {
-            // resvg does not parse the supplied OKLCH fill.
             let svg = include_str!("../../../assets/icons/trakt.svg").replace(
                 "oklch(49% .217 289)", if name == "trakt" { "#6035d5" } else { "#000000" });
             render_svg_to_image(&svg, size, size).ok()?
@@ -914,7 +909,6 @@ fn trakt_glyph_renders_as_transparent_tintable_mark() {
         )
         .replace("#fff", "white");
     let img = render_svg_to_image(&svg, 48, 48).unwrap();
-    // Corners must be transparent (no square background rect left behind).
     assert_eq!(img[(0, 0)].a(), 0);
     assert_eq!(img[(47, 47)].a(), 0);
     assert!(img.pixels.iter().any(|p| p.a() > 200));

@@ -1,5 +1,3 @@
-//! Multi-file torrent & magnet-ZIP collection picker, persistence, sidecar
-//! subtitle auto-attachment, and queue integration for `ValorShellApp`.
 
 use super::*;
 use valor_cast::{TorrentCollection, TorrentEntry, TorrentEntryKind, TorrentProgress};
@@ -25,9 +23,7 @@ pub(super) struct TorrentUi {
     live_progress: Option<(TorrentProgress, Vec<u64>)>,
     last_stats_poll: Option<std::time::Instant>,
     stats_rx: Option<mpsc::Receiver<Option<TorrentStats>>>,
-    /// Pending resume `(fingerprint, position_secs)` when reopening a saved torrent item.
     pub(super) pending_resume: Option<(String, f64)>,
-    /// Sidecar subtitle URLs queued to attach via `sub-add` once `active_media_url` starts playing.
     pending_subs: Option<(String, Vec<String>)>,
     notice: Option<(String, std::time::Instant)>,
 }
@@ -137,7 +133,6 @@ impl ValorShellApp {
             .filter(|r| r.server_kind == "network-torrent")
             .cloned()
             .map(|mut r| {
-                // Keep a stable placeholder route on disk (ephemeral loopback port changes on restart).
                 let file_id = r
                     .fingerprint
                     .rsplit('-')
@@ -225,7 +220,6 @@ impl ValorShellApp {
                 .filter(|p| !p.completed)
                 .map_or(0., |p| p.position_secs)
         };
-        // Fast path: torrent is already loaded in the live engine.
         if let Some(col) = self
             .torrent_ui
             .collection
@@ -236,7 +230,6 @@ impl ValorShellApp {
             self.start_torrent_entry(&col, file_id, seconds);
             return true;
         }
-        // Slow path: re-resolve saved magnet/.torrent source in the background and auto-resume.
         if let Some(saved_src) = self.torrent_ui.saved_sources.get(&fp).cloned() {
             self.open_torrent_source(&saved_src);
             self.torrent_ui.remember = self.state.saved_torrent_links.contains_key(&fp);
@@ -248,7 +241,6 @@ impl ValorShellApp {
         true
     }
 
-    // ItemChanged also fires for queue advances and retries that bypass the picker.
     pub(super) fn focus_torrent_item(&mut self, path: &std::path::Path) {
         self.torrent_ui.pending_subs = None;
         let Some(url) = path.to_str() else { return };
@@ -312,7 +304,6 @@ impl ValorShellApp {
     }
 
     pub(super) fn poll_torrent_ui(&mut self, ctx: &egui::Context) {
-        // 1) Drain torrent resolve completion.
         if let Some(rx) = self.torrent_ui.pending.take() {
             match rx.try_recv() {
                 Err(mpsc::TryRecvError::Empty) => {
@@ -349,7 +340,6 @@ impl ValorShellApp {
                         self.start_torrent_entry(&col, only_id, 0.0);
                     } else if playable.is_empty() && col.archives.len() == 1
                         && col.archives[0].kind == TorrentEntryKind::ZipArchive {
-                        // Single nested ZIP inside torrent: open straight through remote_zip!
                         let zip_url = col.archives[0].stream_url.clone();
                         let fid = col.archives[0].file_id;
                         let hash = col.info_hash.clone();
@@ -386,7 +376,6 @@ impl ValorShellApp {
             }
         }
 
-        // 2) Auto-attach matched sidecar subtitles once mpv begins playing the torrent file.
         if let Some((expected_url, subs)) = self.torrent_ui.pending_subs.clone() {
             let snap = self.player.snapshot().read().clone();
             let matches_active = snap
@@ -406,7 +395,6 @@ impl ValorShellApp {
             }
         }
 
-        // 3) Poll live per-file progress while picker modal is open.
         if let Some(rx) = self.torrent_ui.stats_rx.take() {
             match rx.try_recv() {
                 Err(mpsc::TryRecvError::Empty) => self.torrent_ui.stats_rx = Some(rx),
@@ -562,7 +550,6 @@ impl ValorShellApp {
                 egui::ScrollArea::vertical()
                     .max_height(ctx.viewport_rect().height() * 0.52)
                     .show(ui, |ui| {
-                        // Nested ZIP archives ("Magnet ZIPs") section
                         let matching_zips: Vec<&TorrentEntry> = col
                             .archives
                             .iter()
@@ -628,7 +615,6 @@ impl ValorShellApp {
                             ui.add_space(8.);
                         }
 
-                        // Playable media items
                         let matching_media: Vec<&TorrentEntry> = playable_all
                             .iter()
                             .copied()

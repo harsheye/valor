@@ -1,5 +1,3 @@
-//! One opt-in share of the current direct file. Never forward client headers,
-//! upstream redirects, credentials or provider errors to the receiving device.
 use super::{get, header, media_agent, media_type};
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
@@ -232,8 +230,6 @@ fn serve(mut stream: TcpStream, path: &str, file: &File, stop: &AtomicBool) -> i
     Ok(())
 }
 
-/// A stable alias for a configured file rule. This is only a locator. The
-/// server must still check the rule and authorize the file on each request.
 pub fn watch_path(rule_id: &str, cinema: bool) -> String {
     let digest = blake3::hash(rule_id.as_bytes()).to_hex();
     let style = if cinema { 'v' } else { 'o' };
@@ -242,7 +238,6 @@ pub fn watch_path(rule_id: &str, cinema: bool) -> String {
 
 impl Link {
     pub fn watch_url(&self, cinema: bool) -> String {
-        // Temporary shares rely on the full random capability for access.
         let style = if cinema { 'v' } else { 'o' };
         self.url.replace("/media/", &format!("/watch/{style}"))
     }
@@ -250,8 +245,6 @@ impl Link {
 
 pub const EMBED_PATH: &str = "/watch/embed";
 
-/// Only the static player is public. Its video requests go through the
-/// normal share authorization and range handling on this same listener.
 pub fn serve_embed(stream: &mut TcpStream, head: bool) -> io::Result<()> {
     let player = include_bytes!("../../assets/watch.html.gz");
     write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: frame-ancestors 'self'\r\nConnection: close\r\n\r\n", player.len())?;
@@ -261,7 +254,6 @@ pub fn serve_embed(stream: &mut TcpStream, head: bool) -> io::Result<()> {
     Ok(())
 }
 
-/// Resolve both resources against the address the viewer actually used.
 pub fn serve_watch(
     stream: &mut TcpStream,
     path: &str,
@@ -270,7 +262,6 @@ pub fn serve_watch(
     head: bool,
 ) -> io::Result<()> {
     let source = if protected {
-        // Browser authentication stays on the local origin.
         let src = url::Url::parse(&format!("http://localhost{path}")).map_err(io::Error::other)?;
         format!(r#"<video controls playsinline src="{}"></video>"#, src.path())
     } else {

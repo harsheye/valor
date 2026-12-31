@@ -73,7 +73,6 @@ pub fn interact(
     handled
 }
 
-/// Native file drags are delivered as raw input, separate from egui's internal payloads.
 pub fn external_drop(ui: &Ui, folder: Option<&Path>, action: &mut ShellAction) {
     let paths: Vec<_> = ui.ctx().input_mut(|i| {
         i.raw

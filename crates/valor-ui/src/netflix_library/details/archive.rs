@@ -1,6 +1,5 @@
 use super::*;
 
-/// Keep inspected entries out of the library until the player opens a real stream.
 pub struct Archive {
     selection: Option<Selection>,
     pub(super) entries: Vec<(usize, MediaItem)>,
@@ -77,8 +76,6 @@ impl Archive {
         )
     }
 
-    // A freshly inspected file may not be in the library when its TMDB
-    // match arrives. Resolve history again without changing its playback path.
     fn refresh_history(&mut self, state: &ShellState, positions: &Positions) {
         if self.history_revision == Some(state.data_revision) {
             return;

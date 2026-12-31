@@ -1,6 +1,3 @@
-//! A single nonblocking fanout loop handles all subscribed peers. It
-//! transmits no media names, credentials or library data. Clients retrieve
-//! the encrypted delta using the ordinary, authorized catalog request.
 use super::*;
 use std::{sync::mpsc, time::Instant};
 
@@ -53,7 +50,6 @@ pub(super) fn start(snapshot: Arc<RwLock<ValorShareSnapshot>>, stop: Arc<AtomicB
                     .get(&p.token)
                     .is_some_and(|s| s.expires_at > unix)
             });
-        // A connected catalog subscriber may be idle between stream requests.
         {
             let mut clients = snap.recent_clients.lock();
             for peer in &peers {
@@ -139,8 +135,6 @@ pub(crate) struct Feed {
 }
 
 impl Feed {
-    // Subscribe only to native LAN origins. Proxies, TLS and older
-    // versions continue to use the existing timed catalog checks.
     pub fn connect(base: &str, token: &str, revision: &str, viewer: &str) -> Option<Self> {
         let addr: SocketAddr = base
             .trim_end_matches('/')

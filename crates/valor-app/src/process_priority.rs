@@ -5,7 +5,6 @@ pub(super) fn apply(settings: &Settings) {
     if settings.skin_id != "vlc" || !(1..=19).contains(&nice) {
         return;
     }
-    // A zero PID selects this process. Never raise an inherited low priority.
     let target = i32::from(nice);
     if unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) } >= target {
         return;
@@ -19,7 +18,6 @@ pub(super) fn apply(settings: &Settings) {
 
 #[test]
 fn vlc_process_priority_startup() {
-    // Run alone so a successful change cannot affect other tests.
     const CHILD: &str = "VALOR_PRIORITY_TEST_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let status = std::process::Command::new(std::env::current_exe().unwrap())

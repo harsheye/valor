@@ -86,7 +86,6 @@ impl CastManager {
         let devs_w = Arc::clone(&devices);
         let enc_w = encoders.clone();
 
-        // Discovery and CPU-only casts can proceed during driver probing.
         let _ = std::thread::Builder::new().name("valor-encoder-probe".into())
             .spawn(move || { enc_w.get_or_init(probe_available_encoders); });
         std::thread::Builder::new()
@@ -121,7 +120,6 @@ impl CastManager {
                     } else {
                         rx.recv_timeout(next_tick.saturating_duration_since(Instant::now()))
                     };
-                    // Delay the inbound listener until casting is explicitly used.
                     if rt._server.is_none() && matches!(&message, Ok(WorkerCmd::Rescan(_) | WorkerCmd::StartCast { .. })) {
                         match LocalVideoServer::start() {
                             Ok(server) => {
@@ -293,10 +291,6 @@ struct CastRuntime {
     snapshot: Arc<RwLock<CastSnapshot>>,
     devices: Arc<RwLock<Vec<CastDevice>>>,
     hls: Option<Arc<HlsTranscodeSession>>,
-    /// Previous encode kept for seek/replay reuse (cast cache): if the new
-    /// start is inside the old session's encoded frontier, resume checking
-    /// is skipped and a fresh session is only launched when needed. The old
-    /// Arc is dropped (child killed, dir removed) when replaced.
     hls_prev: Option<Arc<HlsTranscodeSession>>,
     chromecast: Option<ChromecastClient>,
     active_device: Option<CastDevice>,
@@ -610,8 +604,6 @@ impl CastRuntime {
             &self.active_prefs,
             &caps,
         );
-        // Loopback proxy streams (/valor-torrent/, /valor-zip/) cannot be opened as
-        // local files or reached directly by a TV, so always transcode/relay via HLS.
         let path_str = probe.path.to_string_lossy();
         if path_str.starts_with("http://127.0.0.1:")
             && (path_str.contains("/valor-torrent/") || path_str.contains("/valor-zip/"))
@@ -646,10 +638,6 @@ impl CastRuntime {
             format!("http://{lan_ip}:{}/subtitle?gen={session_id}&fmt={fmt}", self.server_port)
         });
 
-        // NOTE: self.hls is NOT cleared up-front any more — the HLS branch
-        // below first checks whether the live session already covers the
-        // seek target (reuse without an ffmpeg restart). DirectPlay drops
-        // it inside its arm.
         self.active_offset_secs = 0.0;
 
         let (stream_url, mime) = match plan.mode {
@@ -682,14 +670,7 @@ impl CastRuntime {
                     snap.burned_subtitles = plan.burn_subtitles;
                     snap.notice = Some(format!("Preparing cast ({})…", plan.reason));
                 }
-                // Align to a 2s bucket: the device plays from segment 0,
-                // so reported position = begin + device position, and the
-                // receiver starts at the requested offset within the segment.
                 let begin = (start_secs / 2.0).floor().max(0.0) * 2.0;
-                // Small seek INSIDE already-encoded segments: reuse the live
-                // session (no ffmpeg restart). The device/receiver jumps
-                // within its existing playlist. Only relaunch when the target
-                // is beyond the encoded frontier.
                 let prev_arc = match (&self.hls, &self.hls_prev) {
                     (Some(cur), _) if start_secs >= cur.begin_secs
                         && (cur.is_alive() || cur.progress.lock().finished)
@@ -762,7 +743,6 @@ impl CastRuntime {
                     Ok(hls) => {
                         self.active_offset_secs = begin;
                         let hls_dir = hls.output_dir.clone();
-                        // A superseded CPU job must not keep encoding after a seek.
                         self.hls_prev = self.hls.take().filter(|old| old.progress.lock().finished);
                         self.hls = Some(Arc::clone(&hls));
                         if let Some(ref st) = self.server_state {
@@ -796,7 +776,7 @@ impl CastRuntime {
         {
             let mut snap = self.snapshot.write();
             snap.stage = CastPrepStage::Connecting;
-            snap.stream_url = None; // Keep receiver access tokens out of UI snapshots.
+            snap.stream_url = None;
             snap.route_mode = plan.mode;
             snap.encoder_label = plan.encoder_label.clone();
             snap.duration_secs = probe.duration_secs;
@@ -911,8 +891,6 @@ impl CastRuntime {
 
     fn tick(&mut self) {
         if self.cancelled.load(Ordering::Acquire) {return;}
-        // Feed the throttle: playhead (absolute) vs encoded frontier.
-        // Suspends ffmpeg while >60s ahead; resumes below 30s ahead.
         if let Some(ref hls) = self.hls {
             let pos = self.snapshot.read().position_secs;
             if pos > 0.0 {
@@ -1084,8 +1062,6 @@ fn cache_file_path() -> PathBuf {
         .join("cast_devices.json")
 }
 
-/// Cross-platform app data root (was %LOCALAPPDATA%-only, so on macOS this
-/// fell back to /tmp and lost the device cache every reboot).
 pub fn valor_data_root() -> PathBuf {
     if let Ok(x) = std::env::var("LOCALAPPDATA") {
         return PathBuf::from(x).join("valor").join("Valor");

@@ -1,9 +1,5 @@
 use egui::{Color32, CornerRadius, Rect};
 
-/// Exact color tokens exported from Figma (`design/tokens.css`).
-///
-/// Every named color in `design/screens/*.txt` maps 1:1 to a constant here
-/// (e.g. `Dark/FG/A2` -> `--dark-fg-a2` -> `DARK_FG_A2`).
 pub mod raw {
     use egui::Color32;
 
@@ -11,7 +7,6 @@ pub mod raw {
         Color32::from_rgba_unmultiplied_const(r, g, b, a)
     }
 
-    // Dark theme tokens
     pub const DARK_FG_1: Color32 = rgba(0xEA, 0xEA, 0xEA, 0xFF);
     pub const DARK_FG_2: Color32 = rgba(0xC6, 0xC6, 0xC6, 0xFF);
     pub const DARK_FG_A1: Color32 = rgba(0x96, 0x96, 0x96, 0xFF);
@@ -42,12 +37,10 @@ pub mod raw {
     pub const DARK_DIVIDER_BRIGHT: Color32 = rgba(0x37, 0x37, 0x37, 0xFF);
     pub const DARK_DIVIDER_DIM: Color32 = rgba(0x22, 0x22, 0x22, 0xFF);
 
-    // Shared / standalone tokens
     pub const D37918: Color32 = rgba(0xD3, 0x79, 0x18, 0xFF);
     pub const ACCENT_DIM: Color32 = rgba(0x95, 0x5F, 0x24, 0xFF);
     pub const DRAGGABLE: Color32 = rgba(0x6B, 0x6B, 0x6B, 0xFF);
 
-    // Light theme tokens
     pub const LIGHT_FG_1: Color32 = rgba(0xEA, 0xEA, 0xEA, 0xFF);
     pub const LIGHT_FG_2: Color32 = rgba(0xC6, 0xC6, 0xC6, 0xFF);
     pub const LIGHT_FG_A1: Color32 = rgba(0x3C, 0x3C, 0x3C, 0xFF);
@@ -77,10 +70,8 @@ pub mod raw {
     pub const LIGHT_DIVIDER_BRIGHT: Color32 = rgba(0x9B, 0x9B, 0x9B, 0xFF);
     pub const LIGHT_DIVIDER_DIM: Color32 = rgba(0xAC, 0xAC, 0xAC, 0xFF);
 
-    /// Total number of tokens defined in `design/tokens.css`.
     pub const TOKEN_COUNT: usize = 52;
 
-    /// Look up any exact CSS custom property (`--dark-fg-a2`) or Figma name (`Dark/FG/A2`).
     pub fn by_name(name: &str) -> Option<Color32> {
         let key = name.trim().to_ascii_lowercase().replace(['/', ' '], "-");
         let key = key.trim_start_matches("--");
@@ -142,7 +133,6 @@ pub mod raw {
     }
 }
 
-/// Complete Figma semantic token set for either Dark or Light mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VlcThemeTokens {
     pub is_dark: bool,
@@ -247,8 +237,6 @@ impl VlcThemeTokens {
     }
 }
 
-/// Resolved dark/light palette for the VLC Redesign UI, backed directly by
-/// `design/tokens.css`.
 #[derive(Debug, Clone, Copy)]
 pub struct VlcPalette {
     pub is_dark: bool,
@@ -394,35 +382,23 @@ impl VlcPalette {
     }
 }
 
-/// Geometry + palette for the VLC Classic player skin.
-///
-/// Mirrors VLC's redesign interface rather than a Valor-styled control bar:
-/// a chrome bar docked at the bottom, seek line, transport buttons, volume
-/// slider, and crisp exported vector icons. Everything scales from 1920x1080.
 #[derive(Debug, Clone, Copy)]
 pub struct VlcTokens {
     pub scale: f32,
 
-    /// VLC orange (#D37918) or selected accent.
     pub accent: Color32,
     pub accent_dim: Color32,
-    /// Control bar chrome.
     pub bar_bg: Color32,
     pub bar_border: Color32,
-    /// Buttons.
     pub button_bg: Color32,
     pub button_hover: Color32,
     pub button_active: Color32,
-    /// Text.
     pub text_primary: Color32,
     pub text_secondary: Color32,
     pub text_disabled: Color32,
-    /// Seek line.
     pub track_bg: Color32,
     pub buffered_bg: Color32,
-    /// Volume.
     pub volume_track: Color32,
-    /// Fullscreen button hit sizes etc.
     pub focus_ring: Color32,
 
     pub bar_h: f32,

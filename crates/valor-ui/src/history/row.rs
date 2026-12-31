@@ -7,32 +7,20 @@ pub const BG: Color32 = Color32::from_rgb(0x0D, 0x0D, 0x0F);
 pub const ROW_BG: Color32 = Color32::from_rgb(0x16, 0x16, 0x18);
 pub const CARD: Color32 = Color32::from_rgb(0x14, 0x14, 0x16);
 pub const HOVER: Color32 = Color32::from_rgb(0x24, 0x24, 0x27);
-/// Elevated control surface: #202023
 pub const ELEVATED_SURFACE: Color32 = Color32::from_rgb(0x20, 0x20, 0x23);
-/// Row border: #27272B
 pub const BORDER: Color32 = Color32::from_rgb(0x27, 0x27, 0x2B);
 pub const TEXT: Color32 = Color32::from_rgb(0xF4, 0xF4, 0xF5);
-/// Metadata text: #B0B0B5 (secondary) / #85858C (muted)
 pub const SECONDARY_TEXT: Color32 = Color32::from_rgb(0xB0, 0xB0, 0xB5);
 pub const MUTED: Color32 = Color32::from_rgb(0x85, 0x85, 0x8C);
 pub const MUTED_DETAIL: Color32 = Color32::from_rgb(0xA8, 0xA8, 0xAD);
-/// Accent / rating / flame: #FF3045
 pub const ACCENT: Color32 = Color32::from_rgb(0xFF, 0x30, 0x45);
-/// Progress fill: #FF3045
 pub const PROGRESS: Color32 = Color32::from_rgb(0xFF, 0x30, 0x45);
-/// Progress track bg: #303033
 pub const TRACK: Color32 = Color32::from_rgb(0x30, 0x30, 0x33);
-/// Resume button base: #A51C30
 pub const RESUME_BG: Color32 = Color32::from_rgb(0xA5, 0x1C, 0x30);
-/// Resume button hover: #C92539
 pub const RESUME_HOVER: Color32 = Color32::from_rgb(0xC9, 0x25, 0x39);
-/// Resume button pressed: #891626
 pub const RESUME_PRESSED: Color32 = Color32::from_rgb(0x89, 0x16, 0x26);
-/// Pill background: #202023
 pub const PILL_BG: Color32 = Color32::from_rgb(0x20, 0x20, 0x23);
-/// Pill border: #27272B
 pub const PILL_BORDER: Color32 = Color32::from_rgb(0x27, 0x27, 0x2B);
-/// Dark neutral placeholder for missing artwork
 pub const THUMB_PLACEHOLDER: Color32 = Color32::from_rgb(0x1C, 0x1C, 0x1F);
 pub const SUCCESS: Color32 = Color32::from_rgb(0x6F, 0xCF, 0x97);
 
@@ -50,8 +38,6 @@ fn r(v: f32) -> CornerRadius {
     CornerRadius::same(v.round() as u8)
 }
 
-/// Attach a hover tooltip to an already-painted text rect (egui 0.37
-/// `Painter::text` returns a `Rect`, which has no `on_hover_text`).
 fn hover_text(ui: &Ui, rect: Rect, text: impl Into<String>) {
     let resp = ui.interact(
         rect,
@@ -122,13 +108,10 @@ fn ellipsize(ui: &Ui, text: &str, font: FontId, max_w: f32) -> String {
     best
 }
 
-/// Confirmation colour: real playback progress (paused / duration), never
-/// accumulated watch time.
 fn is_completed(item: &HistoryItem) -> bool {
     item.marked_done || item.progress >= 0.90
 }
 
-/// Prefer the title artwork, falling back to the local frame.
 pub(super) fn history_texture(
     ui: &Ui,
     textures: &mut LruTextureCache,
@@ -182,11 +165,7 @@ fn paint_thumb(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Icon glyphs (hand-drawn, sized to the reference)
-// ---------------------------------------------------------------------------
 
-/// Consistent Lucide-style stroke weight (egui 0.37 Stroke is width+color).
 fn draw_play(painter: &egui::Painter, rect: Rect, color: Color32) {
     let s = rect.height().min(14.0);
     let cx = rect.center().x - s * 0.18;
@@ -270,7 +249,6 @@ pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     )
 }
 
-/// Vertical gradient strictly inside a rounded rectangle.
 pub fn paint_rounded_v_gradient(
     painter: &egui::Painter,
     rect: Rect,
@@ -310,7 +288,6 @@ pub fn paint_rounded_v_gradient(
     }
 }
 
-/// Left-to-right gradient strictly inside a rounded rectangle.
 pub fn paint_rounded_h_gradient(
     painter: &egui::Painter,
     rect: Rect,
@@ -323,7 +300,6 @@ pub fn paint_rounded_h_gradient(
         return;
     }
     let mut mesh = egui::epaint::Mesh::default();
-    // Sample the curved ends, then interpolate across the flat middle.
     let rad = (radius.nw.max(radius.sw) as f32)
         .min(rect.width() * 0.5)
         .min(rect.height() * 0.5);
@@ -348,7 +324,6 @@ pub fn paint_rounded_h_gradient(
     painter.add(egui::Shape::mesh(mesh));
 }
 
-/// Playback action in the history list.
 fn resume_button(ui: &mut Ui, rect: Rect, label: &str, s: f32) -> egui::Response {
     let resp = ui.allocate_rect(rect, Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
@@ -383,7 +358,6 @@ fn paint_progress(_ui: &mut Ui, painter: &egui::Painter, bar_rect: Rect, progres
     painter.rect_filled(bar_rect, rad, TRACK);
     let p = progress.clamp(0.0, 1.0);
     if p > 0.0 {
-        // No artificial minimum segment: 0% shows no red at all.
         let fw = bar_rect.width() * p;
         painter.rect_filled(
             Rect::from_min_size(bar_rect.min, vec2(fw, bar_rect.height())),
@@ -393,9 +367,6 @@ fn paint_progress(_ui: &mut Ui, painter: &egui::Painter, bar_rect: Rect, progres
     }
 }
 
-// ---------------------------------------------------------------------------
-// Row outcome
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
 pub enum RowOutcome {
@@ -414,8 +385,6 @@ pub fn measure_row_height(scale: f32) -> f32 {
     ROW_H * scale
 }
 
-/// Row height grows at compact widths where the progress/playback controls
-/// move to a secondary line (caller passes the measured row width).
 pub fn measure_row_height_for_width(width: f32, scale: f32) -> f32 {
     if stacked_row(width, scale) {
         154.0 * scale
@@ -515,7 +484,6 @@ pub fn render_history_row(
         hover_text(ui, title_resp, title_disp_full);
     }
 
-    // Episode or media type, runtime, last viewing and rating.
     let meta_y = cy - 1.0 * s;
     let mut meta_text = match (item.season_number, item.episode_number) {
         (Some(sn), Some(en)) => format!("S{sn:02}E{en:02}"),
@@ -653,7 +621,7 @@ pub fn render_history_row(
             });
         }
     }
-    egui::Popup::context_menu(&row).width(224.).frame(crate::more::frame()).show(|menu| {
+    egui::Popup::context_menu(&row).width(224.).frame(crate::more::menu_frame(ui.ctx())).show(|menu| {
         use super::netflix::menu_item;
         let rows = 1 + usize::from(resume_target.is_ok())
             + usize::from(!item.fingerprint.is_empty())

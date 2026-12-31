@@ -1,4 +1,3 @@
-//! Netflix title treatments shared by wide cards and their expanded previews.
 use crate::{
     shell_state::{ShellState, TmdbSeriesInfo},
     texture_cache::{AmbientPalette, LruTextureCache},
@@ -61,7 +60,6 @@ pub(crate) fn load_logo(
                 return path;
             }
         }
-        // Mark pending before submitting so a fast cache hit can't be overwritten.
         let tx = requests?;
         ctx.data_mut(|d| d.insert_temp(key, (Instant::now(), None::<PathBuf>)));
         if tx.try_send((id, ctx.clone())).is_err() {
@@ -77,7 +75,6 @@ pub(crate) fn load_logo(
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Analysis {
     ink: f32,
-    // Bottom left, bottom right, bottom centre.
     zones: [(f32, f32); 3],
 }
 
@@ -103,7 +100,6 @@ impl Analysis {
                     if (start..start + 12).contains(&x) {
                         zone[0] += lum;
                         zone[1] += lum * lum;
-                        // Penalize warm foreground detail where portraits are common.
                         if r > 80 && r > g && g > b && r - b > 18 {
                             zone[2] += 1.;
                         }
@@ -169,7 +165,6 @@ pub(crate) fn paint(
             _ => r.center().x - size.x * 0.5,
         };
         let rect = Rect::from_min_size(pos2(x, y - size.y), size);
-        // Feather a local contrast wash behind low-contrast logos.
         let contrast = (ink - bg.zones[zone].0).abs();
         let opacity = ((0.65 - contrast) * 300.).clamp(0., 170.) as u8;
         if opacity > 0 {

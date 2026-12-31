@@ -8,12 +8,8 @@ use egui::{
 };
 use std::ops::RangeInclusive;
 
-/// Default warm amber-orange accent used by the redesigned Settings window
-/// when the user hasn't picked a custom accent color.
 pub const DEFAULT_SETTINGS_ACCENT: Color32 = Color32::from_rgb(0xE6, 0x7E, 0x17);
 
-/// Swatches shown in Appearance -> Accent color (9 rounded-square swatches
-/// inside a recessed dark pill, matching the design reference).
 pub const ACCENT_SWATCHES: &[(&str, Color32)] = &[
     ("Orange", Color32::from_rgb(0xE6, 0x7E, 0x17)),
     ("Crimson", Color32::from_rgb(0xC9, 0x45, 0x2E)),
@@ -93,7 +89,6 @@ impl SettingsPalette {
             };
         }
 
-        // Exact obsidian / graphite dark palette from the design screenshots.
         let window_bg = Color32::from_rgb(0x11, 0x11, 0x11);
         let sidebar_bg = Color32::from_rgb(0x17, 0x17, 0x17);
         Self {
@@ -177,7 +172,6 @@ pub fn info_badge(ui: &mut Ui, _icons: &IconRegistry, tooltip: &str, pal: &Setti
     }
 }
 
-/// Ideal right-hand control column width for horizontal key-value rows.
 pub fn control_col_width(row_w: f32) -> f32 {
     if row_w >= 640.0 {
         (row_w * 0.42).clamp(240.0, 310.0)
@@ -188,9 +182,6 @@ pub fn control_col_width(row_w: f32) -> f32 {
     }
 }
 
-/// Horizontal key-value row matching the design screenshots:
-/// Label + optional `(i)` tooltip on the left, control aligned right.
-/// Automatically stacks vertically on very narrow widths (< 420px).
 pub fn kv_row<R>(
     ui: &mut Ui,
     icons: &IconRegistry,
@@ -255,7 +246,6 @@ pub fn kv_row<R>(
     }
 }
 
-/// Rectangular ON/OFF toggle matching Screenshot 23 (`Toggle` component spec).
 pub fn rect_toggle(
     ui: &mut Ui,
     id: Id,
@@ -270,7 +260,6 @@ pub fn rect_toggle(
     resp
 }
 
-/// Dark bordered dropdown matching Screenshots 0-18 & 20 (`Option` component spec).
 pub fn dark_select(
     ui: &mut Ui,
     id: Id,
@@ -286,7 +275,6 @@ pub fn dark_select(
     components::dropdown(ui, &palette(ui).tokens, id, width, &items, &mut selected, false, false).then_some(selected)
 }
 
-/// Orange-tinted segmented control (Theme `[Dark | Light | System]`, etc.).
 pub fn amber_segmented(
     ui: &mut Ui,
     id: Id,
@@ -366,7 +354,6 @@ pub fn amber_segmented(
     picked
 }
 
-/// Recessed rounded-square accent swatch picker matching Screenshot 0.
 pub fn accent_swatch_bar(
     ui: &mut Ui,
     current_accent: Color32,
@@ -422,7 +409,6 @@ pub fn accent_swatch_bar(
     picked
 }
 
-/// Recessed dark button matching Screenshot 23 (`Button` component spec).
 pub fn dark_button(
     ui: &mut Ui,
     label: &str,
@@ -471,7 +457,6 @@ pub fn dark_button(
     resp
 }
 
-/// Accent-tinted primary action button (subtle amber fill + orange border/text).
 pub fn accent_button(
     ui: &mut Ui,
     label: &str,
@@ -520,7 +505,6 @@ pub fn accent_button(
     resp
 }
 
-/// Full-width collapsible `Advanced Options` bar matching Screenshots 0, 1, 14–18.
 pub fn advanced_options_bar(
     ui: &mut Ui,
     icons: &IconRegistry,
@@ -586,7 +570,6 @@ pub fn advanced_options_bar(
     open
 }
 
-/// Recessed single-line text input matching Screenshot 23 (orange border on focus).
 pub fn dark_input(
     ui: &mut Ui,
     id: Id,
@@ -614,8 +597,6 @@ pub fn dark_input(
     )
 }
 
-/// Horizontal slider with muted amber filled track, vertical orange pill thumb,
-/// subtle vertical tick marks, and optional axis labels underneath (Screenshots 2, 5, 7, 9, 11).
 pub fn tick_slider(
     ui: &mut Ui,
     id: Id,
@@ -702,7 +683,6 @@ pub fn tick_slider(
             p.rect_filled(fill_r, CornerRadius::same(4), pal.accent_track);
         }
 
-        // Subtle vertical ticks across the track.
         if tick_count >= 2 {
             for i in 0..tick_count {
                 let tx = egui::lerp(usable_left..=usable_right, i as f32 / (tick_count - 1) as f32);
@@ -710,7 +690,6 @@ pub fn tick_slider(
             }
         }
 
-        // Vertical orange pill thumb.
         let thumb_r = Rect::from_center_size(pos2(thumb_x, track_y), vec2(thumb_w, thumb_h));
         if resp.has_focus() {
             paint_focus_ring(ui, thumb_r, 3, pal.accent);
@@ -725,7 +704,6 @@ pub fn tick_slider(
             },
         );
 
-        // Optional axis labels beneath ticks.
         if has_labels {
             let ly = track_y + 20.0;
             let n = labels.len();
@@ -754,7 +732,6 @@ pub fn tick_slider(
     (resp, dragging)
 }
 
-/// Vertical 11-fader equalizer panel matching Screenshot 10 (`Preamp` + 10 bands).
 pub fn vertical_eq_panel(
     ui: &mut Ui,
     icons: &IconRegistry,
@@ -866,9 +843,7 @@ pub fn vertical_eq_panel(
                 let frac = ((*val - min_v) as f32 / (max_v - min_v) as f32).clamp(0.0, 1.0);
                 let thumb_y = egui::lerp(track_bot..=track_top, frac);
 
-                // Vertical dark track
                 p.rect_filled(track_rect, CornerRadius::same(4), pal.input_bg);
-                // Amber fill from bottom up to thumb
                 if thumb_y < track_bot - 1.0 {
                     let fill_r = Rect::from_min_max(
                         pos2(cx - 4.0, thumb_y),
@@ -876,7 +851,6 @@ pub fn vertical_eq_panel(
                     );
                     p.rect_filled(fill_r, CornerRadius::same(4), pal.accent_track);
                 }
-                // Horizontal pill thumb
                 let thumb_r = Rect::from_center_size(pos2(cx, thumb_y), vec2(17.0, 5.5));
                 if resp.has_focus() {
                     paint_focus_ring(ui, thumb_r, 3, pal.accent);
@@ -891,7 +865,6 @@ pub fn vertical_eq_panel(
                     },
                 );
 
-                // Frequency label
                 if col_w >= 26.0 || idx % 2 == 0 {
                     p.text(
                         pos2(cx, track_bot + 16.0),
@@ -902,7 +875,6 @@ pub fn vertical_eq_panel(
                     );
                 }
 
-                // Value readout box
                 if col_w >= 42.0 {
                     let box_r = Rect::from_center_size(
                         pos2(cx, track_bot + 38.0),
@@ -930,44 +902,6 @@ pub fn vertical_eq_panel(
     dragging
 }
 
-/// Top header bar for the right settings pane (`Global Settings` + `×`).
-pub fn pane_header(
-    ui: &mut Ui,
-    _icons: &IconRegistry,
-    title: &str,
-    pal: &SettingsPalette,
-) -> bool {
-    let mut close_clicked = false;
-    let w = ui.available_width().max(120.0);
-    let (rect, _) = ui.allocate_exact_size(vec2(w, 54.0), Sense::hover());
-    ui.painter().text(
-        pos2(rect.left() + if w >= 680. { 32. } else { 14. }, rect.center().y),
-        Align2::LEFT_CENTER,
-        title,
-        crate::cnx_theme::font_outfit_medium(14.5),
-        pal.text_label,
-    );
-    let close_r = Rect::from_center_size(pos2(rect.right() - 28.0, rect.center().y), vec2(28.0, 28.0));
-    let resp = ui
-        .interact(close_r, Id::unique("settings_pane_close"), Sense::click())
-        .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text("Close settings");
-    if resp.hovered() {
-        ui.painter().rect_filled(close_r, CornerRadius::same(5), pal.surface_hover);
-    }
-    if resp.has_focus() {
-        paint_focus_ring(ui, close_r, 5, pal.accent);
-    }
-    crate::skins::vlc::icons::draw_svg_icon(ui.painter(), close_r.center(), 20., pal.text_label, "close");
-    if resp.clicked() {
-        close_clicked = true;
-    }
-    ui.painter()
-        .hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, pal.divider));
-    close_clicked
-}
-
-/// Sidebar navigation row matching Screenshots 0-18.
 pub fn sidebar_item(
     ui: &mut Ui,
     _icons: &IconRegistry,

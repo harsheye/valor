@@ -2,8 +2,6 @@ use chrono::{Local, NaiveDate};
 use std::collections::HashSet;
 use valor_core::{db::Database, models::MediaItem};
 
-/// Start with today's imports on upgrade, then retain later arrivals across
-/// restarts. The library's creation timestamp survives a metadata rescan.
 pub(super) fn pending(db: &Database, items: &[MediaItem]) -> HashSet<String> {
     let today = Local::now().date_naive();
     let key = "home.arrivals.first-local-day";

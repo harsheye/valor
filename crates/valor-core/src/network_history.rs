@@ -1,5 +1,3 @@
-//! Direct streams historically used their full URL as the playback key.
-//! Keep stable links compatible, but never persist known temporary credentials.
 const TEMP: &str = "temporary-stream:";
 
 pub fn is_network(key: &str) -> bool {
@@ -59,7 +57,6 @@ pub fn reusable(link: &str) -> bool {
     })
 }
 
-/// Keep signed URLs and local paths out of preference keys.
 pub fn playback_key(identity: &[u8]) -> String {
     format!("vlc_file_v1:{}", blake3::hash(identity))
 }

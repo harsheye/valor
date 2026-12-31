@@ -1,7 +1,6 @@
 #import <Security/Security.h>
 #import <dlfcn.h>
 
-// VLC 3 C ABI. The optional runtime stays loaded while VLC owns worker threads.
 static void *(*discNew)(int, const char *const *);
 static void (*discRelease)(void *);
 static void *(*mediaNew)(void *, const char *);
@@ -104,7 +103,6 @@ static ValorDiscWindow *activeDisc;
     void *player = _player;
     _player = NULL;
     if (self.sheetParent) [self.sheetParent endSheet:self];
-    // libVLC may synchronously dispatch video teardown to the main queue.
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         if (player) { discStop(player); playerRelease(player); }
         dispatch_async(dispatch_get_main_queue(), ^{ if (activeDisc == self) activeDisc = nil; });

@@ -1,4 +1,3 @@
-//! Pace a single HTTP 200 response. Closing it can cost the entire prefix.
 use super::*;
 
 #[derive(Default)]
@@ -9,10 +8,6 @@ pub(super) struct Pacer {
 }
 
 impl Pacer {
-    // Give the decoder full speed until 80% of its forward allowance is ready.
-    // From 80% to 90%, taper from 2x to 0.1x and hold there until full.
-    // If the decoder stops reading, stretch the remaining
-    // space over several minutes, even for a small in-memory cache.
     pub(super) fn rate(
         &mut self,
         now: Instant,
@@ -240,7 +235,6 @@ mod connection_tests {
         let origin = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let url = format!("http://{}/resume-mid.bin", origin.local_addr().unwrap());
         let block = BLOCK as usize;
-        // 5 blocks total: 0..2 missing, 2..4 cached from prior session (with partial block 4), 4 tail uncached.
         let partial_len = 128 * 1024;
         let total = 5 * block;
         let mut payload = vec![0u8; total];
@@ -272,10 +266,8 @@ mod connection_tests {
             store.append(2 * BLOCK, &payload[2 * block..3 * block]).unwrap();
             store.append(3 * BLOCK, &payload[3 * block..4 * block]).unwrap();
             store.append(4 * BLOCK, &payload[4 * block..4 * block + partial_len]).unwrap();
-            // Simulate exiting while playing inside block 3.
             store.resume_point = Some((60.0, 3 * BLOCK + 512 * 1024));
         }
-        // Verify Drop persisted resume_point even for sequential (!ranges) media.
         assert!(Manifest::resume_start(&meta, 60.0, total as u64).is_some());
 
         let server = thread::spawn(move || {
@@ -290,11 +282,9 @@ mod connection_tests {
         });
 
         let session = Session::start_at(&url, config, 60.0).unwrap();
-        // Exposed window must include the old cached buffer 2..4+partial (not (0, 0)).
         let win = session.sequential_window(100.0).unwrap();
         assert!(win.0 <= 40.1 && win.1 >= 80.0, "unexpected window: {win:?}");
 
-        // Playback reads from the old buffer while the prefix 0..2 is downloaded & discarded.
         let mut req = ureq::get(&session.url)
             .header("Range", format!("bytes={}-{}", 2 * block, 2 * block + 64 * 1024 - 1))
             .call()
@@ -302,7 +292,6 @@ mod connection_tests {
         let got = req.body_mut().read_to_vec().unwrap();
         assert_eq!(got, vec![3u8; 64 * 1024]);
 
-        // Wait until the download has caught up past the old buffer and saved the rest of block 4.
         let deadline = Instant::now() + Duration::from_secs(6);
         while Instant::now() < deadline {
             let done = {
@@ -319,13 +308,10 @@ mod connection_tests {
         {
             let s = session.shared.state.lock();
             let store = s.store.as_ref().unwrap();
-            // Prefix blocks 0 and 1 must NOT have been saved to disk.
             assert!(!store.sizes.contains_key(&0), "block 0 should have been discarded");
             assert!(!store.sizes.contains_key(&1), "block 1 should have been discarded");
-            // Old buffer blocks 2 and 3 must still be intact.
             assert_eq!(store.sizes.get(&2), Some(&BLOCK));
             assert_eq!(store.sizes.get(&3), Some(&BLOCK));
-            // Block 4 tail after the old buffer must have been saved.
             assert_eq!(
                 store.sizes.get(&4),
                 Some(&BLOCK),

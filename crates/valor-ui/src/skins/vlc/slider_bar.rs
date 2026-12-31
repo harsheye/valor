@@ -1,9 +1,3 @@
-//! Port of `vlc-redesign-ref/modules/gui/qt/player/qml/SliderBar.qml`.
-//!
-//! Draws the recessed pill seek track, progress fill (or seeded/peak waveform
-//! for audio), chapter tick marks with auto-hide and snapping, buffering bounce
-//! indicator, bookmark ticks, subtitle cue bands, playhead handle, mouse-wheel
-//! jump, and pointing tooltip with chapter name.
 
 use super::*;
 use egui::{pos2, vec2};
@@ -40,19 +34,16 @@ fn timeline_seek(c: &mut PlayerController<'_>, target: f64) {
 const INSET: f32 = 2.0;
 const SEEK_POINTS_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Compute normalized position `[0.0, 1.0]` for an X coordinate using SliderBar.qml math.
 fn position_at(x: f32, track: Rect, handle_w: f32) -> f32 {
     let range = (track.width() - 2.0 * INSET - handle_w).max(1.0);
     ((x - track.left() - INSET - handle_w * 0.5) / range).clamp(0.0, 1.0)
 }
 
-/// Compute left X coordinate of the handle for a normalized position `[0.0, 1.0]`.
 fn handle_x(frac: f32, track: Rect, handle_w: f32) -> f32 {
     let range = (track.width() - 2.0 * INSET - handle_w).max(1.0);
     track.left() + INSET + frac.clamp(0.0, 1.0) * range
 }
 
-/// Deterministic FNV-1a seed + bar height generator matching `SliderBar.qml`.
 fn qml_waveform_seed(text: &str) -> u32 {
     let mut x: u32 = 2_166_136_261;
     for b in text.bytes() {
@@ -73,7 +64,6 @@ fn qml_waveform_bar_height(seed: u32, index: usize) -> f32 {
     HEIGHTS[((x ^ (x >> 16)) as usize) % HEIGHTS.len()]
 }
 
-/// Return the index of the closest chapter start within `threshold_frac`, if any.
 fn closest_chapter_idx(
     chapters: &[valor_player::PlayerChapter],
     duration: f64,
@@ -97,7 +87,6 @@ fn closest_chapter_idx(
     best.map(|(i, _)| i)
 }
 
-/// Return the title of the active chapter at `secs`, if any.
 fn chapter_name_at(chapters: &[valor_player::PlayerChapter], secs: f64) -> Option<&str> {
     chapters
         .iter()
@@ -106,7 +95,6 @@ fn chapter_name_at(chapters: &[valor_player::PlayerChapter], secs: f64) -> Optio
         .map(|ch| ch.title.as_str())
 }
 
-/// Apply chapter snapping unless Shift is held (`force_precise`).
 fn snap_target(
     chapters: &[valor_player::PlayerChapter],
     duration: f64,
@@ -126,8 +114,6 @@ fn snap_target(
     f64::from(frac.clamp(0.0, 1.0)) * duration
 }
 
-/// Render the SliderBar.qml seek bar and handle click/drag/wheel/keyboard interaction.
-/// Returns the current displayed playback position (preview / seek-hold / live).
 pub(super) fn show(
     ui: &mut Ui,
     seek_rect: Rect,
@@ -157,7 +143,6 @@ pub(super) fn show(
                 "mp3" | "flac" | "wav" | "ogg" | "opus" | "m4a" | "aac" | "wma"
             )
         });
-    // Match SliderBar.qml: waveform bars are for music/audio playback only, never video.
     let waveform = is_audio_file
         && (c.ui_state().waveform_enabled || c.ui_state().vlc_preferences.waveform_seekbar);
     let handle_w: f32 = if waveform { 4.0 } else { 8.0 };
@@ -226,7 +211,6 @@ pub(super) fn show(
         }
     }
 
-    // WheelHandler from SliderBar.qml: scroll over seek bar jumps fwd/bwd.
     if can_seek && seek_resp.hovered() {
         let scroll = ctx.input(|i| i.smooth_scroll_delta);
         if scroll.y.abs() > 1.0 || scroll.x.abs() > 1.0 {
@@ -243,7 +227,6 @@ pub(super) fn show(
         }
     }
 
-    // Keyboard jump when focused.
     if can_seek && seek_resp.has_focus() {
         let step = f64::from(c.ui_state().vlc_preferences.skip.max(1));
         if ctx.input(|i| i.key_pressed(Key::ArrowRight)) {
@@ -253,7 +236,6 @@ pub(super) fn show(
         }
     }
 
-    // Auto-hide chapter marks 3s after hover ends (SliderBar.qml seekpointTimer).
     let show_chapters = if !c.snapshot().chapters.is_empty() && !waveform {
         if seek_resp.hovered() || s.is_dragging_seek {
             s.seek_points_last_hover = Some(Instant::now());
@@ -285,11 +267,9 @@ pub(super) fn show(
     let hx = handle_x(frac, track, handle_w);
     let p = ui.painter();
 
-    // 1. Track background: bgB2, radius 6 (no hard border stroke)
     let bg_col = pal.tokens.bg_b2;
     p.rect_filled(track, 6, bg_col);
 
-    // 2. Subtle cached byte ranges (reference SliderBar.qml keeps the track clean)
     crate::cnx_player::paint_cache_ranges(
         ui,
         track.shrink(INSET),
@@ -298,7 +278,6 @@ pub(super) fn show(
         egui::CornerRadius::same(4),
     );
 
-    // 3. Progress fill (when not waveform)
     if !waveform && has_dur && frac > 0.0 {
         let fill_right = (hx + handle_w).min(track.right() - INSET);
         if fill_right > track.left() + INSET {
@@ -313,7 +292,6 @@ pub(super) fn show(
         }
     }
 
-    // 4. Subtitle cue bands (Valor extension inside the track)
     let ui_st = c.ui_state();
     if has_dur && ui_st.sub_timeline_enabled && !ui_st.sub_timeline_cues.is_empty() {
         let cue_col = if !pal.is_dark {
@@ -343,7 +321,6 @@ pub(super) fn show(
         }
     }
 
-    // 5. Waveform mode (real peaks if available, else deterministic SliderBar.qml bars)
     if waveform {
         let inner_top = track.top() + INSET;
         let inner_bot = track.bottom() - INSET;
@@ -395,7 +372,6 @@ pub(super) fn show(
         }
     }
 
-    // 6. Chapter tick marks (inside track, bgB2 dividers, SliderBar.qml)
     if show_chapters && has_dur {
         let range = (track.width() - 2.0 * INSET - handle_w).max(1.0);
         for ch in &c.snapshot().chapters {
@@ -415,7 +391,6 @@ pub(super) fn show(
         }
     }
 
-    // 7. Bookmark tick marks (kept strictly inside track bounds)
     if has_dur {
         for bm in &c.ui_state().bookmarks {
             let bx = track.left() + track.width() * (bm.start_secs / max_pos).clamp(0.0, 1.0) as f32;
@@ -429,7 +404,6 @@ pub(super) fn show(
         }
     }
 
-    // 8. Buffering bouncing pill (SliderBar.qml bufferRect)
     if matches!(
         c.snapshot().state,
         valor_player::PlaybackState::Buffering | valor_player::PlaybackState::Loading
@@ -449,7 +423,6 @@ pub(super) fn show(
         ctx.request_repaint_after(Duration::from_millis(16));
     }
 
-    // 9. Playhead handle (SliderBar.qml sliderHandle)
     if has_dur {
         let h_rect = Rect::from_min_size(
             pos2(hx, track.top() + INSET),
@@ -467,7 +440,6 @@ pub(super) fn show(
         }
     }
 
-    // 10. Pointing tooltip (SliderBar.qml PointingToolTipAttached)
     if (can_seek && seek_resp.hovered()) || seek_resp.has_focus() || s.is_dragging_seek {
         let tip_x = if seek_resp.hovered() {
             hover_pos
@@ -535,13 +507,10 @@ mod tests {
             valor_player::PlayerChapter { title: "Intro".into(), start_secs: 0.0 },
             valor_player::PlayerChapter { title: "Scene 1".into(), start_secs: 50.0 },
         ];
-        // Near 0.5 (50 / 100) within 4px on a 400px bar -> snaps to 50.0
         let snapped = snap_target(&chapters, 100.0, 0.505, 400.0, 8.0, 4.0, false);
         assert_eq!(snapped, 50.0);
-        // Shift disables snapping
         let precise = snap_target(&chapters, 100.0, 0.505, 400.0, 8.0, 4.0, true);
         assert!((precise - 50.5).abs() < 1e-4);
-        // Far from chapter -> exact position
         let exact = snap_target(&chapters, 100.0, 0.25, 400.0, 8.0, 4.0, false);
         assert!((exact - 25.0).abs() < 1e-4);
     }

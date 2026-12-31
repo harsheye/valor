@@ -37,9 +37,6 @@ pub struct ActionButton<'a> {
     pub icon: Option<ButtonIcon>,
     pub variant: ActionButtonVariant,
     pub min_width: f32,
-    /// Override for the standard 44px touch height: toolbars that sit
-    /// beside 30px controls pass a compact height so every control on
-    /// the row shares one baseline.
     pub height: Option<f32>,
 }
 
@@ -701,7 +698,7 @@ impl FolderCard {
                 .order(egui::Order::Foreground)
                 .fixed_pos(pos)
                 .show(ui.ctx(), |ui| {
-                    crate::more::frame().show(ui, |ui| {
+                    crate::more::menu_frame(ui.ctx()).show(ui, |ui| {
                             crate::more::begin(ui,224.,190.);
                             for (idx, (lbl, _col)) in [
                                 (if cfg!(target_os="macos"){"Show in Finder"}else{"Open in Explorer"}, colors::TEXT),

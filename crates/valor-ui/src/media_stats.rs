@@ -76,20 +76,17 @@ pub(crate) fn buffer_times(snapshot: &PlayerSnapshot) -> (f64, f64, f64) {
     let mut total = 0.;
     let mut end = 0_f64;
     let mut run_start = 0.;
+    let mut ahead = 0.;
     let mut back = 0.;
     for (start, stop) in ranges {
         if start > end { run_start = start; }
         total += (stop - start.max(end)).max(0.);
         end = end.max(stop);
         if run_start <= snapshot.position_secs && snapshot.position_secs <= end {
+            ahead = end - snapshot.position_secs;
             back = snapshot.position_secs - run_start;
         }
     }
-    let ahead =
-    snapshot.ram_ranges.iter()
-        .filter(|(s, e)| *s <= snapshot.position_secs && *e >= snapshot.position_secs)
-        .map(|(_, e)| (e - snapshot.position_secs).max(0.0))
-        .fold(0.0_f64, f64::max);
     (ahead, total, back)
 }
 
@@ -158,7 +155,6 @@ fn looks_like_token_segment(seg: &str) -> bool {
 }
 
 fn parse_amz_date(raw: &str) -> Option<i64> {
-    // Format: YYYYMMDDTHHMMSSZ
     if raw.len() != 16 || !raw.ends_with('Z') || raw.as_bytes()[8] != b'T' {
         return None;
     }
@@ -168,7 +164,6 @@ fn parse_amz_date(raw: &str) -> Option<i64> {
 
 fn parse_unix_like(val: &str) -> Option<i64> {
     let n: i64 = val.parse().ok()?;
-    // Accept epoch seconds (2020..2100) or epoch milliseconds.
     if (1_577_836_800..=4_102_444_800).contains(&n) {
         Some(n)
     } else if (1_577_836_800_000..=4_102_444_800_000).contains(&n) {
@@ -449,8 +444,6 @@ fn quality_badge(height: u32, path: &str, is_local: bool) -> String {
     }
 }
 
-/// Canonical identity for deduplicating the same movie or episode across
-/// multiple links/archives so it shares one card and one TMDB metadata entry.
 pub fn canonical_media_key(item: &MediaItem, tmdb_id: Option<u64>) -> String {
     if let Some(id) = tmdb_id.filter(|&id| id != 0) {
         if let Some(ep) = item.episode_number {

@@ -215,7 +215,6 @@ impl ValorShellApp {
 
     pub(super) fn reset_trakt_account(&mut self) {
         self.trakt_presence = Default::default();
-        // Replies from the old account must not update the new account's history.
         (self.trakt_tx, self.trakt_rx) = mpsc::channel();
         self.state.api_connection_checking.remove("trakt");
         self.state.history_ui.trakt = Default::default();
@@ -252,7 +251,6 @@ impl ValorShellApp {
 
     pub(super) fn submit_trakt_watch(&mut self, mut payload: TraktMarkPayload) {
         let token = self.state.settings.trakt_access_token.trim().to_owned();
-        // Carry the TMDB token so the worker can resolve missing show/movie IDs off the UI thread.
         let tmdb_token = self.tmdb_token.clone();
         let tx = self.trakt_tx.clone();
         let fingerprint = payload.fingerprint.clone();
@@ -350,10 +348,7 @@ fn playback_payload(
     {
         return None;
     }
-    // Third-party servers may supply episode IDs instead of the parent show's IDs.
     let identity = peer.filter(|r| !episode || r.server_kind == "valor");
-    // Look up the parent show in `tmdb_series_cache` as well — remote ZIP episodes
-    // frequently store their show's TMDB/IMDb IDs only on the series cache entry.
     let series_lookup_title = matched
         .as_ref()
         .and_then(|m| m.series.as_deref())
@@ -393,7 +388,6 @@ fn playback_payload(
                 .and_then(|s| s.imdb_id.clone())
         })
         .filter(|id| !id.is_empty());
-    // Prefer the cached canonical show name when it matches our resolved TMDB ID.
     let title = series_cache
         .filter(|s| !s.name.trim().is_empty() && tmdb_id.is_some_and(|id| s.tmdb_id == id as u64))
         .map(|s| s.name.as_str())
@@ -413,7 +407,6 @@ fn playback_payload(
     {
         return None;
     }
-    // Keep arbitrary personal clips out of automatic history.
     if automatic
         && tmdb_id.is_none()
         && imdb_id.is_none()
@@ -467,8 +460,6 @@ fn post_watch(token: &str, tmdb_token: &str, payload: &mut TraktMarkPayload) -> 
     let cid = trakt_client_id();
     let auth = format!("Bearer {token}");
     let episode = payload.season_number.is_some() && payload.episode_number.is_some();
-    // If neither TMDB nor IMDb ID was cached locally, resolve the TMDB ID before posting
-    // so Trakt can match the exact show/movie instead of failing on bare title text.
     if payload.tmdb_id.is_none() && payload.imdb_id.is_none() && !tmdb_token.is_empty() {
         let kind = if episode { "tv" } else { "movie" };
         if let Some(id) = search_tmdb_id(tmdb_token, kind, &payload.title, None)
@@ -511,7 +502,6 @@ fn post_watch(token: &str, tmdb_token: &str, payload: &mut TraktMarkPayload) -> 
             return false;
         }
     }
-    // Log the exact HTTP status (e.g. 401 expired token, 429 rate limit, 0 network failure).
     tracing::warn!(status, reached, episode, "Trakt history failed");
     false
 }
@@ -643,8 +633,6 @@ mod tests {
 
     #[test]
     fn zip_episode_resolves_ids_from_series_cache() {
-        // Remote ZIP episodes often only have TMDB/IMDb IDs stored on the parent
-        // show entry in `tmdb_series_cache`, not on `tmdb_library_details`.
         let mut state = ShellState::new();
         let peer = valor_ui::shell_state::ServerMediaItem {
             fingerprint: "zip-tantara-s01e19".into(),

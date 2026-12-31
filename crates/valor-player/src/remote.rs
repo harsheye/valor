@@ -1,4 +1,3 @@
-//! Per-open remote playback state. Diagnostics deliberately omit media identifiers.
 use libmpv2::Mpv;
 use std::{
     io::Write,
@@ -19,7 +18,6 @@ pub(crate) fn pause_wait_for_stalls(stalls: u8, remaining: f64) -> f64 {
     }
 }
 
-// Leave room for the last packet and variation in the local bitrate.
 fn capacity_wait(target: f64, seconds: f64, bytes: f64, rate: f64) -> f64 {
     let mut wait = target;
     if seconds.is_finite() && seconds > 0. { wait = wait.min(seconds - 0.5); }
@@ -51,8 +49,6 @@ pub(crate) struct Remote {
     pub frame: bool,
     audio: bool,
 }
-// Hysteresis keeps background transfers from repeatedly restarting at the
-// low watermark. A complete tail needs no additional network capacity.
 fn playback_pressure(previous: bool, stalled: bool, ahead: f64, remaining: f64) -> bool {
     stalled || ((remaining <= 0. || ahead + 0.25 < remaining)
         && ahead < if previous { 7. } else { 3. })
@@ -61,7 +57,6 @@ fn playback_pressure(previous: bool, stalled: bool, ahead: f64, remaining: f64) 
 impl Remote {
     pub fn pause_wait(&self, remaining: f64) -> f64 {
         let wait = pause_wait_for_stalls(self.stalls, remaining);
-        // A marker can shrink the read window while mpv is already stalled.
         self.zip_buffer.map_or(wait, |(_, seconds)| wait.min(seconds as f64 - 0.5))
     }
 
@@ -99,7 +94,6 @@ impl Remote {
             stats.estimated = self.estimated_bytes > 0.;
             return Some(stats);
         }
-        // Native mpv transports expose a rate, not a cumulative byte count.
         let elapsed = self.last_rate_sample.replace(now)
             .map_or(0., |t| now.duration_since(t).as_secs_f64());
         let rate = u64::try_from(mpv.get_property::<i64>("cache-speed").ok()?).ok()?;
@@ -159,13 +153,10 @@ impl Remote {
         let buf = buffered.unwrap_or_default();
         let stalled = m.get_property::<bool>("paused-for-cache").unwrap_or(false);
         let disk_backed = !stalled && buf >= 1.0 && disk_ahead.max(self.zip_disk_ahead) >= 5.0;
-        // A live stream may never expose a cache duration. Missing telemetry
-        // alone must not suspend a background save indefinitely.
         self.starving = !disk_backed && (stalled || buffered.is_some_and(|seconds| {
             let speed = m.get_property::<f64>("speed").unwrap_or(1.).clamp(0.1, 4.);
             playback_pressure(self.starving, false, seconds / speed, remaining / speed)
         }));
-        // A completed pause raises the target for the next recovery.
         if self.stalled && !stalled {
             self.stalls = (self.stalls + 1).min(2);
         } else if !stalled && buf > 15. {
@@ -253,8 +244,6 @@ fn request(url: &str, stop: Receiver<()>) -> std::io::Result<bool> {
     Ok(output.status.success() && output.stdout == b"VALOR-READY")
 }
 
-// mpv exposes fw-bytes as a field of a node map. Some versions reject
-// slash-separated subproperties even when the full map is available.
 pub(crate) fn forward_bytes(m: &Mpv) -> Option<i64> {
     cache_state(m, |node| unsafe {
         let value = field(node, c"fw-bytes")?;
@@ -265,7 +254,6 @@ pub(crate) fn forward_bytes(m: &Mpv) -> Option<i64> {
 
 use libmpv2_sys as sys;
 
-// Only called with nodes owned by cache_state. Never retain pointers after the callback.
 unsafe fn field<'a>(node: &'a sys::mpv_node, name: &std::ffi::CStr) -> Option<&'a sys::mpv_node> {
     unsafe {
         if node.format != sys::mpv_format_MPV_FORMAT_NODE_MAP { return None; }
@@ -288,8 +276,6 @@ pub(crate) fn buffered_seek(m: &Mpv, position: f64) -> Option<(f64, f64)> {
     })
 }
 
-/// The current, possibly incomplete GOP can play even when it isn't seekable.
-/// Read both timestamps from one demuxer snapshot so seeks can't mix ranges.
 pub(crate) fn queued_range(m: &Mpv, offset: f64) -> Option<(f64, f64)> {
     cache_state(m, |node| unsafe {
         let timestamp = |key| {
@@ -331,8 +317,6 @@ pub(crate) fn packet_ranges(m: &Mpv) -> Vec<(f64, f64)> {
 fn cache_state<T>(m: &Mpv, read: impl FnOnce(&sys::mpv_node) -> Option<T>) -> Option<T> {
     use libmpv2_sys as sys;
     let mut node: sys::mpv_node = unsafe { std::mem::zeroed() };
-    // SAFETY: mpv initializes the node on success. Read only the union arm
-    // indicated by the type tag, and free the entire owned tree once.
     unsafe {
         if sys::mpv_get_property(
             m.ctx.as_ptr(),
@@ -401,7 +385,6 @@ fn remote_decoder_benchmark() {
         for i in 0..30 {
             r.open(i);
             let mut now = Instant::now();
-            // Reapply the initial load profile just as the desktop player does.
             m.set_property("cache-secs", 120_f64).unwrap();
             m.set_property("cache-pause-wait", 0.5_f64).unwrap();
             m.set_property("demuxer-readahead-secs", 60_f64).unwrap();

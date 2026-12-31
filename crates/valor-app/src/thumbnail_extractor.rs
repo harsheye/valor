@@ -76,7 +76,6 @@ pub fn extract_thumbnail_to_file(
         bmi.bmiHeader.biBitCount = 24;
         bmi.bmiHeader.biCompression = BI_RGB.0;
 
-        // GDI aligns every 24-bit row to four bytes, including portrait widths.
         let row = width as usize * 3;
         let stride = row.next_multiple_of(4);
         let mut buffer = vec![0u8; stride * height as usize];
@@ -144,7 +143,6 @@ pub fn extract_thumbnail_to_file(
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let scale =
         format!("scale={max_w}:{max_h}:force_original_aspect_ratio=decrease:out_range=full");
-    // Seek past opening titles. Short clips may only have a frame at the start.
     for seek in ["10", "0"] {
         let tmp = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
         let out = tmp.reopen().map_err(|e| e.to_string())?;
@@ -198,7 +196,6 @@ pub fn extract_thumbnail_to_file(
             std::thread::sleep(Duration::from_millis(25));
         };
         if status.success() && tmp.as_file().metadata().is_ok_and(|m| m.len() > 0) {
-            // Publish only complete frames to the thumbnail directory index.
             tmp.persist(output_path).map_err(|e| e.to_string())?;
             return Ok(());
         }

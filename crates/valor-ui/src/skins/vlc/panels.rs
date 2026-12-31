@@ -118,8 +118,58 @@ fn sidebar_action_row(ui: &mut Ui, pal: &VlcPalette, icon: VlcIcon, label: &str)
     resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
 
+struct SidebarTiles {
+    width: f32,
+    columns: usize,
+    count: usize,
+}
+
+fn sidebar_items(ui: &mut Ui, tiles: bool, columns: usize, items: impl FnOnce(&mut Ui, &mut Option<SidebarTiles>)) {
+    if tiles {
+        let gap = 8.;
+        let width = ((ui.available_width() - 12. - gap * (columns - 1) as f32) / columns as f32).floor().max(1.);
+        egui::Grid::new(ui.next_auto_id()).num_columns(columns).min_col_width(width)
+            .max_col_width(width).spacing(vec2(gap, gap)).show(ui, |ui| {
+                items(ui, &mut Some(SidebarTiles { width, columns, count: 0 }));
+            });
+    } else {
+        items(ui, &mut None);
+    }
+}
+
+#[test]
+fn sidebar_tiles_wrap_across_the_drawer() {
+    let ctx = egui::Context::default();
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        ui.set_width(360.);
+        let pal = palette(ui);
+        let mut rects = Vec::new();
+        sidebar_items(ui, true, 2, |ui, tiles| {
+            for title in ["One", "Two", "Three"] {
+                sidebar_media_row(ui, tiles, &pal, title, VlcIcon::Music, title, 0., false, |_| {});
+                rects.push(ui.min_rect());
+            }
+        });
+        assert!(rects[1].right() > rects[0].right());
+        assert_eq!(rects[0].bottom(), rects[1].bottom());
+        assert!(rects[2].bottom() > rects[1].bottom());
+        sidebar_items(ui, true, 1, |ui, tiles| {
+            let width = tiles.as_ref().unwrap().width;
+            let mut bottom = ui.cursor().top();
+            for title in ["First playlist", "Second playlist"] {
+                sidebar_media_row(ui, tiles, &pal, title, VlcIcon::Playlist, title, 0., true, |_| {});
+                assert!((ui.min_rect().width() - width).abs() < 1.);
+                assert!(ui.min_rect().bottom() > bottom);
+                bottom = ui.min_rect().bottom();
+            }
+        });
+    });
+    out.textures_delta.clear();
+}
+
 fn sidebar_media_row(
     ui: &mut Ui,
+    tiles: &mut Option<SidebarTiles>,
     pal: &VlcPalette,
     id: impl std::hash::Hash + std::fmt::Debug,
     icon: VlcIcon,
@@ -128,19 +178,33 @@ fn sidebar_media_row(
     is_folder: bool,
     on_menu: impl FnOnce(&mut Ui),
 ) -> bool {
-    let row_h = if is_folder { 28. } else { 32. };
-    let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
+    let tile = tiles.is_some();
+    let size = if let Some(grid) = tiles {
+        if grid.count > 0 && grid.count % grid.columns == 0 { ui.end_row(); }
+        grid.count += 1;
+        vec2(grid.width, 76.)
+    } else {
+        vec2(ui.available_width(), if is_folder { 28. } else { 32. })
+    };
+    let (row, resp) = ui.allocate_exact_size(size, Sense::click());
     let hovered = ui.rect_contains_pointer(row);
     let menu_id = ui.make_persistent_id(id).with("ctx");
     let menu_open = egui::Popup::is_id_open(ui.ctx(), menu_id);
-    if hovered || menu_open {
+    if hovered || menu_open || resp.has_focus() {
         ui.painter().rect_filled(row, 6, pal.hover);
+    } else if tile {
+        ui.painter().rect_filled(row, 6, pal.card);
     }
-    if is_folder {
+    if tile {
+        draw_vlc_icon(ui.painter(), row.center() - vec2(0., 10.), 24., 1.5, pal.icon_default, icon);
+        if progress > 0. {
+            ui.painter().hline(row.left()..=row.left() + row.width() * progress.clamp(0., 1.), row.bottom()-2., Stroke::new(2., pal.accent));
+        }
+    } else if is_folder {
         draw_vlc_icon(
             ui.painter(),
-            row.left_center() + vec2(12., 0.),
-            16.,
+            row.left_center() + vec2(14., 0.),
+            22.,
             1.5,
             if hovered {
                 pal.text_primary
@@ -155,7 +219,7 @@ fn sidebar_media_row(
         draw_vlc_icon(
             ui.painter(),
             thumb.center(),
-            12.,
+            20.,
             1.5,
             if progress > 0.01 {
                 pal.accent
@@ -180,10 +244,10 @@ fn sidebar_media_row(
         ui.ctx(),
         title,
         FontId::proportional(12.5),
-        (text_right - (row.left() + 32.)).max(20.),
+        if tile { (row.width() - 10.).max(1.) } else { (text_right - (row.left() + 32.)).max(20.) },
     );
     ui.painter().galley(
-        pos2(row.left() + 32., row.center().y - galley.size().y * 0.5),
+        if tile { pos2(row.center().x - galley.size().x * 0.5, row.bottom() - 24.) } else { pos2(row.left() + 32., row.center().y - galley.size().y * 0.5) },
         galley,
         if hovered || menu_open {
             pal.text_primary
@@ -337,8 +401,6 @@ fn music_genre_key(entry: &data::Entry) -> String {
     "Uncategorized".into()
 }
 
-/// Left sidebar matching Figma `Player.png` & `Player-1.png`:
-/// slim icon rail + collapsible library/playlist drawer.
 pub(super) fn saved_playlists(
     ui: &mut Ui,
     c: &mut PlayerController<'_>,
@@ -363,7 +425,6 @@ pub(super) fn saved_playlists(
         Stroke::new(1., pal.divider),
     );
 
-    // Left slim icon rail (Figma sidebar sheet: Home, Videos, Music, Network, Playlists, Recent, +)
     let mut rail_ui = ui.new_child(
         egui::UiBuilder::new()
             .id_salt("vlc_sidebar_rail")
@@ -395,7 +456,7 @@ pub(super) fn saved_playlists(
             draw_vlc_icon(
                 ui.painter(),
                 br.center(),
-                18.,
+                24.,
                 1.5,
                 if active {
                     pal.accent
@@ -432,7 +493,7 @@ pub(super) fn saved_playlists(
         draw_vlc_icon(
             ui.painter(),
             ar.center(),
-            17.,
+            24.,
             1.5,
             pal.icon_default,
             VlcIcon::Add,
@@ -446,7 +507,6 @@ pub(super) fn saved_playlists(
         }
     });
 
-    // Right drawer body (Figma sidebar sheets 14–19)
     let mut pane = ui.new_child(
         egui::UiBuilder::new()
             .id_salt("vlc_saved_playlists")
@@ -455,11 +515,15 @@ pub(super) fn saved_playlists(
     );
     pane.set_clip_rect(drawer_rect);
     bar::theme(&mut pane);
+    pane.spacing_mut().scroll.foreground_color = false;
+    pane.spacing_mut().scroll.bar_outer_margin = 0.;
+    pane.visuals_mut().widgets.inactive.bg_fill = pal.tokens.divider_bright;
+    pane.visuals_mut().widgets.hovered.bg_fill = pal.tokens.fg_a3;
     egui::Frame::new()
         .fill(Color32::TRANSPARENT)
-        .inner_margin(egui::Margin::symmetric(12, 10))
+        .inner_margin(egui::Margin { left: 12, right: 1, top: 10, bottom: 10 })
         .show(&mut pane, |ui| {
-            ui.set_min_size((drawer_rect.size() - vec2(24., 20.)).max(Vec2::ZERO));
+            ui.set_min_size((drawer_rect.size() - vec2(13., 20.)).max(Vec2::ZERO));
             let section_name = match s.sidebar_section {
                 255 => "Home",
                 1 => "Videos",
@@ -468,7 +532,6 @@ pub(super) fn saved_playlists(
                 4 => "Recent",
                 _ => "Playlists",
             };
-            // Figma Header: [←] [→] Breadcrumb   [•••] [↗]
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.;
                 let can_back = !s.sidebar_nav_back.is_empty()
@@ -641,7 +704,6 @@ pub(super) fn saved_playlists(
                 });
             });
 
-            // Count + Sort / View / Search icon row (Figma sheets 14–19)
             let fmt_items = |n: usize| {
                 if n == 1 {
                     "1 item".to_owned()
@@ -710,7 +772,6 @@ pub(super) fn saved_playlists(
                             s.playlist_filter.clear();
                         }
                     }
-                    // Single icon button: toggles Grid / List view directly on click.
                     let (vr, vresp) = ui.allocate_exact_size(vec2(26., 26.), Sense::click());
                     let vresp = vresp
                         .on_hover_cursor(CursorIcon::PointingHand)
@@ -807,7 +868,6 @@ pub(super) fn saved_playlists(
 
             match s.sidebar_section {
                 255 => {
-                    // Figma Home sidebar sheet
                     let mut play_path = None;
                     let mut open_folder = None;
                     let mut play_playlist = None;
@@ -852,43 +912,45 @@ pub(super) fn saved_playlists(
                             {
                                 go_section = Some(4u8);
                             }
-                            for entry in &cw {
-                                if sidebar_media_row(
-                                    ui,
-                                    &pal,
-                                    ("home_cw", &entry.fingerprint),
-                                    if valor_player::is_network_source(&entry.path) { VlcIcon::Network } else { VlcIcon::Play },
-                                    &entry.title,
-                                    entry.progress,
-                                    false,
-                                    |ui| {
-                                        if bar::icon_menu_item(
-                                            ui,
-                                            "Play",
-                                            VlcIcon::Play,
-                                            pal.accent,
-                                            "",
-                                        ) {
-                                            c.action_mut().vlc_action =
-                                                Some(ShellAction::PlayMedia(entry.path.clone()));
-                                        }
-                                        if bar::icon_menu_item(
-                                            ui,
-                                            "Add to Queue",
-                                            VlcIcon::Queue,
-                                            pal.icon_default,
-                                            "",
-                                        ) {
-                                            c.action_mut().vlc_action =
-                                                Some(ShellAction::EnqueueMedia(vec![entry
-                                                    .path
-                                                    .clone()]));
-                                        }
-                                    },
-                                ) {
-                                    play_path = Some(entry.path.clone());
+                            sidebar_items(ui, s.sidebar_grid, 2, |ui, tiles| {
+                                for entry in &cw {
+                                    if sidebar_media_row(
+                                        ui, tiles,
+                                        &pal,
+                                        ("home_cw", &entry.fingerprint),
+                                        if valor_player::is_network_source(&entry.path) { VlcIcon::Network } else { VlcIcon::Play },
+                                        &entry.title,
+                                        entry.progress,
+                                        false,
+                                        |ui| {
+                                            if bar::icon_menu_item(
+                                                ui,
+                                                "Play",
+                                                VlcIcon::Play,
+                                                pal.accent,
+                                                "",
+                                            ) {
+                                                c.action_mut().vlc_action =
+                                                    Some(ShellAction::PlayMedia(entry.path.clone()));
+                                            }
+                                            if bar::icon_menu_item(
+                                                ui,
+                                                "Add to Queue",
+                                                VlcIcon::Queue,
+                                                pal.icon_default,
+                                                "",
+                                            ) {
+                                                c.action_mut().vlc_action =
+                                                    Some(ShellAction::EnqueueMedia(vec![entry
+                                                        .path
+                                                        .clone()]));
+                                            }
+                                        },
+                                    ) {
+                                        play_path = Some(entry.path.clone());
+                                    }
                                 }
-                            }
+                            });
                             ui.add_space(6.);
                         }
                         let listen: Vec<_> = lib_files
@@ -904,43 +966,45 @@ pub(super) fn saved_playlists(
                                     .strong()
                                     .color(pal.text_secondary),
                             );
-                            for entry in &listen {
-                                if sidebar_media_row(
-                                    ui,
-                                    &pal,
-                                    ("home_la", &entry.fingerprint),
-                                    if valor_player::is_network_source(&entry.path) { VlcIcon::Network } else { VlcIcon::Music },
-                                    &entry.title,
-                                    entry.progress,
-                                    false,
-                                    |ui| {
-                                        if bar::icon_menu_item(
-                                            ui,
-                                            "Play",
-                                            VlcIcon::Play,
-                                            pal.accent,
-                                            "",
-                                        ) {
-                                            c.action_mut().vlc_action =
-                                                Some(ShellAction::PlayMedia(entry.path.clone()));
-                                        }
-                                        if bar::icon_menu_item(
-                                            ui,
-                                            "Add to Queue",
-                                            VlcIcon::Queue,
-                                            pal.icon_default,
-                                            "",
-                                        ) {
-                                            c.action_mut().vlc_action =
-                                                Some(ShellAction::EnqueueMedia(vec![entry
-                                                    .path
-                                                    .clone()]));
-                                        }
-                                    },
-                                ) {
-                                    play_path = Some(entry.path.clone());
+                            sidebar_items(ui, s.sidebar_grid, 2, |ui, tiles| {
+                                for entry in &listen {
+                                    if sidebar_media_row(
+                                        ui, tiles,
+                                        &pal,
+                                        ("home_la", &entry.fingerprint),
+                                        if valor_player::is_network_source(&entry.path) { VlcIcon::Network } else { VlcIcon::Music },
+                                        &entry.title,
+                                        entry.progress,
+                                        false,
+                                        |ui| {
+                                            if bar::icon_menu_item(
+                                                ui,
+                                                "Play",
+                                                VlcIcon::Play,
+                                                pal.accent,
+                                                "",
+                                            ) {
+                                                c.action_mut().vlc_action =
+                                                    Some(ShellAction::PlayMedia(entry.path.clone()));
+                                            }
+                                            if bar::icon_menu_item(
+                                                ui,
+                                                "Add to Queue",
+                                                VlcIcon::Queue,
+                                                pal.icon_default,
+                                                "",
+                                            ) {
+                                                c.action_mut().vlc_action =
+                                                    Some(ShellAction::EnqueueMedia(vec![entry
+                                                        .path
+                                                        .clone()]));
+                                            }
+                                        },
+                                    ) {
+                                        play_path = Some(entry.path.clone());
+                                    }
                                 }
-                            }
+                            });
                             ui.add_space(6.);
                         }
                         if !lib_folders.is_empty() {
@@ -956,49 +1020,51 @@ pub(super) fn saved_playlists(
                             } else if s.sidebar_sort == 4 {
                                 shown_dirs.sort();
                             }
-                            for dir in shown_dirs
-                                .iter()
-                                .filter(|d| {
-                                    query.is_empty()
-                                        || d.to_string_lossy().to_lowercase().contains(&query)
-                                })
-                                .take(4)
-                            {
-                                let name = dir.file_name().unwrap_or_default().to_string_lossy();
-                                if sidebar_media_row(
-                                    ui,
-                                    &pal,
-                                    ("home_dir", dir),
-                                    VlcIcon::Folder,
-                                    name.as_ref(),
-                                    0.,
-                                    true,
-                                    |ui| {
-                                        if bar::icon_menu_item(
-                                            ui,
-                                            "Add Folder",
-                                            VlcIcon::Folder,
-                                            pal.icon_default,
-                                            "",
-                                        ) {
-                                            c.action_mut().vlc_action =
-                                                Some(ShellAction::AddFolderPicker);
-                                        }
-                                        if bar::icon_menu_item(
-                                            ui,
-                                            "Resync",
-                                            VlcIcon::Refresh,
-                                            pal.accent,
-                                            "",
-                                        ) {
-                                            c.action_mut().vlc_action =
-                                                Some(ShellAction::ScanAllFolders);
-                                        }
-                                    },
-                                ) {
-                                    open_folder = Some(dir.clone());
+                            sidebar_items(ui, s.sidebar_grid, 2, |ui, tiles| {
+                                for dir in shown_dirs
+                                    .iter()
+                                    .filter(|d| {
+                                        query.is_empty()
+                                            || d.to_string_lossy().to_lowercase().contains(&query)
+                                    })
+                                    .take(4)
+                                {
+                                    let name = dir.file_name().unwrap_or_default().to_string_lossy();
+                                    if sidebar_media_row(
+                                        ui, tiles,
+                                        &pal,
+                                        ("home_dir", dir),
+                                        VlcIcon::Folder,
+                                        name.as_ref(),
+                                        0.,
+                                        true,
+                                        |ui| {
+                                            if bar::icon_menu_item(
+                                                ui,
+                                                "Add Folder",
+                                                VlcIcon::Folder,
+                                                pal.icon_default,
+                                                "",
+                                            ) {
+                                                c.action_mut().vlc_action =
+                                                    Some(ShellAction::AddFolderPicker);
+                                            }
+                                            if bar::icon_menu_item(
+                                                ui,
+                                                "Resync",
+                                                VlcIcon::Refresh,
+                                                pal.accent,
+                                                "",
+                                            ) {
+                                                c.action_mut().vlc_action =
+                                                    Some(ShellAction::ScanAllFolders);
+                                            }
+                                        },
+                                    ) {
+                                        open_folder = Some(dir.clone());
+                                    }
                                 }
-                            }
+                            });
                             ui.add_space(6.);
                         }
                         if !lib_playlists.is_empty() {
@@ -1016,37 +1082,39 @@ pub(super) fn saved_playlists(
                                 shown_pls
                                     .sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
                             }
-                            for (id, name) in shown_pls
-                                .iter()
-                                .filter(|(_, n)| {
-                                    query.is_empty() || n.to_lowercase().contains(&query)
-                                })
-                                .take(4)
-                            {
-                                if sidebar_media_row(
-                                    ui,
-                                    &pal,
-                                    ("home_pl", id),
-                                    VlcIcon::Playlist,
-                                    name,
-                                    0.,
-                                    true,
-                                    |ui| {
-                                        if bar::icon_menu_item(
-                                            ui,
-                                            "Play",
-                                            VlcIcon::Play,
-                                            pal.accent,
-                                            "",
-                                        ) {
-                                            c.action_mut().vlc_action =
-                                                Some(ShellAction::PlayPlaylist(id.clone()));
-                                        }
-                                    },
-                                ) {
-                                    play_playlist = Some(id.clone());
+                            sidebar_items(ui, s.sidebar_grid, 2, |ui, tiles| {
+                                for (id, name) in shown_pls
+                                    .iter()
+                                    .filter(|(_, n)| {
+                                        query.is_empty() || n.to_lowercase().contains(&query)
+                                    })
+                                    .take(4)
+                                {
+                                    if sidebar_media_row(
+                                        ui, tiles,
+                                        &pal,
+                                        ("home_pl", id),
+                                        VlcIcon::Playlist,
+                                        name,
+                                        0.,
+                                        true,
+                                        |ui| {
+                                            if bar::icon_menu_item(
+                                                ui,
+                                                "Play",
+                                                VlcIcon::Play,
+                                                pal.accent,
+                                                "",
+                                            ) {
+                                                c.action_mut().vlc_action =
+                                                    Some(ShellAction::PlayPlaylist(id.clone()));
+                                            }
+                                        },
+                                    ) {
+                                        play_playlist = Some(id.clone());
+                                    }
                                 }
-                            }
+                            });
                         }
                     });
                     if let Some(sec) = go_section {
@@ -1071,7 +1139,6 @@ pub(super) fn saved_playlists(
                     }
                 }
                 1 => {
-                    // Figma Videos Folder Browser (sheets 14–15)
                     let lib = c.ui_state().vlc_library.clone();
                     let mut play_path = None;
                     let mut next_folder = None;
@@ -1145,7 +1212,6 @@ pub(super) fn saved_playlists(
                                 }
                             });
                         if cur_dir.is_none() && query.is_empty() {
-                            // Root folder list
                             let mut shown_dirs = Vec::new();
                             for f in &lib.folders {
                                 let name = f
@@ -1157,60 +1223,61 @@ pub(super) fn saved_playlists(
                                     shown_dirs.push((f.clone(), name));
                                 }
                             }
-                            for (f, name) in shown_dirs {
-                                if sidebar_media_row(
-                                    ui,
-                                    &pal,
-                                    ("v_dir", &f),
-                                    VlcIcon::Folder,
-                                    &name,
-                                    0.,
-                                    true,
-                                    |ui| {
-                                        if bar::icon_menu_item(
-                                            ui,
-                                            "Add File",
-                                            VlcIcon::Add,
-                                            pal.icon_default,
-                                            "",
-                                        ) {
-                                            pending_action = Some(ShellAction::OpenFilePicker);
-                                        }
-                                        if bar::icon_menu_item(
-                                            ui,
-                                            "Add Folder",
-                                            VlcIcon::Folder,
-                                            pal.icon_default,
-                                            "",
-                                        ) {
-                                            pending_action = Some(ShellAction::AddFolderPicker);
-                                        }
-                                        if bar::icon_menu_item(
-                                            ui,
-                                            "Resync",
-                                            VlcIcon::Refresh,
-                                            pal.accent,
-                                            "",
-                                        ) {
-                                            pending_action = Some(ShellAction::ScanAllFolders);
-                                        }
-                                        if bar::icon_menu_item(
-                                            ui,
-                                            "Show in File Explorer",
-                                            VlcIcon::Folder,
-                                            pal.icon_default,
-                                            "",
-                                        ) {
-                                            pending_action =
-                                                Some(ShellAction::OpenInExplorer(f.clone()));
-                                        }
-                                    },
-                                ) {
-                                    next_folder = Some(f);
+                            sidebar_items(ui, s.sidebar_grid, 2, |ui, tiles| {
+                                for (f, name) in shown_dirs {
+                                    if sidebar_media_row(
+                                        ui, tiles,
+                                        &pal,
+                                        ("v_dir", &f),
+                                        VlcIcon::Folder,
+                                        &name,
+                                        0.,
+                                        true,
+                                        |ui| {
+                                            if bar::icon_menu_item(
+                                                ui,
+                                                "Add File",
+                                                VlcIcon::Add,
+                                                pal.icon_default,
+                                                "",
+                                            ) {
+                                                pending_action = Some(ShellAction::OpenFilePicker);
+                                            }
+                                            if bar::icon_menu_item(
+                                                ui,
+                                                "Add Folder",
+                                                VlcIcon::Folder,
+                                                pal.icon_default,
+                                                "",
+                                            ) {
+                                                pending_action = Some(ShellAction::AddFolderPicker);
+                                            }
+                                            if bar::icon_menu_item(
+                                                ui,
+                                                "Resync",
+                                                VlcIcon::Refresh,
+                                                pal.accent,
+                                                "",
+                                            ) {
+                                                pending_action = Some(ShellAction::ScanAllFolders);
+                                            }
+                                            if bar::icon_menu_item(
+                                                ui,
+                                                "Show in File Explorer",
+                                                VlcIcon::Folder,
+                                                pal.icon_default,
+                                                "",
+                                            ) {
+                                                pending_action =
+                                                    Some(ShellAction::OpenInExplorer(f.clone()));
+                                            }
+                                        },
+                                    ) {
+                                        next_folder = Some(f);
+                                    }
                                 }
-                            }
+                            });
                         } else {
-                            // Inside a folder or searching: show direct child subfolders & files
                             let mut subdirs: Vec<std::path::PathBuf> = Vec::new();
                             let mut items: Vec<_> = lib
                                 .files
@@ -1254,168 +1321,172 @@ pub(super) fn saved_playlists(
                                 }),
                                 _ => items.sort_by_key(|e| e.watched),
                             }
-                            for sub in subdirs {
-                                let name = sub.file_name().unwrap_or_default().to_string_lossy();
-                                if sidebar_media_row(
-                                    ui,
-                                    &pal,
-                                    ("v_sub", &sub),
-                                    VlcIcon::Folder,
-                                    name.as_ref(),
-                                    0.,
-                                    true,
-                                    |ui| {
-                                        if bar::icon_menu_item(
-                                            ui,
-                                            "Add File",
-                                            VlcIcon::Add,
-                                            pal.icon_default,
-                                            "",
-                                        ) {
-                                            pending_action = Some(ShellAction::OpenFilePicker);
-                                        }
-                                        if bar::icon_menu_item(
-                                            ui,
-                                            "Resync",
-                                            VlcIcon::Refresh,
-                                            pal.accent,
-                                            "",
-                                        ) {
-                                            pending_action = Some(ShellAction::ScanAllFolders);
-                                        }
-                                    },
-                                ) {
-                                    next_folder = Some(sub);
+                            sidebar_items(ui, s.sidebar_grid, 2, |ui, tiles| {
+                                for sub in subdirs {
+                                    let name = sub.file_name().unwrap_or_default().to_string_lossy();
+                                    if sidebar_media_row(
+                                        ui, tiles,
+                                        &pal,
+                                        ("v_sub", &sub),
+                                        VlcIcon::Folder,
+                                        name.as_ref(),
+                                        0.,
+                                        true,
+                                        |ui| {
+                                            if bar::icon_menu_item(
+                                                ui,
+                                                "Add File",
+                                                VlcIcon::Add,
+                                                pal.icon_default,
+                                                "",
+                                            ) {
+                                                pending_action = Some(ShellAction::OpenFilePicker);
+                                            }
+                                            if bar::icon_menu_item(
+                                                ui,
+                                                "Resync",
+                                                VlcIcon::Refresh,
+                                                pal.accent,
+                                                "",
+                                            ) {
+                                                pending_action = Some(ShellAction::ScanAllFolders);
+                                            }
+                                        },
+                                    ) {
+                                        next_folder = Some(sub);
+                                    }
                                 }
-                            }
-                            for entry in items.iter().take(120) {
-                                let path_str = entry.path.display().to_string();
-                                if sidebar_media_row(
-                                    ui,
-                                    &pal,
-                                    ("v_file", &entry.fingerprint),
-                                    if valor_player::is_network_source(&entry.path) { VlcIcon::Network } else { VlcIcon::Play },
-                                    &entry.title,
-                                    entry.progress,
-                                    false,
-                                    |ui| {
-                                        ui.set_width(220.);
-                                        if bar::icon_menu_item(
-                                            ui,
-                                            "Play",
-                                            VlcIcon::Play,
-                                            pal.accent,
-                                            "",
-                                        ) {
-                                            pending_action =
-                                                Some(ShellAction::PlayMedia(entry.path.clone()));
-                                        }
-                                        if bar::icon_menu_item(
-                                            ui,
-                                            if entry.watched {
-                                                "Mark as Unwatched"
-                                            } else {
-                                                "Mark as Watched"
-                                            },
-                                            VlcIcon::Info,
-                                            pal.icon_default,
-                                            "",
-                                        ) {
-                                            pending_action = Some(ShellAction::MarkMovieWatched {
-                                                fingerprint: entry.fingerprint.clone(),
-                                                duration: entry.duration,
-                                                watched: !entry.watched,
-                                            });
-                                        }
-                                        if bar::icon_menu_item(
-                                            ui,
-                                            "Favorite",
-                                            VlcIcon::Favorite,
-                                            pal.accent,
-                                            "",
-                                        ) {
-                                            pending_action = Some(ShellAction::ToggleFavourite(
-                                                entry.fingerprint.clone(),
-                                            ));
-                                        }
-                                        if bar::icon_menu_item(
-                                            ui,
-                                            "Stream",
-                                            VlcIcon::Network,
-                                            pal.icon_default,
-                                            "",
-                                        ) {
-                                            pending_action = Some(ShellAction::StreamDialog);
-                                        }
-                                        if bar::icon_menu_item(
-                                            ui,
-                                            "Convert",
-                                            VlcIcon::Swap,
-                                            pal.icon_default,
-                                            "",
-                                        ) {
-                                            pending_action = Some(ShellAction::ConvertSaveDialog);
-                                        }
-                                        ui.separator();
-                                        if bar::icon_menu_item(
-                                            ui,
-                                            "Add to Queue",
-                                            VlcIcon::Queue,
-                                            pal.icon_default,
-                                            "",
-                                        ) {
-                                            pending_action =
-                                                Some(ShellAction::EnqueueMedia(vec![entry
-                                                    .path
-                                                    .clone()]));
-                                        }
-                                        if bar::icon_menu_item(
-                                            ui,
-                                            "Add to Playlist",
-                                            VlcIcon::Playlist,
-                                            pal.icon_default,
-                                            "",
-                                        ) {
-                                            pending_action =
-                                                Some(ShellAction::OpenAddToPlaylistModal(
-                                                    path_str.clone(),
+                            });
+                            sidebar_items(ui, s.sidebar_grid, 2, |ui, tiles| {
+                                for entry in items.iter().take(120) {
+                                    let path_str = entry.path.display().to_string();
+                                    if sidebar_media_row(
+                                        ui, tiles,
+                                        &pal,
+                                        ("v_file", &entry.fingerprint),
+                                        if valor_player::is_network_source(&entry.path) { VlcIcon::Network } else { VlcIcon::Play },
+                                        &entry.title,
+                                        entry.progress,
+                                        false,
+                                        |ui| {
+                                            ui.set_width(220.);
+                                            if bar::icon_menu_item(
+                                                ui,
+                                                "Play",
+                                                VlcIcon::Play,
+                                                pal.accent,
+                                                "",
+                                            ) {
+                                                pending_action =
+                                                    Some(ShellAction::PlayMedia(entry.path.clone()));
+                                            }
+                                            if bar::icon_menu_item(
+                                                ui,
+                                                if entry.watched {
+                                                    "Mark as Unwatched"
+                                                } else {
+                                                    "Mark as Watched"
+                                                },
+                                                VlcIcon::Info,
+                                                pal.icon_default,
+                                                "",
+                                            ) {
+                                                pending_action = Some(ShellAction::MarkMovieWatched {
+                                                    fingerprint: entry.fingerprint.clone(),
+                                                    duration: entry.duration,
+                                                    watched: !entry.watched,
+                                                });
+                                            }
+                                            if bar::icon_menu_item(
+                                                ui,
+                                                "Favorite",
+                                                VlcIcon::Favorite,
+                                                pal.accent,
+                                                "",
+                                            ) {
+                                                pending_action = Some(ShellAction::ToggleFavourite(
+                                                    entry.fingerprint.clone(),
                                                 ));
-                                        }
-                                        if bar::icon_menu_item(
-                                            ui,
-                                            "Show in File Explorer",
-                                            VlcIcon::Folder,
-                                            pal.icon_default,
-                                            "",
-                                        ) {
-                                            pending_action = Some(ShellAction::OpenInExplorer(
-                                                entry.path.clone(),
-                                            ));
-                                        }
-                                        ui.separator();
-                                        if bar::icon_menu_item(
-                                            ui,
-                                            "Add Subtitle Tracks",
-                                            VlcIcon::Subtitles,
-                                            pal.icon_default,
-                                            "",
-                                        ) {
-                                            c.action_mut().choose_subtitle = true;
-                                        }
-                                        if bar::icon_menu_item(
-                                            ui,
-                                            "Properties & Metadata",
-                                            VlcIcon::Info,
-                                            pal.icon_default,
-                                            "",
-                                        ) {
-                                            s.dialog = Some(menus::Dialog::Info);
-                                        }
-                                    },
-                                ) {
-                                    play_path = Some(entry.path.clone());
+                                            }
+                                            if bar::icon_menu_item(
+                                                ui,
+                                                "Stream",
+                                                VlcIcon::Network,
+                                                pal.icon_default,
+                                                "",
+                                            ) {
+                                                pending_action = Some(ShellAction::StreamDialog);
+                                            }
+                                            if bar::icon_menu_item(
+                                                ui,
+                                                "Convert",
+                                                VlcIcon::Swap,
+                                                pal.icon_default,
+                                                "",
+                                            ) {
+                                                pending_action = Some(ShellAction::ConvertSaveDialog);
+                                            }
+                                            ui.separator();
+                                            if bar::icon_menu_item(
+                                                ui,
+                                                "Add to Queue",
+                                                VlcIcon::Queue,
+                                                pal.icon_default,
+                                                "",
+                                            ) {
+                                                pending_action =
+                                                    Some(ShellAction::EnqueueMedia(vec![entry
+                                                        .path
+                                                        .clone()]));
+                                            }
+                                            if bar::icon_menu_item(
+                                                ui,
+                                                "Add to Playlist",
+                                                VlcIcon::Playlist,
+                                                pal.icon_default,
+                                                "",
+                                            ) {
+                                                pending_action =
+                                                    Some(ShellAction::OpenAddToPlaylistModal(
+                                                        path_str.clone(),
+                                                    ));
+                                            }
+                                            if bar::icon_menu_item(
+                                                ui,
+                                                "Show in File Explorer",
+                                                VlcIcon::Folder,
+                                                pal.icon_default,
+                                                "",
+                                            ) {
+                                                pending_action = Some(ShellAction::OpenInExplorer(
+                                                    entry.path.clone(),
+                                                ));
+                                            }
+                                            ui.separator();
+                                            if bar::icon_menu_item(
+                                                ui,
+                                                "Add Subtitle Tracks",
+                                                VlcIcon::Subtitles,
+                                                pal.icon_default,
+                                                "",
+                                            ) {
+                                                c.action_mut().choose_subtitle = true;
+                                            }
+                                            if bar::icon_menu_item(
+                                                ui,
+                                                "Properties & Metadata",
+                                                VlcIcon::Info,
+                                                pal.icon_default,
+                                                "",
+                                            ) {
+                                                s.dialog = Some(menus::Dialog::Info);
+                                            }
+                                        },
+                                    ) {
+                                        play_path = Some(entry.path.clone());
+                                    }
                                 }
-                            }
+                            });
                             if items.is_empty() {
                                 ui.weak("No videos in this folder");
                             }
@@ -1436,7 +1507,6 @@ pub(super) fn saved_playlists(
                     }
                 }
                 2 => {
-                    // Figma Music browser (sheet 15: Songs, Albums, Artists, Genres)
                     let mut audio: Vec<_> = c
                         .ui_state()
                         .vlc_library
@@ -1463,37 +1533,39 @@ pub(super) fn saved_playlists(
                             c.action_mut().vlc_action = Some(ShellAction::AddFolderPicker);
                         }
                         if s.sidebar_music_view.is_none() && query.is_empty() {
-                            for (idx, icon, lbl) in [
-                                (0u8, VlcIcon::Music, "Songs"),
-                                (1, VlcIcon::Disc, "Albums"),
-                                (2, VlcIcon::Profile, "Artists"),
-                                (3, VlcIcon::Audio, "Genres"),
-                            ] {
-                                if sidebar_media_row(
-                                    ui,
-                                    &pal,
-                                    ("mus_cat", idx),
-                                    icon,
-                                    lbl,
-                                    0.,
-                                    true,
-                                    |ui| {
-                                        if bar::icon_menu_item(
-                                            ui,
-                                            "Add Folder",
-                                            VlcIcon::Folder,
-                                            pal.icon_default,
-                                            "",
-                                        ) {
-                                            c.action_mut().vlc_action =
-                                                Some(ShellAction::AddFolderPicker);
-                                        }
-                                    },
-                                ) {
-                                    next_view = Some(idx);
-                                    s.sidebar_music_group = None;
+                            sidebar_items(ui, s.sidebar_grid, 2, |ui, tiles| {
+                                for (idx, icon, lbl) in [
+                                    (0u8, VlcIcon::Music, "Songs"),
+                                    (1, VlcIcon::Disc, "Albums"),
+                                    (2, VlcIcon::Profile, "Artists"),
+                                    (3, VlcIcon::Audio, "Genres"),
+                                ] {
+                                    if sidebar_media_row(
+                                        ui, tiles,
+                                        &pal,
+                                        ("mus_cat", idx),
+                                        icon,
+                                        lbl,
+                                        0.,
+                                        true,
+                                        |ui| {
+                                            if bar::icon_menu_item(
+                                                ui,
+                                                "Add Folder",
+                                                VlcIcon::Folder,
+                                                pal.icon_default,
+                                                "",
+                                            ) {
+                                                c.action_mut().vlc_action =
+                                                    Some(ShellAction::AddFolderPicker);
+                                            }
+                                        },
+                                    ) {
+                                        next_view = Some(idx);
+                                        s.sidebar_music_group = None;
+                                    }
                                 }
-                            }
+                            });
                         } else if matches!(s.sidebar_music_view, Some(1 | 2 | 3))
                             && s.sidebar_music_group.is_none()
                             && query.is_empty()
@@ -1515,34 +1587,36 @@ pub(super) fn saved_playlists(
                                 _ => VlcIcon::Audio,
                             };
                             let mut open_grp = None;
-                            for (gname, items) in &groups {
-                                let lbl = format!("{gname}  ({})", items.len());
-                                if sidebar_media_row(
-                                    ui,
-                                    &pal,
-                                    ("mus_grp", mv, gname),
-                                    icon,
-                                    &lbl,
-                                    0.,
-                                    true,
-                                    |ui| {
-                                        if bar::icon_menu_item(
-                                            ui,
-                                            "Add All to Queue",
-                                            VlcIcon::Queue,
-                                            pal.icon_default,
-                                            "",
-                                        ) {
-                                            let paths: Vec<_> =
-                                                items.iter().map(|e| e.path.clone()).collect();
-                                            c.action_mut().vlc_action =
-                                                Some(ShellAction::EnqueueMedia(paths));
-                                        }
-                                    },
-                                ) {
-                                    open_grp = Some(gname.clone());
+                            sidebar_items(ui, s.sidebar_grid, 2, |ui, tiles| {
+                                for (gname, items) in &groups {
+                                    let lbl = format!("{gname}  ({})", items.len());
+                                    if sidebar_media_row(
+                                        ui, tiles,
+                                        &pal,
+                                        ("mus_grp", mv, gname),
+                                        icon,
+                                        &lbl,
+                                        0.,
+                                        true,
+                                        |ui| {
+                                            if bar::icon_menu_item(
+                                                ui,
+                                                "Add All to Queue",
+                                                VlcIcon::Queue,
+                                                pal.icon_default,
+                                                "",
+                                            ) {
+                                                let paths: Vec<_> =
+                                                    items.iter().map(|e| e.path.clone()).collect();
+                                                c.action_mut().vlc_action =
+                                                    Some(ShellAction::EnqueueMedia(paths));
+                                            }
+                                        },
+                                    ) {
+                                        open_grp = Some(gname.clone());
+                                    }
                                 }
-                            }
+                            });
                             if groups.is_empty() {
                                 ui.weak("No audio tracks in library yet");
                             }
@@ -1561,13 +1635,204 @@ pub(super) fn saved_playlists(
                                     _ => true,
                                 })
                                 .collect();
-                            for entry in filtered.iter().take(100) {
+                            sidebar_items(ui, s.sidebar_grid, 2, |ui, tiles| {
+                                for entry in filtered.iter().take(100) {
+                                    let path_str = entry.path.display().to_string();
+                                    if sidebar_media_row(
+                                        ui, tiles,
+                                        &pal,
+                                        ("mus_t", &entry.fingerprint),
+                                        if valor_player::is_network_source(&entry.path) { VlcIcon::Network } else { VlcIcon::Music },
+                                        &entry.title,
+                                        entry.progress,
+                                        false,
+                                        |ui| {
+                                            if bar::icon_menu_item(
+                                                ui,
+                                                "Play",
+                                                VlcIcon::Play,
+                                                pal.accent,
+                                                "",
+                                            ) {
+                                                c.action_mut().vlc_action =
+                                                    Some(ShellAction::PlayMedia(entry.path.clone()));
+                                            }
+                                            if bar::icon_menu_item(
+                                                ui,
+                                                "Add to Queue",
+                                                VlcIcon::Queue,
+                                                pal.icon_default,
+                                                "",
+                                            ) {
+                                                c.action_mut().vlc_action =
+                                                    Some(ShellAction::EnqueueMedia(vec![entry
+                                                        .path
+                                                        .clone()]));
+                                            }
+                                            if bar::icon_menu_item(
+                                                ui,
+                                                "Add to Playlist",
+                                                VlcIcon::Playlist,
+                                                pal.icon_default,
+                                                "",
+                                            ) {
+                                                c.action_mut().vlc_action =
+                                                    Some(ShellAction::OpenAddToPlaylistModal(
+                                                        path_str.clone(),
+                                                    ));
+                                            }
+                                        },
+                                    ) {
+                                        play_path = Some(entry.path.clone());
+                                    }
+                                }
+                            });
+                            if filtered.is_empty() {
+                                ui.weak("No audio tracks in library yet");
+                            }
+                        }
+                    });
+                    if let Some(v) = next_view {
+                        s.sidebar_music_view = Some(v);
+                    } else if let Some(path) = play_path {
+                        c.action_mut().vlc_action = Some(ShellAction::PlayMedia(path));
+                    }
+                }
+                3 => {
+                    let mut nets = c.ui_state().vlc_library.network.clone();
+                    match s.sidebar_sort {
+                        1 => nets.sort_by_key(|e| !e.watched),
+                        4 => {
+                            nets.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+                        }
+                        5 => {
+                            nets.sort_by(|a, b| b.title.to_lowercase().cmp(&a.title.to_lowercase()))
+                        }
+                        _ => nets.sort_by_key(|e| e.watched),
+                    }
+                    let mut play_path = None;
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 2.;
+                        if sidebar_action_row(ui, &pal, VlcIcon::Add, "Add Network Stream") {
+                            s.url.clear();
+                            s.network_playlist_name.clear();
+                            s.dialog = Some(menus::Dialog::Network);
+                        }
+                        sidebar_items(ui, s.sidebar_grid, 2, |ui, tiles| {
+                            for lbl in ["Podcasts", "Radio"] {
+                                if sidebar_media_row(
+                                    ui, tiles,
+                                    &pal,
+                                    ("net_cat", lbl),
+                                    VlcIcon::Network,
+                                    lbl,
+                                    0.,
+                                    true,
+                                    |ui| {
+                                        if bar::icon_menu_item(
+                                            ui,
+                                            "Add Stream",
+                                            VlcIcon::Add,
+                                            pal.accent,
+                                            "",
+                                        ) {
+                                            s.url.clear();
+                                            s.network_playlist_name.clear();
+                                            s.dialog = Some(menus::Dialog::Network);
+                                        }
+                                    },
+                                ) {
+                                    s.url.clear();
+                                    s.network_playlist_name.clear();
+                                    s.dialog = Some(menus::Dialog::Network);
+                                }
+                            }
+                        });
+                        if !nets.is_empty() {
+                            ui.add_space(6.);
+                            ui.label(
+                                RichText::new("Saved Streams")
+                                    .size(11.5)
+                                    .color(pal.text_muted),
+                            );
+                            sidebar_items(ui, s.sidebar_grid, 2, |ui, tiles| {
+                                for entry in &nets {
+                                    if !query.is_empty() && !entry.title.to_lowercase().contains(&query)
+                                    {
+                                        continue;
+                                    }
+                                    if sidebar_media_row(
+                                        ui, tiles,
+                                        &pal,
+                                        ("net_s", &entry.fingerprint),
+                                        if valor_player::is_network_source(&entry.path) { VlcIcon::Network } else { VlcIcon::Play },
+                                        &entry.title,
+                                        entry.progress,
+                                        false,
+                                        |ui| {
+                                            if bar::icon_menu_item(
+                                                ui,
+                                                "Play",
+                                                VlcIcon::Play,
+                                                pal.accent,
+                                                "",
+                                            ) {
+                                                c.action_mut().vlc_action =
+                                                    Some(ShellAction::PlayMedia(entry.path.clone()));
+                                            }
+                                            if bar::icon_menu_item(
+                                                ui,
+                                                "Add to Playlist",
+                                                VlcIcon::Playlist,
+                                                pal.icon_default,
+                                                "",
+                                            ) {
+                                                c.action_mut().vlc_action =
+                                                    Some(ShellAction::OpenAddToPlaylistModal(
+                                                        entry.path.display().to_string(),
+                                                    ));
+                                            }
+                                        },
+                                    ) {
+                                        play_path = Some(entry.path.clone());
+                                    }
+                                }
+                            });
+                        }
+                    });
+                    if let Some(path) = play_path {
+                        c.action_mut().vlc_action = Some(ShellAction::PlayMedia(path));
+                    }
+                }
+                4 => {
+                    let mut recents: Vec<_> = c
+                        .ui_state()
+                        .vlc_library
+                        .recent
+                        .iter()
+                        .filter(|e| query.is_empty() || e.title.to_lowercase().contains(&query))
+                        .cloned()
+                        .collect();
+                    match s.sidebar_sort {
+                        1 => recents.sort_by_key(|e| !e.watched),
+                        3 => recents.reverse(),
+                        4 => recents
+                            .sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase())),
+                        5 => recents
+                            .sort_by(|a, b| b.title.to_lowercase().cmp(&a.title.to_lowercase())),
+                        _ => {}
+                    }
+                    let mut play_path = None;
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 2.;
+                        sidebar_items(ui, s.sidebar_grid, 2, |ui, tiles| {
+                            for entry in &recents {
                                 let path_str = entry.path.display().to_string();
                                 if sidebar_media_row(
-                                    ui,
+                                    ui, tiles,
                                     &pal,
-                                    ("mus_t", &entry.fingerprint),
-                                    if valor_player::is_network_source(&entry.path) { VlcIcon::Network } else { VlcIcon::Music },
+                                    ("rec", &entry.fingerprint),
+                                    if valor_player::is_network_source(&entry.path) { VlcIcon::Network } else { VlcIcon::Recent },
                                     &entry.title,
                                     entry.progress,
                                     false,
@@ -1601,201 +1866,16 @@ pub(super) fn saved_playlists(
                                             pal.icon_default,
                                             "",
                                         ) {
-                                            c.action_mut().vlc_action =
-                                                Some(ShellAction::OpenAddToPlaylistModal(
-                                                    path_str.clone(),
-                                                ));
+                                            c.action_mut().vlc_action = Some(
+                                                ShellAction::OpenAddToPlaylistModal(path_str.clone()),
+                                            );
                                         }
                                     },
                                 ) {
                                     play_path = Some(entry.path.clone());
                                 }
                             }
-                            if filtered.is_empty() {
-                                ui.weak("No audio tracks in library yet");
-                            }
-                        }
-                    });
-                    if let Some(v) = next_view {
-                        s.sidebar_music_view = Some(v);
-                    } else if let Some(path) = play_path {
-                        c.action_mut().vlc_action = Some(ShellAction::PlayMedia(path));
-                    }
-                }
-                3 => {
-                    // Figma Network sidebar sheet (sheet 16)
-                    let mut nets = c.ui_state().vlc_library.network.clone();
-                    match s.sidebar_sort {
-                        1 => nets.sort_by_key(|e| !e.watched),
-                        4 => {
-                            nets.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
-                        }
-                        5 => {
-                            nets.sort_by(|a, b| b.title.to_lowercase().cmp(&a.title.to_lowercase()))
-                        }
-                        _ => nets.sort_by_key(|e| e.watched),
-                    }
-                    let mut play_path = None;
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 2.;
-                        if sidebar_action_row(ui, &pal, VlcIcon::Add, "Add Network Stream") {
-                            s.url.clear();
-                            s.network_playlist_name.clear();
-                            s.dialog = Some(menus::Dialog::Network);
-                        }
-                        for lbl in ["Podcasts", "Radio"] {
-                            if sidebar_media_row(
-                                ui,
-                                &pal,
-                                ("net_cat", lbl),
-                                VlcIcon::Network,
-                                lbl,
-                                0.,
-                                true,
-                                |ui| {
-                                    if bar::icon_menu_item(
-                                        ui,
-                                        "Add Stream",
-                                        VlcIcon::Add,
-                                        pal.accent,
-                                        "",
-                                    ) {
-                                        s.url.clear();
-                                        s.network_playlist_name.clear();
-                                        s.dialog = Some(menus::Dialog::Network);
-                                    }
-                                },
-                            ) {
-                                s.url.clear();
-                                s.network_playlist_name.clear();
-                                s.dialog = Some(menus::Dialog::Network);
-                            }
-                        }
-                        if !nets.is_empty() {
-                            ui.add_space(6.);
-                            ui.label(
-                                RichText::new("Saved Streams")
-                                    .size(11.5)
-                                    .color(pal.text_muted),
-                            );
-                            for entry in &nets {
-                                if !query.is_empty() && !entry.title.to_lowercase().contains(&query)
-                                {
-                                    continue;
-                                }
-                                if sidebar_media_row(
-                                    ui,
-                                    &pal,
-                                    ("net_s", &entry.fingerprint),
-                                    if valor_player::is_network_source(&entry.path) { VlcIcon::Network } else { VlcIcon::Play },
-                                    &entry.title,
-                                    entry.progress,
-                                    false,
-                                    |ui| {
-                                        if bar::icon_menu_item(
-                                            ui,
-                                            "Play",
-                                            VlcIcon::Play,
-                                            pal.accent,
-                                            "",
-                                        ) {
-                                            c.action_mut().vlc_action =
-                                                Some(ShellAction::PlayMedia(entry.path.clone()));
-                                        }
-                                        if bar::icon_menu_item(
-                                            ui,
-                                            "Add to Playlist",
-                                            VlcIcon::Playlist,
-                                            pal.icon_default,
-                                            "",
-                                        ) {
-                                            c.action_mut().vlc_action =
-                                                Some(ShellAction::OpenAddToPlaylistModal(
-                                                    entry.path.display().to_string(),
-                                                ));
-                                        }
-                                    },
-                                ) {
-                                    play_path = Some(entry.path.clone());
-                                }
-                            }
-                        }
-                    });
-                    if let Some(path) = play_path {
-                        c.action_mut().vlc_action = Some(ShellAction::PlayMedia(path));
-                    }
-                }
-                4 => {
-                    // Recent / Watch History (populated directly from Valor sessions)
-                    let mut recents: Vec<_> = c
-                        .ui_state()
-                        .vlc_library
-                        .recent
-                        .iter()
-                        .filter(|e| query.is_empty() || e.title.to_lowercase().contains(&query))
-                        .cloned()
-                        .collect();
-                    match s.sidebar_sort {
-                        1 => recents.sort_by_key(|e| !e.watched),
-                        3 => recents.reverse(),
-                        4 => recents
-                            .sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase())),
-                        5 => recents
-                            .sort_by(|a, b| b.title.to_lowercase().cmp(&a.title.to_lowercase())),
-                        _ => {}
-                    }
-                    let mut play_path = None;
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 2.;
-                        for entry in &recents {
-                            let path_str = entry.path.display().to_string();
-                            if sidebar_media_row(
-                                ui,
-                                &pal,
-                                ("rec", &entry.fingerprint),
-                                if valor_player::is_network_source(&entry.path) { VlcIcon::Network } else { VlcIcon::Recent },
-                                &entry.title,
-                                entry.progress,
-                                false,
-                                |ui| {
-                                    if bar::icon_menu_item(
-                                        ui,
-                                        "Play",
-                                        VlcIcon::Play,
-                                        pal.accent,
-                                        "",
-                                    ) {
-                                        c.action_mut().vlc_action =
-                                            Some(ShellAction::PlayMedia(entry.path.clone()));
-                                    }
-                                    if bar::icon_menu_item(
-                                        ui,
-                                        "Add to Queue",
-                                        VlcIcon::Queue,
-                                        pal.icon_default,
-                                        "",
-                                    ) {
-                                        c.action_mut().vlc_action =
-                                            Some(ShellAction::EnqueueMedia(vec![entry
-                                                .path
-                                                .clone()]));
-                                    }
-                                    if bar::icon_menu_item(
-                                        ui,
-                                        "Add to Playlist",
-                                        VlcIcon::Playlist,
-                                        pal.icon_default,
-                                        "",
-                                    ) {
-                                        c.action_mut().vlc_action = Some(
-                                            ShellAction::OpenAddToPlaylistModal(path_str.clone()),
-                                        );
-                                    }
-                                },
-                            ) {
-                                play_path = Some(entry.path.clone());
-                            }
-                        }
+                        });
                         if recents.is_empty() {
                             ui.weak("No recent media");
                         }
@@ -1805,7 +1885,6 @@ pub(super) fn saved_playlists(
                     }
                 }
                 _ => {
-                    // Open playlist detail view when user clicks a playlist row
                     if let Some((open_id, _)) = s.sidebar_playlist.clone() {
                         let mut pl_items = c
                             .ui_state()
@@ -1829,31 +1908,33 @@ pub(super) fn saved_playlists(
                         let mut shown = 0usize;
                         egui::ScrollArea::vertical().show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 2.;
-                            for entry in &pl_items {
-                                if !entry.title.to_lowercase().contains(&query) {
-                                    continue;
+                            sidebar_items(ui, s.sidebar_grid, 1, |ui, tiles| {
+                                for entry in &pl_items {
+                                    if !entry.title.to_lowercase().contains(&query) {
+                                        continue;
+                                    }
+                                    shown += 1;
+                                    let icon = if valor_player::is_network_source(&entry.path) {
+                                        VlcIcon::Network
+                                    } else if entry.audio {
+                                        VlcIcon::Music
+                                    } else {
+                                        VlcIcon::Video
+                                    };
+                                    if sidebar_media_row(
+                                        ui, tiles,
+                                        &pal,
+                                        ("pl_item", &entry.path),
+                                        icon,
+                                        &entry.title,
+                                        entry.progress,
+                                        false,
+                                        |_| {},
+                                    ) {
+                                        play_item = Some(entry.path.clone());
+                                    }
                                 }
-                                shown += 1;
-                                let icon = if valor_player::is_network_source(&entry.path) {
-                                    VlcIcon::Network
-                                } else if entry.audio {
-                                    VlcIcon::Music
-                                } else {
-                                    VlcIcon::Video
-                                };
-                                if sidebar_media_row(
-                                    ui,
-                                    &pal,
-                                    ("pl_item", &entry.path),
-                                    icon,
-                                    &entry.title,
-                                    entry.progress,
-                                    false,
-                                    |_| {},
-                                ) {
-                                    play_item = Some(entry.path.clone());
-                                }
-                            }
+                            });
                             if shown == 0 {
                                 ui.add_space((ui.available_height() * 0.35).max(40.));
                                 ui.centered_and_justified(|ui| {
@@ -1874,7 +1955,6 @@ pub(super) fn saved_playlists(
                         }
                         return;
                     }
-                    // Figma Playlists view (sheet 17) + playlist context menu (sheet 21)
                     let playlists = c.ui_state().vlc_library.playlists.clone();
                     let active_media = c.snapshot().path.clone();
                     egui::ScrollArea::vertical().show(ui, |ui| {
@@ -1910,124 +1990,131 @@ pub(super) fn saved_playlists(
                         }
                         let mut play = None;
                         let mut count = 0;
-                        for (id, name) in &sorted_playlists {
-                            if !name.to_lowercase().contains(&query) {
-                                continue;
-                            }
-                            count += 1;
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 4.;
-                                let (play_r, play_resp) = ui.allocate_exact_size(vec2(26., 28.), Sense::click());
-                                if play_resp.hovered() {
-                                    ui.painter().rect_filled(play_r, 4, pal.accent_soft);
+                        sidebar_items(ui, s.sidebar_grid, 1, |ui, tiles| {
+                            for (id, name) in &sorted_playlists {
+                                if !name.to_lowercase().contains(&query) {
+                                    continue;
                                 }
-                                draw_vlc_icon(
-                                    ui.painter(),
-                                    play_r.center(),
-                                    13.,
-                                    1.5,
-                                    if play_resp.hovered() { pal.accent } else { pal.icon_default },
-                                    VlcIcon::Play,
-                                );
-                                if play_resp
-                                    .on_hover_cursor(CursorIcon::PointingHand)
-                                    .on_hover_text("Play playlist")
-                                    .clicked()
-                                {
-                                    play = Some(id.clone());
-                                }
-                                if sidebar_media_row(
-                                    ui,
-                                    &pal,
-                                    ("pl", id),
-                                    VlcIcon::Playlist,
-                                    name,
-                                    0.,
-                                    true,
-                                    |ui| {
-                                        ui.set_width(210.);
-                                        if bar::icon_menu_item(
-                                            ui,
-                                            "Play",
-                                            VlcIcon::Play,
-                                            pal.accent,
-                                            "",
-                                        ) {
-                                            c.action_mut().vlc_action =
-                                                Some(ShellAction::PlayPlaylist(id.clone()));
-                                        }
-                                        if bar::icon_menu_item(
-                                            ui,
-                                            "Favorite",
-                                            VlcIcon::Favorite,
-                                            pal.accent,
-                                            "",
-                                        ) {
-                                            c.action_mut().vlc_action =
-                                                Some(ShellAction::ToggleFavourite(id.clone()));
-                                        }
-                                        if bar::icon_menu_item(
-                                            ui,
-                                            "Shuffle",
-                                            VlcIcon::Shuffle,
-                                            pal.icon_default,
-                                            "",
-                                        ) {
-                                            c.action_mut().vlc_action =
-                                                Some(ShellAction::ShufflePlaylist(id.clone()));
-                                        }
-                                        if bar::icon_menu_item(
-                                            ui,
-                                            "Export Playlist",
-                                            VlcIcon::Save,
-                                            pal.icon_default,
-                                            "",
-                                        ) {
-                                            c.action_mut().vlc_action =
-                                                Some(ShellAction::SavePlaylistToFile);
-                                        }
-                                        if let Some(ref cur) = active_media {
+                                count += 1;
+                                let tile = tiles.is_some();
+                                let mut playlist_item = |ui: &mut Ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.;
+                                    if tiles.is_none() {
+                                    let (play_r, play_resp) = ui.allocate_exact_size(vec2(26., 28.), Sense::click());
+                                    if play_resp.hovered() {
+                                        ui.painter().rect_filled(play_r, 4, pal.accent_soft);
+                                    }
+                                    draw_vlc_icon(
+                                        ui.painter(),
+                                        play_r.center(),
+                                        13.,
+                                        1.5,
+                                        if play_resp.hovered() { pal.accent } else { pal.icon_default },
+                                        VlcIcon::Play,
+                                    );
+                                    if play_resp
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .on_hover_text("Play playlist")
+                                        .clicked()
+                                    {
+                                        play = Some(id.clone());
+                                    }
+                                    }
+                                    if sidebar_media_row(
+                                        ui, tiles,
+                                        &pal,
+                                        ("pl", id),
+                                        VlcIcon::Playlist,
+                                        name,
+                                        0.,
+                                        true,
+                                        |ui| {
+                                            ui.set_width(210.);
                                             if bar::icon_menu_item(
                                                 ui,
-                                                "Add Current Item",
-                                                VlcIcon::Add,
+                                                "Play",
+                                                VlcIcon::Play,
                                                 pal.accent,
                                                 "",
                                             ) {
                                                 c.action_mut().vlc_action =
-                                                    Some(ShellAction::AddToPlaylist {
-                                                        playlist_id: id.clone(),
-                                                        item_path: cur.display().to_string(),
-                                                    });
-                                                s.osd_push("Added current item to playlist");
+                                                    Some(ShellAction::PlayPlaylist(id.clone()));
                                             }
-                                        }
-                                        ui.separator();
-                                        if bar::icon_menu_item(
-                                            ui,
-                                            "Properties & Metadata",
-                                            VlcIcon::Info,
-                                            pal.icon_default,
-                                            "",
-                                        ) {
-                                            s.dialog = Some(menus::Dialog::Info);
-                                        }
-                                        if bar::icon_menu_item(
-                                            ui,
-                                            "Delete Playlist",
-                                            VlcIcon::Remove,
-                                            pal.text_secondary,
-                                            "",
-                                        ) {
-                                            c.action_mut().vlc_action =
-                                                Some(ShellAction::DeletePlaylist(id.clone()));
-                                        }
-                                    },
-                                ) {
-                                    s.sidebar_playlist = Some((id.clone(), name.clone()));
-                                }
-                            });
-                        }
+                                            if bar::icon_menu_item(
+                                                ui,
+                                                "Favorite",
+                                                VlcIcon::Favorite,
+                                                pal.accent,
+                                                "",
+                                            ) {
+                                                c.action_mut().vlc_action =
+                                                    Some(ShellAction::ToggleFavourite(id.clone()));
+                                            }
+                                            if bar::icon_menu_item(
+                                                ui,
+                                                "Shuffle",
+                                                VlcIcon::Shuffle,
+                                                pal.icon_default,
+                                                "",
+                                            ) {
+                                                c.action_mut().vlc_action =
+                                                    Some(ShellAction::ShufflePlaylist(id.clone()));
+                                            }
+                                            if bar::icon_menu_item(
+                                                ui,
+                                                "Export Playlist",
+                                                VlcIcon::Save,
+                                                pal.icon_default,
+                                                "",
+                                            ) {
+                                                c.action_mut().vlc_action =
+                                                    Some(ShellAction::SavePlaylistToFile);
+                                            }
+                                            if let Some(ref cur) = active_media {
+                                                if bar::icon_menu_item(
+                                                    ui,
+                                                    "Add Current Item",
+                                                    VlcIcon::Add,
+                                                    pal.accent,
+                                                    "",
+                                                ) {
+                                                    c.action_mut().vlc_action =
+                                                        Some(ShellAction::AddToPlaylist {
+                                                            playlist_id: id.clone(),
+                                                            item_path: cur.display().to_string(),
+                                                        });
+                                                    s.osd_push("Added current item to playlist");
+                                                }
+                                            }
+                                            ui.separator();
+                                            if bar::icon_menu_item(
+                                                ui,
+                                                "Properties & Metadata",
+                                                VlcIcon::Info,
+                                                pal.icon_default,
+                                                "",
+                                            ) {
+                                                s.properties_playlist_id = Some(id.clone());
+                                                s.dialog = Some(menus::Dialog::PlaylistProperties);
+                                            }
+                                            if bar::icon_menu_item(
+                                                ui,
+                                                "Delete Playlist",
+                                                VlcIcon::Remove,
+                                                pal.text_secondary,
+                                                "",
+                                            ) {
+                                                c.action_mut().vlc_action =
+                                                    Some(ShellAction::DeletePlaylist(id.clone()));
+                                            }
+                                        },
+                                    ) {
+                                        s.sidebar_playlist = Some((id.clone(), name.clone()));
+                                    }
+                                };
+                                if tile { playlist_item(ui); } else { ui.horizontal(playlist_item); }
+                            }
+                        });
                         if count == 0 {
                             ui.weak(if query.is_empty() {
                                 "No saved playlists"
@@ -2044,8 +2131,7 @@ pub(super) fn saved_playlists(
         });
 }
 
-/// Right floating panel matching Figma page_027_0 & page_027_4:
-fn list_time(seconds: f64, millis: bool) -> String {
+pub(super) fn list_time(seconds: f64, millis: bool) -> String {
     let ms = (seconds * 1000.).round() as u64;
     let t = ms / 1000;
     let mut label = format!("{:02}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60);
@@ -2157,7 +2243,6 @@ fn tree_rows(queue: &[valor_player::PlayerQueueEntry], collapsed: &std::collecti
     let mut parents = Vec::new();
     for (index, entry) in queue.iter().enumerate() {
         parents.clear();
-        // Never turn a URL, access token or query parameter into a folder label.
         if !entry.path.to_string_lossy().contains("://") {
             parents.extend(entry.path.ancestors().skip(1).take_while(|p| p.file_name().is_some()).take(4));
             parents.reverse();

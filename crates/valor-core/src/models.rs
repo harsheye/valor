@@ -18,7 +18,6 @@ pub struct PeerMetadata {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MediaItem {
-    /// The host has already classified this item. Local files have no peer metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_metadata: Option<PeerMetadata>,
     pub id: String,

@@ -127,7 +127,6 @@ fn hardware_single_and_multi_variant_hls() {
         eprintln!("Skipping GPU check, no Quick Sync or NVENC adapter available");
         return;
     }
-    // Exercise Quick Sync while the optional CUDA resize probe warms up.
     for (encoder, supported) in [("qsv", avail.qsv), ("nvenc", avail.nvenc)] {
         if supported {
             check_hls(encoder, 720, &avail);

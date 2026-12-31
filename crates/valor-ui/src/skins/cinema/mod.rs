@@ -261,7 +261,6 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
     let colors = controller.tokens();
     let mut tk = panel_tokens(win_rect, colors);
     if crate::player_ui::fullscreen_layout(&ctx, controller.fullscreen) {
-        // Keep popovers and the timeline aligned with the lower fullscreen row.
         let shift = tk.px(22.);
         tk.control_row_bottom -= shift;
         tk.seekbar_bottom -= shift;
@@ -278,7 +277,6 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         .as_ref()
         .map(|i| i.id.clone())
         .unwrap_or_default();
-    // The playback queue owns EOF, including repeat and exit behavior.
     if controller.events().iter().any(|ev| matches!(ev, PlayerEvent::ItemChanged(_))) {
         state.dismissed_next_ep_for_item = None;
         state.dismissed_intro_for_item = None;
@@ -297,7 +295,6 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         state.last_pause_at = Some(Instant::now());
     }
 
-    // Expire seek_hold once mpv catches up or 900ms elapses
     if let Some((held, ts)) = state.seek_hold {
         if ts.elapsed() > Duration::from_millis(900)
             || ((controller.current_time - held).abs() < 1.5 && ts.elapsed() > Duration::from_millis(120))
@@ -329,9 +326,6 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
     let seeking = controller.snapshot().seek_in_progress;
     crate::player_ui::poll_skip_transition(controller.ui_state_mut(), seeking);
 
-    // Playback error overlay: the Cinema skin previously rendered no
-    // error state at all — a failed stream just showed black. Show the
-    // friendly message with Retry (fresh retry budget) and Back.
     if let Some(raw_err) = controller.error().map(|s| s.to_string()) {
         match crate::playback_dialog::themed(ui.ctx(), &raw_err, controller.tokens().skin.id == "netflix") {
             Some(crate::playback_dialog::Choice::Retry) => {
@@ -344,19 +338,6 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         }
     }
 
-    // The full-window canvas interact below is allocated *before* the
-    // panels in this same frame. egui gives the wheel to the topmost
-    // hovered widget that wants scrolling — that is the panels'
-    // ScrollAreas (explicitly enable_scrolling + bounded max_height).
-    // But a full-window Sense::click() canvas also *contains* the
-    // pointer, and ScrollArea only claims the wheel when the pointer is
-    // inside it on the frame it is built; with the canvas allocated
-    // first, the canvas wins the "hovered" contest and the wheel scroll
-    // was silently swallowed (reported: Audio/Subtitles lists don't
-    // scroll). Guard: while any panel is open, don't register the
-    // full-window canvas interact at all — the panel is the only
-    // interactive surface, and clicks outside it still fall through to
-    // the close-on-outside logic below.
     let panel_open_now = cast_t > 0. || state.active_panel.is_some() || state.volume_popup_open;
     let canvas_resp = if panel_open_now {
         ui.interact(
@@ -595,8 +576,6 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         }
     }
 
-    // Only offer Skip Intro/Recap/Preview/Credits once playback is active, settled, and buffered
-    // so buttons never appear over a black loading frame or stale transition frame.
     let skip_ready = controller.snapshot().state == PlaybackState::Playing
         && controller.duration > 1.0
         && !controller.snapshot().seek_in_progress
@@ -738,7 +717,6 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
                     state.panel_hover_leave_at = None;
                 }
             }
-            // Match the visible bounds and stroke of the neighboring 256-unit SVGs.
             let stroke = size / 16.;
             ui.painter().circle_stroke(stats.center(), size * 0.34, Stroke::new(stroke, color));
             ui.painter().text(stats.center(), Align2::CENTER_CENTER, "?",
@@ -952,7 +930,6 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
             hover_trigger_rect = Some(as_rect);
         }
 
-        // Series-only controls (hover activates Episodes / Next Episode preview; click opens the preview immediately)
         if has_series {
             rx -= tk.right_group_gap;
 
@@ -1033,7 +1010,6 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
 
         state.panel_hover = current_hover;
 
-        // Center title cleanly between left transport cluster and right controls
         let title_left = vol_rect.right() + tk.px(24.0);
         let title_right = rx - tk.px(24.0);
         let title_max_w = (title_right - title_left).max(0.0);
@@ -1105,14 +1081,12 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
 
     controller.show_window_actions(ui, win_rect);
     let mut active_panel_rect: Option<Rect> = None;
-    // Smooth open/close: panels fade + slide up on show and fade out on hide.
     let closing_panel = if state.active_panel.is_none() && state.panel_anim_closing_at.is_some() {
         state.panel_anim_last_shown.filter(|_| !prefers_reduced).filter(|_| !panel_is_finished_closing(&state))
     } else {
         None
     };
     let shown_panel = state.active_panel.or(closing_panel);
-    // Only the automatic credits card owns a countdown. Manual previews never advance.
     let countdown_visible = show_next_ep_auto && shown_panel.is_none() && cast_t == 0.
         && !state.is_dragging_seek && !controller.snapshot().seek_in_progress
         && !controller.ui_state().is_seeking && !esc_req && !next_ep_req;
@@ -1204,7 +1178,6 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         }
     } else if countdown_visible {
         if let Some(ref nep) = next_ep_opt {
-            // Playback time naturally stops while paused or buffering.
             let start = state.next_ep_countdown_started.get_or_insert(controller.current_time);
             *start = start.min(controller.current_time);
             let elapsed = controller.current_time - *start;
@@ -1243,7 +1216,6 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
             i.pointer.hover_pos().is_some_and(|p| {
                 active_panel_rect.is_some_and(|r| r.expand(tk.px(12.0)).contains(p))
                     || hover_trigger_rect.is_some_and(|mut trigger| {
-                        // Keep the path from the button to the popup open.
                         if let Some(panel) = active_panel_rect {
                             trigger.min.y = trigger.min.y.min(panel.bottom());
                         }
@@ -1966,7 +1938,6 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1920., 1080.));
         let tk = CinemaTokens::for_viewport(screen, tokens.accent);
         for pos in [
-            // macOS reserves the upper left for the native window controls.
             Pos2::new(tk.top_back_left, tk.top_back_top)
                 + Vec2::splat(tk.top_back_glyph / 2.),
             Pos2::new(960., screen.bottom() - tk.seekbar_bottom),

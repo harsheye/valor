@@ -25,7 +25,6 @@ impl tracing::field::Visit for Entry {
     fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
         if field.name() == "token" { self.token = Some(value); }
     }
-    // Never format arbitrary messages, media paths, URLs, credentials or errors.
     fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
 }
 
@@ -104,7 +103,6 @@ fn system(opts: &Options, level: Level, line: &str) {
         Level::INFO => libc::LOG_INFO, _ => libc::LOG_DEBUG,
     };
     if let Ok(text) = std::ffi::CString::new(format!("{}: {line}", opts.identity())) {
-        // Fixed format and a live NUL-terminated argument for the duration of the call.
         unsafe { libc::syslog(facility | priority, c"%s".as_ptr(), text.as_ptr()) };
     }
 }

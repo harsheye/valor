@@ -1,5 +1,3 @@
-//! Plan the first minute of playable content. Byte positions are estimates,
-//! never decoder seek targets. The container header is always required.
 use super::PAGE;
 
 #[derive(Clone, Default)]
@@ -10,7 +8,6 @@ pub struct Opening {
 }
 
 impl Opening {
-    // Only skip a contiguous prefix. A cold open before an intro is playable.
     pub(super) fn start(&self, header: Option<f64>) -> f64 {
         let mut skips = self.skips.clone();
         skips.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -39,15 +36,12 @@ impl Opening {
         for (start, end) in skips {
             if start > at {
                 let take = left.min(start - at);
-                // Include the shared landing page so the decoder can start
-                // at the end of a skip. Do not round the one-minute cap up.
                 let first = (at * rate) as u64 / PAGE;
                 let last = ((at + take) * rate) as u64 / PAGE;
                 for index in first..last {
                     if index > 0 && pages.last() != Some(&(index * PAGE)) {
                         pages.push(index * PAGE);
                     }
-                    // Bound work even for a malformed duration / huge ZIP64.
                     if pages.len() >= 2048 {
                         return pages;
                     }
@@ -79,8 +73,6 @@ fn element(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
     data.split_at_checked(usize::try_from(size).ok()?)
 }
 
-// Use the next file's own duration, even if it has never been played.
-// A Matroska SeekHead can mention Info before the real Info element.
 pub(super) fn duration(data: &[u8]) -> Option<f64> {
     let valid = |s: &f64| s.is_finite() && *s > 1. && *s < 86400.;
     if data.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {

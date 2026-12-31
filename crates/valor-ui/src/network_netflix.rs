@@ -47,8 +47,9 @@ fn header(ui: &mut Ui, state: &mut ShellState, t: &ShellTokens, action: &mut She
     let outcome = state.sync_outcome();
     let stacked = width < 460.;
     let (row, _) = ui.allocate_exact_size(vec2(width, if stacked { 92. } else { 50. }), Sense::hover());
-    let title = ui.painter().text(row.left_top()+vec2(0.,23.), Align2::LEFT_CENTER,
-        "Network",FontId::proportional(if stacked {24.} else {28.}),t.text_primary);
+    let text = ui.painter().layout_no_wrap("Network".into(), FontId::proportional(if stacked {24.} else {28.}), t.text_primary);
+    let title = Align2::LEFT_CENTER.anchor_size(row.left_top() + vec2(0.,23.), text.size());
+    crate::motion::paint_text_reveal(ui, text, title.min, t.text_primary, 0.);
     paint_status_badge_at(ui.painter(),title.right_center()+vec2(12.,0.),Align2::LEFT_CENTER,status_label,status_tone,t);
     let right = if stacked { row.center().x+62. } else { row.right() };
     let y = row.top()+if stacked {70.} else {23.};
@@ -88,7 +89,6 @@ fn header(ui: &mut Ui, state: &mut ShellState, t: &ShellTokens, action: &mut She
     }
 }
 
-// IDs are shared with the LAN deep links. Only display order changes.
 const TABS: [(usize, &str); 4] = [
     (0, "Sources"),
     (1, "Your server"),
@@ -98,7 +98,16 @@ const TABS: [(usize, &str); 4] = [
 
 fn navigation(ui: &mut Ui, state: &mut ShellState, t: &ShellTokens) {
     let sections = TABS;
-    // Align the tab surface with the cards inside the scroll gutter.
+    if t.skin.id == "tissuepaper" {
+        ui.horizontal_wrapped(|ui| {
+            for (id,name) in sections {
+                if crate::skins::tissuepaper::pill(ui,t,name,state.network_active_section == id).clicked() {
+                    state.network_active_section = id;
+                }
+            }
+        });
+        return;
+    }
     let full_w = ui.available_width().max(160.);
     let (bar, _) = ui.allocate_exact_size(vec2(full_w, 50.), Sense::hover());
     let p = ui.painter().clone();
@@ -223,7 +232,11 @@ pub(super) fn render(
     let ui = &mut page;
     ui.spacing_mut().item_spacing.y = 0.;
     header(ui, state, &t, action);
-    if bounds.width() >= 870. {
+    if t.skin.id == "tissuepaper" {
+        ui.add_space(8.);
+        navigation(ui,state,&t);
+        ui.add_space(12.);
+    } else if bounds.width() >= 870. {
         let rect = Rect::from_center_size(pos2(bounds.center().x+20.,bounds.top()+25.),vec2(420.,50.));
         let mut tabs = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(Layout::top_down(Align::Min)));
         navigation(&mut tabs, state, &t);

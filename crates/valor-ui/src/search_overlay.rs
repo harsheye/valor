@@ -501,9 +501,6 @@ fn letter_badge_color(title: &str) -> Color32 {
     PALETTE[hash % PALETTE.len()]
 }
 
-/// Exact palette from the reference mock: deep-red signal on near-black
-/// panels. These override the skin accent inside the search modal only so
-/// it matches the reference pixel-for-pixel regardless of the active skin.
 pub const RED: Color32 = Color32::from_rgb(0xE9, 0x06, 0x24);
 pub const RED_BRIGHT: Color32 = Color32::from_rgb(0xFF, 0x0C, 0x2B);
 pub const RED_DARK: Color32 = Color32::from_rgb(0xB8, 0x04, 0x1C);
@@ -542,8 +539,6 @@ fn fmt_watched_meta(watched: usize, total: usize) -> String {
     format!("{watched}/{total} watched · {total} eps")
 }
 
-/// Wide 16:9 backdrop thumb. Uses the real extracted thumbnail when one is
-/// ready; falls back to a darkened letter tile so rows never look empty.
 fn paint_thumb(
     ui: &Ui,
     state: &ShellState,
@@ -600,8 +595,6 @@ fn paint_thumb(
     );
 }
 
-/// Row chevron rotated -90° (closed) / 0° (open), drawn as a polyline so it
-/// renders identically in every font setup.
 fn paint_chevron(painter: &egui::Painter, center: Pos2, open: bool, color: Color32) {
     let pts: Vec<Pos2> = if open {
         vec![
@@ -619,7 +612,6 @@ fn paint_chevron(painter: &egui::Painter, center: Pos2, open: bool, color: Color
     painter.add(Shape::line(pts, Stroke::new(1.8, color)));
 }
 
-/// Selected row: red border + soft red wash, like the mock's active state.
 fn row_paint(painter: &egui::Painter, rect: Rect, is_sel: bool, hovered: bool, t: &ShellTokens) {
     if t.skin.id == "vlc" {
         if is_sel || hovered {
@@ -643,7 +635,6 @@ fn row_paint(painter: &egui::Painter, rect: Rect, is_sel: bool, hovered: bool, t
     }
 }
 
-/// Section heading: red tick + bold uppercase label + muted count.
 fn section_heading(ui: &mut Ui, t: &ShellTokens, label: &str, count: usize) {
     if t.skin.id == "vlc" { return; }
     ui.horizontal(|ui| {
@@ -724,7 +715,6 @@ pub fn render_search_header_input(
         StrokeKind::Inside,
     );
     }
-    // Magnifier, left inside the field.
     let mag_c = pos2(slot.min.x + 17.0, slot.center().y - 1.0);
     let mag_col = if _tc.skin.id == "vlc" {Color32::from_rgb(141,234,209)} else if classic {_tc.accent} else if focused { RED_BRIGHT } else { Color32::WHITE };
     ui.painter().circle_stroke(mag_c, 5.5, Stroke::new(1.5, mag_col));
@@ -748,7 +738,6 @@ pub fn render_search_header_input(
             .align(Align2::LEFT_CENTER)
             .desired_width(text_r.width()),
     );
-    // Clear button (×) — full-height hit strip on the right edge.
     if vlc || !state.search_query.is_empty() {
         let clear_r = Rect::from_min_size(
             pos2(slot.max.x - 32.0, slot.min.y),
@@ -785,7 +774,6 @@ pub fn render_search_header_input(
     if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
         on_submit();
     }
-    // Publish the field rect so the dropdown anchors flush beneath it.
     ui.ctx()
         .data_mut(|d| d.insert_temp(egui::Id::unique("valor_search_bar_rect"), slot));
     if resp.has_focus() {
@@ -804,8 +792,6 @@ fn fmt_runtime(secs: f64) -> String {
     }
 }
 
-// The input and results live on separate layers. Share one clock so typing
-// during the reveal keeps the two surfaces attached without restarting it.
 pub(crate) fn opening(ui: &Ui, reduced: bool) -> f32 {
     crate::motion::popup(ui, egui::Id::unique("search_surface_open"), reduced)
 }
@@ -822,9 +808,6 @@ pub fn render_search_overlay(
     textures: &mut LruTextureCache,
     action: &mut ShellAction,
 ) {
-    // Modal-gated themes (Default family + Netflix): the anchored
-    // dropdown only paints as the continuation of the centered modal
-    // card. Inline typing can no longer summon it under the titlebar.
     if (_tokens.search_dropdown_modal_gated || _tokens.skin.id == "vlc")
         && state.active_popup != Some(crate::shell_state::ActivePopupMenu::SmallSearch)
     {
@@ -862,9 +845,6 @@ pub fn render_search_overlay(
         (search_r.center().x - drop_w * 0.5)
             .clamp(window_rect.left() + 12.0, (window_rect.right() - drop_w - 12.0).max(12.0))
     });
-    // Modal mode: the dropdown continues the search card directly (the
-    // card's bottom corners open up and this surface takes over), so it
-    // starts flush under the input. Standalone mode: anchored drop.
     let drop_y = modal_bounds.map(|r| if _tokens.skin.id == "vlc" { r.top() } else { search_r.bottom() + 9.0 })
         .unwrap_or_else(|| (search_r.max.y - 8.0).min(window_rect.bottom() - 140.0));
     let max_h = (window_rect.bottom() - drop_y - 20.0).clamp(150.0, if _tokens.skin.id == "vlc" { 560. } else { 450. });
@@ -1310,7 +1290,6 @@ pub fn render_search_overlay(
                                             );
                                             let arrow_r = Rect::from_center_size(arrow_c, vec2(28.0, 28.0));
 
-                                            // Wide 16:9 backdrop thumb (reference rows are ~76×44).
                                             let thumb_w = if vlc { 92.0 } else { 50.0 };
                                             let thumb_h = thumb_w * 9.0 / 16.0;
                                             let thumb_r = Rect::from_min_size(
@@ -1323,8 +1302,6 @@ pub fn render_search_overlay(
 
                                             let title_x = thumb_r.max.x + 9.0;
 
-                                            // Right meta block: watched counter on top,
-                                            // progress track beneath (series rows only).
                                             let meta_txt = if ms.matched_by_episode {
                                                 format!(
                                                     "{} matching episode{}",
@@ -1622,8 +1599,6 @@ pub fn render_search_overlay(
                                                     ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                                                 }
                                                 row_paint(ui.painter(), r, is_sel, resp.hovered(), _tokens);
-                                                // Movies/Videos: thumb starts near the
-                                                // row's left edge (no chevron column).
                                                 let thumb_w = if vlc { 92.0 } else { 50.0 };
                                                 let thumb_h = thumb_w * 9.0 / 16.0;
                                                 let thumb_r = Rect::from_min_size(

@@ -40,7 +40,6 @@ pub fn check_airplay_access(ip: &str, port: u16) -> Result<(), String> {
     write!(socket, "GET /server-info HTTP/1.1\r\nHost: {ip}:{port}\r\nAccept: application/x-apple-binary-plist\r\nConnection: close\r\n\r\n")
         .map_err(|e| e.to_string())?;
     match receiver_status(socket) {
-        // Some older video receivers implement /play but not /server-info.
         Err(e) if e.contains("HTTP 404") || e.contains("HTTP 405") => Ok(()),
         result => result,
     }

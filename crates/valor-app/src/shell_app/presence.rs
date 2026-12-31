@@ -1,4 +1,3 @@
-//! Discord IPC runs off the UI thread. Only publish the type of playback.
 use discord_rich_presence::{activity::Activity, DiscordIpc, DiscordIpcClient};
 use std::sync::mpsc;
 use valor_ui::{shell::ApiConnectionStatus as Status, shell_state::ShellState};
@@ -87,7 +86,6 @@ impl Presence {
                 Err(error) => return report(error),
             };
             report(Status::Active);
-            // A check alone never publishes an activity.
             if activity.is_some() {
                 for next in std::iter::once(activity).chain(rx) {
                     let Some(label) = next else { break };

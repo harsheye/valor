@@ -56,7 +56,6 @@ impl TrackPopup {
         let Some((key, label)) = track else { return };
         if self.last.replace(key) == Some(key) || !enabled { return; }
         let title = label.trim();
-        // Never expose a stream address, filesystem path or query in a desktop popup.
         let title = if title.is_empty() || title.contains(['/', '\\', '?', '@', '='])
             || title.chars().any(char::is_control) {
             "Media playback".to_owned()
@@ -74,7 +73,6 @@ impl TrackPopup {
             let badge = playback_badge(settings, player.state, music.playing(), music.paused_for_badge());
             if self.badge != badge {
                 extern "C" { fn valor_playback_badge(state: u8); }
-                // SAFETY: eframe calls this update on AppKit's main thread.
                 unsafe { valor_playback_badge(badge) };
                 self.badge = badge;
                 tracing::debug!(badge, "Updated Dock playback badge");

@@ -31,9 +31,6 @@ pub fn dm_mono_regular(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(FAMILY_DM_MONO.into()))
 }
 
-/// Register bundled static Inter (Light/Regular/Medium/SemiBold/Bold) and
-/// DM Mono (Regular) weights into an existing `FontDefinitions` without
-/// clobbering other app font families.
 pub fn register_into(defs: &mut FontDefinitions) {
     let entries: &[(&str, &[u8])] = &[
         (
@@ -79,8 +76,6 @@ pub fn register_into(defs: &mut FontDefinitions) {
     }
 }
 
-/// Install VLC design fonts on the given egui context (idempotent).
-/// Ensures `cnx_theme` fonts remain intact as well.
 pub fn install_vlc_fonts(ctx: &Context) {
     let flag_id = egui::Id::unique("vlc_fonts_installed_v1");
     if ctx.data(|d| d.get_temp::<bool>(flag_id)).unwrap_or(false) {
@@ -88,8 +83,6 @@ pub fn install_vlc_fonts(ctx: &Context) {
     }
     ctx.data_mut(|d| d.insert_temp(flag_id, true));
 
-    // Delegate through `install_cnx_fonts` first if not yet run so both sets
-    // of font families share a single `FontDefinitions` update.
     crate::cnx_theme::install_cnx_fonts(ctx);
 }
 

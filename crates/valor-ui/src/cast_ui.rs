@@ -119,7 +119,6 @@ pub(crate) fn cast_toggle(ui: &Ui, rect: Rect, size: f32, t: f32) -> Rect {
     Rect::from_center_size(rect.center(), size * vec2(1. + 0.12 * squash, 1. - 0.42 * squash))
 }
 
-// Arm hover dismissal on the trigger frame, before the panel starts animating.
 pub(crate) fn track_cast_hover(ctx: &egui::Context) {
     ctx.data_mut(|d| d.insert_temp(Id::unique("cinema_cast_hover"), None::<f64>));
 }
@@ -171,7 +170,6 @@ fn render_picker(ui: &mut Ui, window_rect: Rect, state: &mut ShellState, tokens:
         .cloned()
         .collect();
 
-    // Per-protocol counts for the filter rail (All = every discovered device).
     let filter_counts: Vec<usize> = filters
         .iter()
         .map(|f| match f.1 {
@@ -237,7 +235,6 @@ fn render_picker(ui: &mut Ui, window_rect: Rect, state: &mut ShellState, tokens:
         let rect = Rect::from_min_size(pos2(right - modal_w, top), size);
         crate::skins::cinema::panels::panel_rect_with_anim(rect, open_t, &tk)
     } else if motion.is_some() {
-        // Keep the close button over the original Cast button as the list grows.
         let corner = anchor - inset;
         let left = (corner.x - modal_w).max(window_rect.left() + 8.);
         let top = corner.y.max(window_rect.top() + 8.);
@@ -274,7 +271,6 @@ fn render_picker(ui: &mut Ui, window_rect: Rect, state: &mut ShellState, tokens:
             ui.allocate_rect(modal_rect, Sense::click());
             if !cinema { paint_modal_card(ui, modal_rect, 20, tokens); }
 
-            // Accent wash along the top edge of the card (dark mode only).
             if let Some(tk) = panel {
                 ui.painter().rect_filled(modal_rect, tk.panel_radius, tk.panel_bg);
                 crate::skins::cinema::panels::apply_dark_scrollbar_style(ui, &tk);
@@ -292,7 +288,6 @@ fn render_picker(ui: &mut Ui, window_rect: Rect, state: &mut ShellState, tokens:
             }
             let scroll_key = ("cast_body",state.cast_filter_proto,state.cast_options_expanded);
             let content = |cui: &mut Ui| {
-            // Keep custom-painted controls inside the scrolling viewport.
                 let clipped = cui.new_child(egui::UiBuilder::new().max_rect(cui.max_rect()));
                 let ui = &clipped;
 
@@ -323,7 +318,6 @@ fn render_picker(ui: &mut Ui, window_rect: Rect, state: &mut ShellState, tokens:
 
             cui.add_space(14.0);
 
-            // Filter rail: sliding accent indicator + per-protocol device counts.
             let (track_r, _) = cui.allocate_exact_size(vec2(cui.available_width(), 38.0), Sense::hover());
             if cinema {
                 ui.painter().hline(track_r.x_range(),track_r.bottom()-1.,Stroke::new(1.,tokens.divider));
@@ -341,8 +335,6 @@ fn render_picker(ui: &mut Ui, window_rect: Rect, state: &mut ShellState, tokens:
             let seg_w = (track_r.width() - pad * 2.0 - gap * (filters.len() as f32 - 1.0))
                 / filters.len() as f32;
             let sel = state.cast_filter_proto.min(filters.len().saturating_sub(1));
-            // Same arke glide easing as the library tabs (0.18s quintic
-            // ease-out); reduce-motion snaps instantly.
             let anim_x = if state.settings_reduce_motion {
                 track_r.left() + pad + sel as f32 * (seg_w + gap)
             } else {
@@ -462,7 +454,6 @@ fn render_picker(ui: &mut Ui, window_rect: Rect, state: &mut ShellState, tokens:
                         if let Some(tk) = panel {
                             netflix_cast::player_device(ui, &row_resp, dev, is_connected, &tk);
                         } else {
-                            // Connected rows get a solid accent rail + tint; others lift on hover.
                             ui.painter().rect(
                                 row_r,
                                 CornerRadius::same(14),
@@ -510,7 +501,6 @@ fn render_picker(ui: &mut Ui, window_rect: Rect, state: &mut ShellState, tokens:
                                 }
                             } else {
                             rui.horizontal_centered(|ui| {
-                                // Presence dot + device glyph tile.
                                 let (dev_ico_r, _) =
                                     ui.allocate_exact_size(vec2(42.0, 42.0), Sense::hover());
                                 ui.painter().rect(
@@ -616,7 +606,6 @@ fn render_picker(ui: &mut Ui, window_rect: Rect, state: &mut ShellState, tokens:
 
             cui.add_space(12.);
 
-            // Options disclosure — 44px target, icon tile, live preset summary.
             let (tog_r, tog_resp) =
                 cui.allocate_exact_size(vec2(cui.available_width(), 44.0), Sense::click());
             if tog_resp.hovered() {
@@ -687,7 +676,6 @@ fn render_picker(ui: &mut Ui, window_rect: Rect, state: &mut ShellState, tokens:
                 _ => "Auto",
             };
             let summary_txt = format!("{res_summary} · {enc_summary}");
-            // Active-preset chip on the right, then the disclosure chevron.
             if let Some(tk) = panel {
                 if tog_r.width() > 320. {
                     ui.painter().text(tog_r.right_center() - vec2(32., 0.), Align2::RIGHT_CENTER,
@@ -765,7 +753,6 @@ fn render_picker(ui: &mut Ui, window_rect: Rect, state: &mut ShellState, tokens:
                 ui.ctx().transform_layer_shapes(ui.layer_id(), egui::emath::TSTransform::new(
                     center.to_vec2() - pivot.to_vec2() * scale, scale));
 
-                // Paint after scaling the card so the toggle stays full size.
                 let hit = Rect::from_center_size(center, vec2(36., 36.));
                 let close = ui.interact(hit, Id::unique("player_cast_close"), Sense::click())
                     .on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Close Cast");
@@ -791,7 +778,6 @@ fn render_picker(ui: &mut Ui, window_rect: Rect, state: &mut ShellState, tokens:
         let inside = pointer.is_some_and(|p| {
             modal_rect.expand(tk.px(12.)).contains(p) || bridge.expand(tk.px(6.)).contains(p)
         });
-        // Keyboard-opened panels stay open until a pointer enters the panel or trigger.
         let key = Id::unique("cinema_cast_hover");
         if !state.cast_modal_open {
             ui.ctx().data_mut(|d| d.remove::<Option<f64>>(key));
@@ -802,7 +788,6 @@ fn render_picker(ui: &mut Ui, window_rect: Rect, state: &mut ShellState, tokens:
             ui.ctx().data_mut(|d| d.insert_temp(key, Some(left)));
             let remaining = 0.065 - (now - left);
             if remaining <= 0. {
-                // Moving away hides the picker without cancelling a cast in progress.
                 state.cast_modal_open = false;
                 ui.ctx().data_mut(|d| d.remove::<Option<f64>>(key));
                 ui.ctx().request_repaint();

@@ -48,8 +48,6 @@ pub(crate) fn controls_alpha(ctx: &egui::Context, visible: bool, reduced: bool) 
     t * t * (3. - 2. * t)
 }
 
-// mpv measures subtitle margins in a 720-unit reference frame.
-// mpv composites captions before the player crops and scales the framebuffer.
 pub fn set_subtitle_transform(ctx: &egui::Context, token: u64, offset: f32, scale: f32, lower_edge: f32) {
     let id = Id::unique("subtitle_transform");
     let transform = (token, offset, scale, lower_edge);
@@ -393,8 +391,6 @@ pub(crate) fn paint_cache_ranges(
         return;
     }
     let painter = ui.painter();
-    // Darken the uncached base slightly so disk (soft white) and RAM (bright white)
-    // ranges stand out clearly against uncached segments on every skin.
     painter.rect_filled(
         track,
         radius,
@@ -491,8 +487,6 @@ fn darken_rgb(color: Color32, factor: f32, alpha: f32) -> Color32 {
     )
 }
 
-/// Paint backward-cached portions directly onto the played bar as darker shades
-/// of `accent`, keeping the timeline a clean single row with nothing underneath.
 pub(crate) fn paint_cached_back_tint(
     ui: &Ui,
     track: Rect,
@@ -602,9 +596,6 @@ pub fn show_cnx_player(
 
     let active_panel = active_player_panel(state);
 
-    // Quality switching only exists for network streams; local files
-    // have one native resolution, so the selector (and its pill space)
-    // is hidden entirely.
     let show_quality_btn = snapshot
         .path
         .as_deref()
@@ -631,7 +622,6 @@ pub fn show_cnx_player(
 
     if let Some((held, ts)) = state.seek_hold {
         if state.skip_transition.is_some() {
-            // A skip in flight owns the held position until it settles.
         } else if ts.elapsed() > Duration::from_millis(900)
             || ((snapshot.position_secs - held).abs() < 1.5 && ts.elapsed() > Duration::from_millis(160))
         {
@@ -1332,8 +1322,6 @@ pub fn show_cnx_player(
                         font_outfit_semibold(12.0),
                         TEXT_SECONDARY,
                     );
-                    // Auto row subtitle: where Auto landed + why (live
-                    // throughput). Snapshot carries both from player core.
                     if snapshot.active_quality.eq_ignore_ascii_case("auto") || snapshot.auto_quality_height > 0 {
                         let sub = if snapshot.auto_quality_height > 0 {
                             format!("Auto · {}p · {:.1} Mbps", snapshot.auto_quality_height, snapshot.measured_bw_kbps as f64 / 1000.0)
@@ -2792,8 +2780,6 @@ fn handle_cnx_segment_skip(
     let mut prompt_rendered = false;
     let mut matched_seg: Option<(String, String, f64, bool, bool)> = None;
 
-    // Wait until playback is active, not seeking, and (for network streams) has buffered data
-    // so Skip Intro/Credits never flashes over a black loading frame or old media transition.
     if snapshot.state == PlaybackState::Playing
         && snapshot.duration_secs > 1.0
         && !state.is_seeking
@@ -2830,9 +2816,6 @@ fn handle_cnx_segment_skip(
         }
     }
 
-    // The same end-of-episode window used by the cinema player when
-    // there is no explicit credits marker.
-    // Only show the fallback end-of-episode prompt when playback is ready and buffered.
     if matched_seg.is_none()
         && snapshot.state == PlaybackState::Playing
         && !state.is_seeking
@@ -2864,8 +2847,6 @@ fn handle_cnx_segment_skip(
         let total_secs = 5.0_f32;
         if elapsed >= total_secs {
             state.active_skip_prompt_started = None;
-            // ZIP intro skips run on media time. A five-second wall-clock
-            // prompt starting three seconds early must not cancel that skip.
             if !is_credits && should_auto && snapshot.path.as_deref().and_then(|p| p.to_str())
                 .is_some_and(|p| p.starts_with("http://127.0.0.1:") && p.contains("/valor-zip/"))
             {
@@ -2897,10 +2878,6 @@ fn handle_cnx_segment_skip(
             let mut watch = false;
             let mut skip = false;
             if next {
-                // Full-bleed Next Episode poster backdrop, top-left live credits PiP with no
-                // Watch Credits badge, animated 5-level rating pill anchored at the PiP's
-                // bottom-right corner edge (2 left, Handshake center, 2 right), zero text below,
-                // and bottom-right Watch Credits (normal) + Next Episode (solid white with red bar).
                 let next_ep = state.series_data.as_ref().and_then(|s| s.next_episode.as_ref());
                 let rating_str_key = state
                     .bookmark_fingerprint
@@ -2925,7 +2902,6 @@ fn handle_cnx_segment_skip(
                     win_rect.min + vec2(32. * scale, 28. * scale),
                     vec2(pip_w, pip_h),
                 );
-                // Paint full-bleed Next Episode poster around the PiP cutout when available.
                 let poster_tex = next_ep
                     .and_then(|ep| state.episode_thumbnails.get(&ep.id).copied())
                     .and_then(|tex_id| {
@@ -2941,7 +2917,6 @@ fn handle_cnx_segment_skip(
                 ));
                 if let Some((tex_id, tex_size)) = poster_tex {
                     let uv = crate::skins::cinema::next_ep::cover_uv(win_rect, tex_size);
-                    // Draw poster in the 4 strips surrounding the live credits PiP cutout so credits stay visible inside pip_rect.
                     let draw_strip = |strip: Rect| {
                         if strip.width() <= 0.0 || strip.height() <= 0.0 {
                             return;
@@ -3483,8 +3458,6 @@ mod tests {
         let seek_targets: Vec<f64> = sent
             .iter()
             .filter_map(|c| match c {
-                // Arrow-key skips now run through the Netflix-style
-                // transition (SkipRel) instead of a plain relative seek.
                 PlayerCommand::SkipRel { seconds, .. } => Some(*seconds),
                 PlayerCommand::Seek { seconds, .. } => Some(*seconds),
                 _ => None,
@@ -3540,14 +3513,11 @@ mod tests {
 
         assert_eq!(sent_margins, [106]);
 
-        // A 720px framebuffer cropped by 90px on both sides and scaled back to 720.
         set_subtitle_transform(&ctx, 7, 90., 0.75, 90.);
         ctx.begin_pass(Default::default());
         egui::Area::new(Id::unique("crop")).show(&ctx, |ui| {
             assert!(matches!(subtitle_margin_change(ui, 7, 106),
                 Some(PlayerCommand::SetSubMarginY { margin_y: 170, .. })));
-            // Fill crops 90 units off each side vertically. The same
-            // screen-space margin must survive switching back to Off.
             set_subtitle_transform(&ctx, 7, 0., 1., 0.);
             assert!(matches!(subtitle_margin_change(ui, 7, 106),
                 Some(PlayerCommand::SetSubMarginY { margin_y: 106, .. })));
@@ -3671,7 +3641,6 @@ mod tests {
             state: PlaybackState::Playing,
             position_secs: 58.0,
             duration_secs: 1500.0,
-            // Seed a buffered RAM range covering the intro window so network readiness passes.
             ram_ranges: if zip { vec![(50.0, 150.0)] } else { Vec::new() },
             ..Default::default()
         };
@@ -3744,8 +3713,6 @@ mod tests {
 
     #[test]
     fn zip_skip_waits_for_downloaded_buffer() {
-        // Verify that a newly opened network stream with no buffered ranges neither shows
-        // the skip prompt nor fires an auto-skip seek at startup.
         let ctx = egui::Context::default();
         let tokens = crate::shell_tokens::ShellTokens::default();
         let unbuffered = PlayerSnapshot {
@@ -3831,9 +3798,6 @@ mod tests {
 
     #[test]
     fn local_file_layout_shrinks_right_pill_by_one_quality_button() {
-        // Local files have no stream-quality selector: the right pill
-        // must be exactly one 36px button (+2px gap) narrower than the
-        // streaming layout at every window size tested.
         for (w, h) in [(480.0_f32, 360.0_f32), (1280.0, 720.0), (1920.0, 1080.0)] {
             let win = Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h));
             let streaming = compute_layout(win, 1.0, false, None, true);
@@ -3844,7 +3808,6 @@ mod tests {
                 streaming.right_pill.width(),
                 local.right_pill.width()
             );
-            // Right edge stays anchored; the freed space goes to the left.
             assert!((streaming.right_pill.right() - local.right_pill.right()).abs() < 0.01);
             assert!(local.right_pill.left() > streaming.right_pill.left());
         }
@@ -3866,7 +3829,7 @@ mod tests {
     #[test]
     fn netflix_backward_cache_tints_track_dark_red_with_nothing_underneath() {
         let ctx = egui::Context::default();
-        let accent = Color32::from_rgb(0xE5, 0x09, 0x14); // Netflix red
+        let accent = Color32::from_rgb(0xE5, 0x09, 0x14);
         let track = Rect::from_min_size(pos2(0.0, 100.0), vec2(1000.0, 4.0));
         let played_x = 400.0;
         let snapshot = PlayerSnapshot {
@@ -3892,17 +3855,15 @@ mod tests {
 
         assert_eq!(rects.len(), 2, "expected disk + ram backward tint rects");
         for (rect, fill) in &rects {
-            // Strictly inside the played segment and exact track height — nothing below track.bottom().
             assert!(rect.top() >= track.top() && rect.bottom() <= track.bottom());
             assert!(rect.left() >= track.left() && rect.right() <= played_x);
-            // Dark red tint (strictly darker than Netflix red, never white/grey).
             assert!(fill.r() > 0 && fill.r() < accent.r());
             assert!(fill.g() <= accent.g() && fill.b() <= accent.b());
             assert!(fill.r() > fill.g() * 4 && fill.r() > fill.b() * 4);
         }
         assert_eq!(rects[0].0, Rect::from_min_max(pos2(200.0, 100.0), pos2(400.0, 104.0)));
-        assert_eq!(rects[0].1, Color32::from_rgb(128, 5, 11)); // #80050B disk dark red
+        assert_eq!(rects[0].1, Color32::from_rgb(128, 5, 11));
         assert_eq!(rects[1].0, Rect::from_min_max(pos2(320.0, 100.0), pos2(400.0, 104.0)));
-        assert_eq!(rects[1].1, Color32::from_rgb(92, 4, 8)); // #5C0408 RAM deeper dark red
+        assert_eq!(rects[1].1, Color32::from_rgb(92, 4, 8));
     }
 }

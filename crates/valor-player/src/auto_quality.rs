@@ -1,8 +1,6 @@
 use crate::service::auto_next_height;
 use std::time::{Duration, Instant};
 
-/// One observation per mpv cache-speed window. An idle full cache carries
-/// no bandwidth information. A starving cache is an independent signal.
 #[derive(Default)]
 pub(crate) struct AutoQuality {
     pub kbps: f64,
@@ -93,8 +91,6 @@ impl AutoQuality {
             && rate >= margin
             && bw >= margin
             && buffered.is_none_or(|s| s >= 5.0);
-        // HLS transfers arrive in bursts. Only count real samples, while
-        // allowing short gaps between segments when playback is healthy.
         if stable {
             self.strong = self.strong.saturating_add(1);
         } else if rate > 0 || low || stalled {
@@ -133,8 +129,6 @@ impl AutoQuality {
     }
 }
 
-/// Short-lived throughput estimates belong to a single server on this network.
-/// Store the origin only, never the playback URL or its query parameters.
 #[derive(Default)]
 pub(crate) struct RecentRates(std::collections::HashMap<String, (Instant, u32)>);
 

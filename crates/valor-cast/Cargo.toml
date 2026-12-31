@@ -20,8 +20,6 @@ tokio = { version = "1", features = ["rt-multi-thread", "io-util", "time", "sync
 [dev-dependencies]
 tempfile = "3"
 
-# Process suspend/resume for transcode throttling (Jellyfin/Plex pattern):
-# pause ffmpeg once encoded >60s ahead of the playhead instead of pegging CPU/GPU.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Threading"] }
 

@@ -18,7 +18,6 @@ fn login(request: Option<bool>) -> Result<(bool, &'static str), &'static str> {
     extern "C" {
         fn valor_login_item(request: i32) -> i32;
     }
-    // Called from the main eframe thread. The bridge returns SMAppServiceStatus.
     match unsafe { valor_login_item(request.map_or(-1, i32::from)) } {
         0 => Ok((false, "Off")),
         1 => Ok((true, "Registered with macOS")),
@@ -257,7 +256,6 @@ impl ValorShellApp {
             }
             Err(msg) => {
                 prefs.start_at_sign_in = rt.login.unwrap_or(false);
-                // Keep the system shortcut available when registration cannot be queried.
                 state.login_status = if msg == LOGIN_UNAVAILABLE {
                     String::new()
                 } else {

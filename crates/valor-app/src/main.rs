@@ -31,7 +31,6 @@ fn vlc_window_launch_policy() {
 }
 
 fn main() -> eframe::Result<()> {
-    // Set before spawning any threads. Never inherit a plugin search path.
     #[cfg(target_os = "macos")]
     unsafe { std::env::set_var("VLC_PLUGIN_PATH", "/Applications/VLC.app/Contents/MacOS/plugins"); }
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -72,6 +71,11 @@ fn main() -> eframe::Result<()> {
 
     if args == ["--valor-playback-cache-cleanup"] {
         valor_player::disk_cache::cleanup_worker();
+        return Ok(());
+    }
+
+    if args.first().is_some_and(|arg| arg == "--valor-native-messaging") {
+        ipc::run_native_messaging_host();
         return Ok(());
     }
 
@@ -151,7 +155,6 @@ fn main() -> eframe::Result<()> {
             .with_icon(std::sync::Arc::new(app_icon))
             .with_inner_size([win_w, win_h])
             .with_min_inner_size([960.0, 600.0])
-            // Keep the native macOS window mask and resize handles around custom chrome.
             .with_decorations(cfg!(target_os = "macos"))
             .with_fullsize_content_view(true)
             .with_title_shown(false)
@@ -189,9 +192,6 @@ fn main() -> eframe::Result<()> {
 
             let mut app = ValorShellApp::new_with_launch(launch_paths, cc.egui_ctx.clone());
             app.attach_ipc_receiver(ipc_rx, cc.egui_ctx.clone());
-            // Keep the single-instance mutex alive for the process
-            // lifetime. It is deliberately leaked here (never dropped)
-            // so the guard cannot be released while the primary runs.
             #[cfg(windows)]
             std::mem::forget(_single_instance_guard);
             Ok(Box::new(app))

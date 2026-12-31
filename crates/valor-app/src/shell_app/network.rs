@@ -54,7 +54,6 @@ fn save_zip_collection(
     };
     let now = chrono::Utc::now().timestamp();
     map.retain(|_, v| remote_zip::is_cached_fresh(v, retention_minutes, now));
-    // A directory-only background check has no local-header offsets.
     let mut next = col.to_cached(now);
     if let Some(previous) = map.get(input) {
         for (new, old) in next.archives.iter_mut().zip(&previous.archives) {
@@ -304,8 +303,6 @@ impl Network {
         if changed { state.bump_data_revision(); }
     }
 
-    // A failed archive may serve a whole season. Keep its history and the
-    // persisted links intact, but stop offering this link during this session.
     fn reject_saved_link(&mut self, input: &str, error: &str, state: &mut valor_ui::shell_state::ShellState) {
         if matches!(error, remote_zip::ACCESS_DENIED | remote_zip::LINK_GONE) {
             self.saved.retain(|_, link| link.as_str() != input);
@@ -339,8 +336,6 @@ impl Network {
         self.archive = None;
         self.source_picker = None;
     }
-    // The proxy classifies the source before we decide whether a saved
-    // archive entry can be resumed. Retries use exactly the same probe.
     pub(super) fn submit(&mut self, input: String) {
         self.stop.cancel();
         self.lookup = None;
@@ -392,8 +387,6 @@ impl Network {
     }
     fn accept_probe(&mut self, outcome: Outcome) {
         if matches!(outcome, Ok(NetOutcome::DirectPreview(_))) {
-            // A direct link owns its own history, even when pasted into
-            // another title's archive recovery dialog.
             self.resume = None;
             self.opening = false;
         }
@@ -421,8 +414,6 @@ impl Network {
         cache: valor_core::settings::NetworkCache,
         ctx: &egui::Context,
     ) -> Option<PathBuf> {
-        // The hero decoder would open a second connection and could consume
-        // the response reserved for Play on a single-use direct link.
         if let Some(Ok(NetOutcome::DirectPreview(media))) = &self.result {
             if path == std::path::Path::new(&media.url) { return None; }
         }
@@ -476,7 +467,6 @@ const CATALOG: &str = "zip_library_v1";
 fn identify(name: &str) -> valor_library::parser::ParsedFilename {
     let name = percent_encoding::percent_decode_str(name).decode_utf8_lossy();
     let mut name = name.replace('\\', "/");
-    // A bare title can end in a year or episode token, not a file extension.
     static END_TOKEN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"(?i)\.(?:\d{4}|s\d{1,2}e\d{1,3}|\d{1,2}x\d{1,3})$").unwrap()
     });
@@ -868,8 +858,6 @@ impl ValorShellApp {
                 .filter(|p| !p.completed)
                 .map_or(0., |p| p.position_secs)
         };
-        // Fast path: if the local ZIP proxy is already alive for this episode,
-        // start playback immediately and verify the saved link in the background.
         if let Some(stream) = self.network.stream.as_ref() {
             if let Some(start_index) = stream.urls.iter().position(|u| u == url) {
                 self.network.stream_idle_since = None;
@@ -896,9 +884,6 @@ impl ValorShellApp {
             }
         }
         if let Some(input) = self.network.saved.get(&target).cloned() {
-            // Fast restart path: if a fresh cached ZIP index exists (within
-            // retention_minutes), spawn the local proxy immediately against the
-            // warm playback-v1 disk cache and verify the link in the background.
             let mins = self.state.settings.network_cache.retention_minutes;
             if let Some(col) = load_zip_collection(&self.db, mins, input.as_str()) {
                 let mut matches = col.entries.iter().enumerate().filter(|(_, e)| {
@@ -914,8 +899,6 @@ impl ValorShellApp {
                     self.network.resume = Some((target.clone(), seconds));
                     self.network.opening = true;
                     self.begin_opening(display_title);
-                    // Even a cached index may require remote local-header reads.
-                    // Keep those off the UI thread and reuse normal open handling.
                     let link = input.as_ref().clone();
                     let (tx, rx) = mpsc::channel();
                     let (det_tx, det_rx) = mpsc::channel();
@@ -937,8 +920,6 @@ impl ValorShellApp {
                     return true;
                 }
             }
-            // Reopen the saved link in the background while showing the normal
-            // playback opening state — only show a dialog if validation fails.
             self.network.resume = Some((target, seconds));
             self.begin_opening(display_title);
             let remember = self.network.remembered.contains(input.as_str());
@@ -971,8 +952,6 @@ impl ValorShellApp {
         }
     }
 
-    /// Maps each played URL onto its canonical media key without removing earlier
-    /// URLs so users can compare saved speed & quality across all links played.
     pub(super) fn record_link_stat(
         &mut self,
         url: &str,
@@ -997,7 +976,6 @@ impl ValorShellApp {
             .or_else(|| self.fingerprint_for_path(std::path::Path::new(url)))
             .unwrap_or_default();
         let fingerprint = resolved.as_str();
-        // For ephemeral local ZIP/torrent proxy routes, key by the saved source URL if available.
         let stable_url = if url.contains("/valor-zip/") {
             let Some(input) = self.network.saved.get(fingerprint)
                 .filter(|input| self.network.remembered.contains(input.as_str())) else { return };
@@ -1089,9 +1067,6 @@ impl ValorShellApp {
         Some(format!("Item {} of {} in active ZIP stream", idx + 1, total))
     }
 
-    /// Probes remote source options in the background (TTFB latency + throughput)
-    /// and opens a clean Source Picker modal when 2+ links exist for the same media
-    /// (combining live library sources with all previously played saved link stats).
     pub(super) fn maybe_open_source_picker(
         &mut self,
         path: &std::path::Path,
@@ -1108,14 +1083,12 @@ impl ValorShellApp {
             .cloned()
             .unwrap_or_default();
         let mut options = self.state.sources_for_path(&path_str);
-        // Merge in any previously played alternate URLs mapped to the same canonical media key.
         let mut seen_urls: std::collections::HashSet<String> = options
             .iter()
             .map(|o| o.url_or_path.clone())
             .collect();
         for stat in self.network.link_stats.values() {
             if !canonical_key.is_empty() && stat.canonical_key == canonical_key {
-                // Hydrate live options with previously observed speed/latency stats.
                 if let Some(existing) = options.iter_mut().find(|o| o.url_or_path == stat.url || o.fingerprint == stat.fingerprint) {
                     if existing.speed_kbps.is_none() && stat.speed_kbps > 0 {
                         existing.speed_kbps = Some(stat.speed_kbps);
@@ -1420,13 +1393,11 @@ impl ValorShellApp {
                 self.network.stream_idle_since = None;
             }
         }
-        // A metadata picker can hide dialogs but must not stall a ready stream.
         if self.matcher.is_none() {
             self.poll_source_picker(ctx);
         }
         if let Some((target, input, rx)) = self.network.bg_check.take() {
             if self.network.pending.is_some() || self.network.input != *input {
-                // Never replace a newer selection with a stale verification.
                 if self.network.input == *input {
                     self.network.bg_check = Some((target, input, rx));
                 }
@@ -1451,11 +1422,8 @@ impl ValorShellApp {
                         self.state.ensure_library_models(&self.items, &self.positions);
                     }
                     Ok(Ok(_)) | Err(mpsc::TryRecvError::Disconnected) => {
-                        // Saved link is still valid (or worker ended); keep playing uninterrupted.
                     }
                     Ok(Err(err)) => {
-                        // Never wipe saved links or mark a live/warm series Unavailable
-                        // from a transient background probe error.
                         if self.network.saved.get(&target) == Some(&input) {
                             if self.network.stream.is_none() {
                                 self.network.reject_saved_link(&input, err, &mut self.state);
@@ -1626,8 +1594,6 @@ impl ValorShellApp {
             return;
         }
         if self.matcher.is_some() { return; }
-        // A selected archive entry still uses the player's opening screen.
-        // Initial link inspection stays in the selector through every outcome.
         if net.result.is_none() {
             if self.opening_media.is_some() {
                 if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {

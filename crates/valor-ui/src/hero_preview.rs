@@ -1,4 +1,3 @@
-//! Home preview eligibility uses the visible fraction of the actual scrolling billboard.
 use egui::{Rect, Shape, Ui};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -10,7 +9,6 @@ pub trait HeroPreviewSource {
     fn preview(&mut self, ui: &Ui, rect: Rect, path: &Path, start_secs: f64) -> Option<Shape>;
 }
 
-/// A paint slot lets the app reuse its preview player without drawing over controls.
 #[derive(Clone)]
 pub struct OverlayPreview {
     pub rect: Rect,
@@ -55,11 +53,9 @@ const DELAY: f64 = 3.0;
 pub(crate) fn billboard(ui: &mut Ui, available: f32) -> Rect {
     let viewport = ui.ctx().content_rect();
     let height = (viewport.height() * 0.70).min(available / 1.45);
-    // Fill regular windows. Limit the crop on ultrawide displays.
     let width = available.min((height * 2.45).max(1920.));
     let (row, _) = ui.allocate_exact_size(egui::vec2(available, height), egui::Sense::hover());
     let mut center = row.center();
-    // Center on the window until an expanded sidebar needs the space.
     center.x = viewport
         .center()
         .x
@@ -115,7 +111,6 @@ impl HeroAutoplay {
     }
 }
 
-/// Only draw inside the artwork. A solid corner patch would obscure the page gradient.
 pub(crate) fn scrim(ui: &Ui, rect: Rect, radius: f32, horizontal: bool, alpha: f32) {
     use egui::{pos2, Color32, Mesh};
     let span = if horizontal {

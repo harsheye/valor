@@ -15,6 +15,7 @@ pub(super) enum Dialog {
     Help,
     About,
     Info,
+    PlaylistProperties,
     Preferences,
     Customize,
     Bookmarks,
@@ -187,7 +188,6 @@ pub(super) fn view(c: &mut PlayerController<'_>) {
     c.action_mut().viewing_settings_dirty = true;
 }
 
-/// Top-left "..." menu matching Figma page_033 + classic 8 submenus.
 pub(super) fn app_menu(
     ui: &mut Ui,
     c: &mut PlayerController<'_>,
@@ -236,8 +236,6 @@ pub(super) fn app_menu(
         }
     });
     ui.separator();
-    // Playback / Video / Audio / Subtitle / Profile live exclusively in the context menu;
-    // Tools / View / Help live exclusively here so nothing is duplicated.
     for name in ["Tools", "View", "Help"] {
         components::submenu(ui, name, |ui| {
             bar::menu_style(ui);
@@ -267,7 +265,6 @@ pub(super) fn profiles(ui: &mut Ui, c: &mut PlayerController<'_>, s: &mut VlcSta
         let selected=s.profile_name==name || (s.profile_name.is_empty() && name=="Movies");
         if bar::icon_menu_item(ui,name,VlcIcon::Profile,if selected {pal.accent} else {pal.icon_default},if selected {"Active"} else {""}) {
             s.profile_name=name.into();
-            // Each mode chooses the workspace visible around playback.
             s.quick_panel_open=false;
             s.playlist_open=matches!(name,"Shows"|"Music");
             s.right_panel_tab=0;
@@ -354,8 +351,6 @@ pub(super) fn menu(
     let token = c.snapshot().token;
     match name {
         "Media" => {
-            // Keep only non-duplicated actions here (Open File/Folder/Stream/Disc/Capture/Recent
-            // are already directly in the top-level menu).
             if item(ui, "Add to queue…") {
                 c.action_mut().add_to_queue = true;
             }
@@ -799,11 +794,14 @@ fn media_information(ui: &mut Ui, c: &mut PlayerController<'_>, pal: &VlcPalette
         });
     });
     ui.separator();
+    ui.spacing_mut().scroll.bar_outer_margin = 0.;
+    ui.spacing_mut().scroll.floating = false;
     egui::ScrollArea::vertical().id_salt(("vlc_media_info",snap.token))
+        .auto_shrink([false, true])
         .max_height((ui.ctx().content_rect().height() - 112.).clamp(80., 580.))
         .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 6.;
+            ui.set_width((ui.available_width() - 12.).max(1.));
+            ui.spacing_mut().item_spacing.y = 8.;
             ui.label(RichText::new(valor_player::resolve_snapshot_title(snap, player.remote_title.as_deref()))
                 .font(fonts::inter_medium(14.)).color(pal.text_primary));
             if remote {
@@ -928,7 +926,7 @@ pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut V
         egui::Frame::new()
             .fill(pal.panel)
             .stroke(Stroke::new(1., pal.border))
-            .inner_margin(if dialog == Dialog::Info { egui::Margin { left: 16, right: 4, top: 8, bottom: 8 } } else { egui::Margin::same(20) })
+            .inner_margin(if dialog == Dialog::Info { egui::Margin { left: 16, right: 0, top: 8, bottom: 8 } } else { egui::Margin::same(20) })
             .corner_radius(12)
     });
     let modal = if dialog == Dialog::Info {
@@ -973,7 +971,6 @@ pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut V
             let synced = ctx.data(|d| d.get_temp::<bool>(synced_id)).unwrap_or(false);
             if !synced {
                 let prefs = &c.ui_state().vlc_preferences;
-                // General
                 global.theme_idx = match prefs.appearance.as_str() {
                     "light" => 1,
                     "system" => 2,
@@ -982,22 +979,17 @@ pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut V
                 global.show_confirm_dialogs = prefs.confirm;
                 global.check_updates_auto = prefs.updates;
 
-                // Interface
                 all.interface.always_on_top = prefs.top;
                 all.interface.show_file_in_title = prefs.show_file_in_title;
                 all.interface.start_compact = prefs.start_compact;
                 all.interface.show_controls_fullscreen = prefs.show_controls_in_fullscreen;
-                // Privacy
                 all.privacy.save_recent = prefs.history;
                 all.privacy.remember_pos = prefs.progress;
                 all.privacy.fetch_metadata = prefs.metadata;
-                // Controls
                 all.controls.skip_short = prefs.skip.to_string();
-                // Playback
                 all.playback.autoplay_on_open = prefs.autoplay;
                 all.playback.show_thumb_scrub = prefs.preview;
                 all.audio.audio_delay = c.ui_state().audio_delay_secs.to_string();
-                // Subtitles
                 all.subtitles.enable_subs = prefs.subtitles;
                 all.subtitles.font = prefs.sub_font.clone();
                 ctx.data_mut(|d| d.insert_temp(synced_id, true));
@@ -1007,41 +999,7 @@ pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut V
             all.extensions.load_on_startup = c.ui_state().vlc_preferences.load_addons;
             global.log.clone_from(&c.ui_state().vlc_preferences.log);
             let query = global.search.trim().to_lowercase();
-            // Header band (matching SettingsDialog.qml bgB2 header)
-            let (hdr, _) = ui.allocate_exact_size(vec2(width, 60.), Sense::hover());
-            ui.painter().rect_filled(hdr, egui::CornerRadius { nw: 12, ne: 12, sw: 0, se: 0 }, tk.bg_b2);
-            ui.painter().hline(hdr.x_range(), hdr.bottom(), Stroke::new(1., tk.divider_dim));
-            let hdr_title = if query.is_empty() { active.title() } else { "Search Results" };
-            ui.painter().text(
-                egui::pos2(hdr.left() + 24., hdr.center().y),
-                Align2::LEFT_CENTER,
-                hdr_title,
-                fonts::inter_medium(16.),
-                tk.fg_1,
-            );
-            let close_r = Rect::from_center_size(egui::pos2(hdr.right() - 28., hdr.center().y), vec2(28., 28.));
-            let close_resp = ui.interact(close_r, Id::unique("vlc_prefs_close"), Sense::click());
-            if close_resp.hovered() {
-                ui.painter().rect_filled(close_r, 4, tk.bg_a1);
-            }
-            icons::draw_svg_icon(ui.painter(), close_r.center(), 16., if close_resp.hovered() { tk.fg_1 } else { tk.fg_a2 }, "close");
-            if close_resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Close").clicked() {
-                ctx.data_mut(|d| d.remove::<bool>(synced_id));
-                close = true;
-            }
-            let search_r = Rect::from_min_size(
-                egui::pos2(hdr.right() - 292., hdr.center().y - 16.),
-                vec2(240., 32.),
-            );
-            crate::search_overlay::vlc_input(
-                ui,
-                search_r,
-                Id::unique("vlc_prefs_search"),
-                &mut global.search,
-                "Search settings…",
-            );
-
-            let total_h = (ctx.content_rect().height() - 168.).clamp(420., 620.);
+            let total_h = (ctx.content_rect().height() - 48.).clamp(120., 720.);
             let body_h = total_h;
             let st = c.ui_state();
             let mut picture = valor_core::settings::PictureSettings {
@@ -1084,15 +1042,34 @@ pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut V
                 ui.set_min_height(body_h);
                 ui.set_max_height(body_h);
                 ui.spacing_mut().item_spacing.x = 0.;
-                // Left category rail (Global + Player settings clearly separated)
                 ui.allocate_ui_with_layout(
                     vec2(204., body_h),
                     egui::Layout::top_down(egui::Align::LEFT),
                     |ui| {
-                        ui.add_space(10.);
+                        ui.add_space(12.);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 8.;
+                            ui.horizontal(|ui| {
+                                ui.add_space(12.);
+                                if components::button(ui, &tk, 180., Some("arrow-left"), "Back", false).clicked() {
+                                    ctx.data_mut(|d| d.remove::<bool>(synced_id));
+                                    close = true;
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.add_space(12.);
+                                let (rect, _) = ui.allocate_exact_size(vec2(180., 32.), Sense::hover());
+                                let id = Id::unique("vlc_prefs_search");
+                                if ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::K)
+                                    || i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)) {
+                                    ui.memory_mut(|m| m.request_focus(id));
+                                }
+                                crate::search_overlay::vlc_input(ui, rect, id, &mut global.search, "Search settings…");
+                            });
+                        });
                         egui::ScrollArea::vertical()
                             .id_salt("vlc_prefs_nav")
-                            .max_height(body_h - 16.)
+                            .max_height((body_h - 104.).max(24.))
                             .show(ui, |ui| {
                                 ui.add_space(2.);
                                 for (idx, page) in settings::SettingsPage::ALL.into_iter().enumerate() {
@@ -1307,21 +1284,8 @@ pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut V
                 c.ui_state_mut().vlc_preferences = prefs.clone();
                 c.action_mut().vlc_settings = Some(prefs);
             }
-            // Footer bar
-            let (ftr, _) = ui.allocate_exact_size(vec2(width, 52.), Sense::hover());
-            ui.painter().hline(ftr.x_range(), ftr.top(), Stroke::new(1., tk.divider_dim));
-            let full_r = Rect::from_min_size(egui::pos2(ftr.left() + 20., ftr.center().y - 16.), vec2(160., 32.));
-            let mut full_ui = ui.new_child(egui::UiBuilder::new().max_rect(full_r));
-            if components::button(&mut full_ui, &tk, 160., None, "Open full settings", false).clicked()
-                || settings::reset_requested(ctx, false)
-            {
+            if settings::reset_requested(ctx, false) {
                 c.action_mut().vlc_open_settings = Some(7);
-                ctx.data_mut(|d| d.remove::<bool>(synced_id));
-                close = true;
-            }
-            let done_r = Rect::from_min_size(egui::pos2(ftr.right() - 108., ftr.center().y - 16.), vec2(88., 32.));
-            let mut done_ui = ui.new_child(egui::UiBuilder::new().max_rect(done_r));
-            if components::button(&mut done_ui, &tk, 88., None, "Done", true).clicked() {
                 ctx.data_mut(|d| d.remove::<bool>(synced_id));
                 close = true;
             }
@@ -1580,6 +1544,23 @@ pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut V
                 });
             }
             Dialog::Info => { close = media_information(ui, c, &pal); return; }
+            Dialog::PlaylistProperties => {
+                ui.heading("Playlist properties");
+                ui.separator();
+                let library = &c.ui_state().vlc_library;
+                if let Some((id, name)) = library.playlists.iter().find(|(id, _)| Some(id) == s.properties_playlist_id.as_ref()) {
+                    ui.strong(name);
+                    let entries = library.playlist_items.get(id);
+                    let count = library.playlist_counts.get(id).copied().unwrap_or_else(|| entries.map_or(0, Vec::len));
+                    ui.label(format!("{count} item{}", if count == 1 { "" } else { "s" }));
+                    if let Some(entries) = entries {
+                        let duration: f64 = entries.iter().map(|item| item.duration).filter(|d| d.is_finite() && *d > 0.).sum();
+                        if duration > 0. { ui.label(format!("Known duration: {}", panels::list_time(duration, false))); }
+                    }
+                } else {
+                    ui.label("This playlist is no longer available.");
+                }
+            }
             Dialog::Messages => {
                 ui.heading("Playback status");
                 ui.label(format!(
@@ -1655,7 +1636,6 @@ pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut V
     }
 }
 
-/// 3-step Welcome onboarding modal matching Figma pages 15–25.
 fn welcome_modal(
     ui: &mut Ui,
     c: &mut PlayerController<'_>,

@@ -1,5 +1,3 @@
-//! Independent Home playback from the saved position. The preview never
-//! advances the main player's watch history or changes system volume.
 
 use libmpv2::{events::Event, Mpv};
 use libmpv2_sys as mpv_sys;
@@ -14,9 +12,6 @@ use std::{
 mod gl {
     use std::ffi::c_void;
 
-    /// GL procedure lookup shared with the render-context creation below.
-    /// Mirrors `service::mpv_get_gl_proc` (Windows: wglGetProcAddress,
-    /// then opengl32.dll fallback).
     pub unsafe extern "C" fn get_proc(
         _context: *mut c_void,
         name: *const std::os::raw::c_char,
@@ -46,11 +41,6 @@ mod gl {
                 GetModuleHandleA(c"opengl32.dll".as_ptr()) as usize
             });
             if module != 0 {
-                // Fall back to the opengl32 export table — this was
-                // missing before (the preview returned null), so libmpv
-                // never got the core GL entry points it needs and the
-                // hero render context produced no frames. Mirrors the
-                // main player's `mpv_get_gl_proc`.
                 let address = unsafe { GetProcAddress(module as *mut c_void, name) };
                 if !address.is_null() {
                     return address;
@@ -72,8 +62,6 @@ mod gl {
 
 unsafe extern "C" fn on_preview_update(_context: *mut c_void) {}
 
-/// Shared preview bridge handed to the egui paint callback. Cheap to
-/// clone; holds the core behind a mutex exactly like the main player.
 #[derive(Clone)]
 pub struct PreviewBridge {
     core: Arc<Mutex<PreviewCore>>,
@@ -82,13 +70,9 @@ pub struct PreviewBridge {
 struct PreviewCore {
     mpv: Option<Mpv>,
     render_context: Option<NonNull<mpv_sys::mpv_render_context>>,
-    /// (path, start_secs) currently loaded, if any.
     active: Option<(PathBuf, f64)>,
     pending_seek: Option<f64>,
     ready: bool,
-    /// User pause pressed on the hero: keep the file loaded (poster
-    /// stays, first frame frozen once rendered) but hold mpv paused
-    /// instead of treating "playing=false" as "unload everything".
     paused: bool,
     muted: bool,
 }
@@ -141,7 +125,6 @@ impl HeroPreviewService {
         Self { core, bridge }
     }
 
-    /// Call on the GL thread before the window is destroyed.
     pub fn shutdown(&self) {
         self.core.lock().shutdown();
     }
@@ -150,7 +133,6 @@ impl HeroPreviewService {
         self.bridge.clone()
     }
 
-    /// Repeated requests for the same saved position continue playback.
     pub fn play(&self, path: &Path, start_secs: f64) {
         let mut core = self.core.lock();
         let start = start_secs.max(0.0);
@@ -163,11 +145,7 @@ impl HeroPreviewService {
         if core.mpv.is_none() {
             return;
         }
-        // (Re)starting playback: clear any user pause from the hero
-        // toggle so FileLoaded unpauses below.
         core.paused = false;
-        // End the `mpv` borrow before mutating `core`: set up the render
-        // context and bookkeeping first, then re-borrow for the commands.
         core.ensure_render_context();
         if core.render_context.is_none() { return; }
         core.active = Some((path.to_path_buf(), start));
@@ -186,7 +164,6 @@ impl HeroPreviewService {
         core.pump();
     }
 
-    /// Stop and unload. Safe to call every frame while off-Home.
     pub fn stop(&self) {
         let mut core = self.core.lock();
         if core.active.is_none() {
@@ -201,9 +178,6 @@ impl HeroPreviewService {
         core.ready = false;
     }
 
-    /// Hold the loaded preview paused (hero pause button) without
-    /// unloading it, so resuming is instant and the rendered poster
-    /// frame stays on screen underneath.
     pub fn set_paused(&self, paused: bool) {
         let mut core = self.core.lock();
         if core.paused == paused { return; }
@@ -223,7 +197,6 @@ impl HeroPreviewService {
         }
     }
 
-    /// Whether this exact title is currently loaded as the preview.
     pub fn is_active_for(&self, path: &Path) -> bool {
         let core = self.core.lock();
         core.active
@@ -231,8 +204,6 @@ impl HeroPreviewService {
             .is_some_and(|(p, _)| p == path)
     }
 
-    /// Drain load and restart events.
-    /// Call once per UI frame while the hero is on screen.
     pub fn pump(&self) {
         let mut core = self.core.lock();
         core.pump();
@@ -267,7 +238,6 @@ impl PreviewCore {
             get_proc_address: Some(gl::get_proc),
             get_proc_address_ctx: std::ptr::null_mut(),
         };
-        // Preview pumping and rendering share a thread with synchronous mpv calls.
         let mut advanced_control: std::os::raw::c_int = 0;
         let mut params = [
             mpv_sys::mpv_render_param {
@@ -366,7 +336,6 @@ impl PreviewBridge {
         if core.active.is_none() || core.render_context.is_none() {
             return Ok(false);
         }
-        // Drive mpv while loading too. Only present frames after the resume seek.
         core.render_frame(fbo, width, height)?;
         Ok(core.ready)
     }

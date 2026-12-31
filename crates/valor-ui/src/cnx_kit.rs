@@ -917,13 +917,20 @@ pub(crate) fn select_at(ui: &mut Ui, id: Id, resp: &Response, current_label: &st
             .corner_radius(4)
             .inner_margin(4)
     } else {
-        crate::more::frame().fill(Color32::from_rgb(26,25,29)).inner_margin(4).shadow(panel_shadow())
+        if crate::more::netflix(ui.ctx()) {
+            crate::more::menu_frame(ui.ctx())
+        } else {
+            crate::more::frame().fill(Color32::from_rgb(26,25,29)).inner_margin(4).shadow(panel_shadow())
+        }
     };
     popup
         .frame(popup_frame)
         .width(width)
-        .gap(5.)
+        .gap(if crate::more::netflix(ui.ctx()) { 0. } else { 5. })
         .show(|ui| {
+            if crate::more::netflix(ui.ctx()) {
+                crate::more::begin(ui, width, (options.len() as f32 * 36.).min(288.));
+            }
             ui.data_mut(|d| d.insert_temp(Id::unique("visible_cnx_select"), popup_id));
             ui.set_width(width);
             ui.spacing_mut().item_spacing.y = 0.;
@@ -984,7 +991,7 @@ pub(crate) fn select_at(ui: &mut Ui, id: Id, resp: &Response, current_label: &st
                         hit.hovered() || hit.has_focus()
                     };
                     let p = ui.painter();
-                    if idx > 0 {
+                    if idx > 0 && !crate::more::netflix(ui.ctx()) {
                         p.hline(row.left()+8. ..=row.right()-8., row.top(), Stroke::new(1.,Color32::from_white_alpha(19)));
                     }
                     if hot || checked {

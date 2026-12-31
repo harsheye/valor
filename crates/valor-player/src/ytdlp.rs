@@ -1,4 +1,3 @@
-//! HTTP range worker. Drop cancels the process, including while waiting for headers.
 use std::{io, process::Stdio, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

@@ -25,7 +25,6 @@ pub struct ServerMediaItem {
     pub title: String,
     pub kind: String,
     pub stream_url: String,
-    // Session-only. A restored proxy address is not itself a playable link.
     #[serde(skip)]
     pub source_unavailable: bool,
     pub thumb_url: Option<String>,
@@ -40,9 +39,6 @@ pub struct ServerMediaItem {
     pub season_number: Option<u32>,
     pub episode_number: Option<u32>,
     pub resolutions: Vec<(String, String)>,
-    // --- "nerdy stuff" fetched first when a server title is connected/
-    // played, before any stream URL is resolved. All defaulted so old
-    // cached_remote_items JSON still deserializes.
     #[serde(default)]
     pub file_name: Option<String>,
     #[serde(default)]
@@ -69,7 +65,6 @@ pub struct ServerMediaItem {
     pub season_episode_count: Option<u32>,
     #[serde(default)]
     pub series_episode_total: Option<u32>,
-    // --- Remote detail API enrichments (Valor Share /detail + items v2).
     #[serde(default)]
     pub genres: Vec<String>,
     #[serde(default)]
@@ -109,7 +104,6 @@ impl ServerMediaItem {
     }
 
     pub(crate) fn folder_item(&self) -> valor_core::models::MediaItem {
-        // Folder cards use neutral flags even when the library has richer metadata.
         valor_core::models::MediaItem {
             is_hdr: false,
             is_missing: false,
@@ -610,11 +604,7 @@ pub struct ShellState {
     pub scan_status: std::collections::HashMap<PathBuf, String>,
     pub torrent_cache_bytes: u64,
     pub(crate) downloader_test: crate::settings_page::downloader::Tester,
-    /// In-memory map from `temporary-stream:<hash>` to `(live_url, expires_at_unix)`
-    /// so unexpired temporary streams stay resumable in History without persisting credentials.
     pub live_temp_links: std::collections::HashMap<String, (String, Option<i64>)>,
-    /// Persisted map from `torrent-<infohash>-<file_id>` to its original magnet / `.torrent` link
-    /// so torrent history rows stay resumable across restarts.
     pub history_zip_links: std::collections::HashMap<String, std::sync::Arc<String>>,
     pub saved_torrent_links: std::collections::HashMap<String, String>,
     pub excluded_paths: Vec<PathBuf>,
@@ -681,7 +671,6 @@ pub struct ShellState {
     pub library_sort: crate::view_models::SortOption,
     pub series_tiles: bool,
     pub library_view: crate::view_models::ViewMode,
-    /// Unwatched library arrivals, restored from import dates and playback history.
     pub discovered_media: HashSet<String>,
     pub netflix_detail: Option<crate::netflix_library::details::Selection>,
     pub selected_series: Option<String>,
@@ -690,17 +679,8 @@ pub struct ShellState {
     pub movie_logos: Option<std::sync::mpsc::SyncSender<(u64, egui::Context)>>,
     pub tmdb_library_details: std::collections::HashMap<String, TmdbSeriesInfo>,
     pub tmdb_series_cache: std::collections::HashMap<String, TmdbSeriesInfo>,
-    /// Manual TMDB matches by fingerprint (DB `metadata_overrides`),
-    /// loaded at startup and on picker accept. The library model
-    /// builder classifies with ground truth from this map, so a
-    /// matched movie lands in Movies and a matched show in Series
-    /// immediately instead of waiting for a rescan to rewrite the row.
     pub tmdb_overrides: std::collections::HashMap<String, valor_core::models::MetadataOverride>,
     pub tmdb_pending: std::collections::HashSet<String>,
-    /// Last TMDB series fetch attempt per series key (unix secs). Failed
-    /// fetches are retried after a backoff instead of being marked done
-    /// forever, so a transient network error doesn't permanently pin a
-    /// series to the offline placeholder text.
     pub tmdb_attempted_at: std::collections::HashMap<String, i64>,
     pub sort_choice: SortChoice,
     pub movie_list_col_widths: [f32; 9],
@@ -733,21 +713,9 @@ pub struct ShellState {
     pub fake_hover_close: bool,
     pub trakt_device_code: Option<(String, String, String)>,
     pub trakt_status_msg: Option<String>,
-    /// Live "check connection" results for the Integrations tab, keyed by
-    /// service id (`tmdb`, `omdb`, `theintrodb`, `opensubtitles`, `trakt`).
-    /// Populated by valor-app worker threads via `ShellAction::CheckApiConnection`
-    /// results; rendered as a green dot + green "Active" text when the key
-    /// actually authenticates, red text when the service rejects it.
     pub api_connection_status: std::collections::HashMap<String, crate::shell::ApiConnectionStatus>,
-    /// Service ids with a check currently in flight (spinner in the UI).
     pub api_connection_checking: std::collections::HashSet<String>,
-    /// A TMDB credential was resolved outside the settings file. Never expose its value.
     pub tmdb_external_key: bool,
-    /// Trakt ratings the user gave on Trakt, keyed by tmdb id (`"movie:123"` /
-    /// `"show:456"` / `"episode:456:1:2"`) plus a lowercase-title fallback.
-    /// Populated from `GET /users/{id}/ratings/*` when Trakt is connected and
-    /// `trakt_sync_ratings` is on. Used only as a fallback: TMDB's own
-    /// `vote_average` is the primary rating shown/filtered by.
     pub trakt_ratings: std::collections::HashMap<String, f32>,
     pub list_sort_col: usize,
     pub list_sort_asc: bool,
@@ -767,7 +735,6 @@ pub struct ShellState {
     pub history_metadata: HashMap<String, valor_core::models::MediaItem>,
     pub network_tiles: std::collections::HashMap<String, valor_core::models::MediaItem>,
     pub all_remote_items: Vec<ServerMediaItem>,
-    // Never persist reachability. Cached catalogs need a successful sync this session.
     pub(crate) connected_server_ids: HashSet<String>,
     pub discovered_valor_peers: Vec<DiscoveredValorPeer>,
     pub server_status: Option<String>,
@@ -789,7 +756,6 @@ pub struct ShellState {
     pub share_server_urls: Vec<String>,
     pub share_status_msg: Option<String>,
     pub now_playing: Option<NowPlayingMiniState>,
-    /// Explicit preview controls, independent of scroll visibility.
     pub hero_preview_muted: bool,
     pub hero_preview_playing: bool,
     pub available_encoders: valor_cast::AvailableEncoders,
@@ -806,7 +772,6 @@ pub struct ShellState {
     pub network_last_scan_peers: usize,
     pub network_last_scan_secs: Option<f64>,
     pub network_last_scan_at: Option<std::time::Instant>,
-    /// Manual requests only. Background refreshes cannot complete a button.
     pub sync_batch: HashMap<String, Option<bool>>,
     pub sync_results: HashMap<String, Option<bool>>,
     pub connect_result: Option<bool>,
@@ -1234,10 +1199,6 @@ impl ShellState {
         self.data_revision = self.data_revision.wrapping_add(1);
     }
 
-    /// Primary display rating: TMDB's own `vote_average` first. Trakt is only
-    /// a fallback — used when connected (+ sync enabled) and TMDB has no
-    /// rating for the title — so an unrated-on-TMDB title still shows the
-    /// user's own Trakt score, while TMDB coverage drives everything else.
     pub fn display_rating(&self, info: &TmdbSeriesInfo) -> Option<f32> {
         if info.vote_average > 0.0 {
             return Some(info.vote_average);
@@ -1260,7 +1221,6 @@ impl ShellState {
         None
     }
 
-    /// Episode variant of `display_rating` (TMDB episode vote, else Trakt).
     pub fn episode_display_rating(
         &self,
         info: Option<&TmdbSeriesInfo>,
@@ -1288,12 +1248,6 @@ impl ShellState {
         None
     }
 
-    /// Canonical TMDB cache key: lowercase, punctuation collapsed to
-    /// spaces, collapsed whitespace. The cache is written under library
-    /// series keys while detail pages look it up with parsed titles
-    /// ("The.Bear" vs "the bear", "Dark - S01" vs "dark"), which used to
-    /// miss and show the offline placeholder even though the entry was
-    /// fetched. Every read and write now goes through this one shape.
     pub fn tmdb_cache_key(raw: &str) -> String {
         let mut out = String::with_capacity(raw.len());
         let mut last_space = true;
@@ -1309,8 +1263,6 @@ impl ShellState {
         out.trim().to_string()
     }
 
-    /// Look up TMDB info for a series key of any shape: exact key first,
-    /// then the canonical form, then a title match on the stored name.
     pub fn tmdb_info_for(&self, key: &str) -> Option<&TmdbSeriesInfo> {
         if key.trim().is_empty() {
             return None;
@@ -1571,7 +1523,6 @@ impl ShellState {
                 true
             }
             Err(error) => {
-                // A TOML parse error can contain the original line, including credentials.
                 if let valor_core::settings::SettingsError::Io(source) = error {
                     tracing::error!(%source, "Could not write settings");
                 }
@@ -1581,8 +1532,6 @@ impl ShellState {
         }
     }
 
-    /// Settings controls update the live model. Commit once when navigation
-    /// leaves Settings, including sidebar, folder, Back and Escape navigation.
     pub fn flush_settings_on_leave(&mut self) {
         if self.take_settings_commit(false) {
             self.persist_settings();
@@ -1596,7 +1545,6 @@ impl ShellState {
     }
 
     fn take_settings_commit(&mut self, quitting: bool) -> bool {
-        // A failed write reports once, without retrying on every paint.
         (quitting || !self.in_settings()) && std::mem::take(&mut self.settings_save_pending)
     }
 
@@ -1677,12 +1625,6 @@ impl ShellState {
             .filter(|i| self.is_item_visible(i))
             .cloned()
             .collect();
-        // Polled remote media joins Library/Home/History alongside
-        // local items. Converted with file_path = stream_url (http…),
-        // which is what makes cards render the REMOTE tag and play
-        // through the existing remote resolve path. Local copies win
-        // on fingerprint clash. Excluded-path filtering does not
-        // apply (URLs are never within a local excluded folder).
         {
             let local_fps: std::collections::HashSet<String> =
                 active.iter().map(|i| i.fingerprint.clone()).collect();
@@ -1700,19 +1642,8 @@ impl ShellState {
             }
         }
         let mut known:HashSet<_>=active.iter().map(|m|m.fingerprint.clone()).collect();
-        // Keep alternate network_tiles URLs in `active` until canonical grouping runs
-        // below so every played link for the same movie/episode is preserved in
-        // `media_sources` instead of being discarded.
         active.extend(self.network_tiles.values().filter(|m| !m.file_path.contains("/valor-zip/") && known.insert(m.fingerprint.clone())).cloned());
-        // Manual TMDB matches are ground truth for tab placement: fold
-        // them into the items first (so grouping/titles are right even
-        // before the next rescan persists them), then pass the real map
-        // so the builders' classifier sees them too. Previously this
-        // passed an empty map, so a matched movie with a clean filename
-        // stayed in Videos until a rescan happened to rewrite its row.
         let mut overrides = self.tmdb_overrides.clone();
-        // The host has already applied its matches. A stale local title-only
-        // match must not turn a peer episode into a movie.
         for item in active.iter().filter(|item| item.peer_metadata.is_some()) {
             overrides.remove(&item.fingerprint);
         }
@@ -1728,9 +1659,6 @@ impl ShellState {
                 }
             }
         }
-        // Canonicalize series names & TMDB IDs across alternate links (e.g.
-        // "Nine Puzzles Eng Dub" and "Nine Puzzles" matching the same TMDB TV show)
-        // so they merge into one series card and keep all distinct links in `media_sources`.
         let raw_series_key_for = |it: &valor_core::models::MediaItem,
                                   ov_map: &HashMap<String, valor_core::models::MetadataOverride>|
          -> String {
@@ -1796,9 +1724,6 @@ impl ShellState {
             }
         }
 
-        // Consolidate identical movies / episodes available from multiple links
-        // into one representative item (single card & single TMDB metadata entry)
-        // while keeping every distinct link available in `media_sources`.
         let mut media_sources: HashMap<String, Vec<crate::media_stats::MediaSourceOption>> = HashMap::new();
         let mut source_key_by_path: HashMap<String, String> = HashMap::new();
         let mut source_key_by_fp: HashMap<String, String> = HashMap::new();
@@ -1815,8 +1740,6 @@ impl ShellState {
             if cat == crate::view_models::MediaCategory::OtherMedia && tmdb_id.is_none() {
                 continue;
             }
-            // An unassigned stream has no episode identity yet. Do not merge it
-            // with another unassigned link (or a movie with the same numeric ID).
             if cat == crate::view_models::MediaCategory::Series && crate::view_models::needs_episode_mapping(it) {
                 continue;
             }
@@ -1834,7 +1757,6 @@ impl ShellState {
                 }
                 continue;
             }
-            // Prefer: has TMDB details > local file > live URL (not `:0/`) > higher resolution > larger size.
             let best_idx = *idxs
                 .iter()
                 .max_by_key(|&&i| {
@@ -1876,7 +1798,6 @@ impl ShellState {
         for (idx, s) in series.iter().enumerate() {
             series_index.insert(s.series_key.clone(), idx);
         }
-        // Sort once per catalog revision. Home borrows the indexed items while scrolling.
         let mut recent = Vec::with_capacity(active.len());
         for (idx, card) in series.iter().enumerate() {
             let date = card.episodes.iter().map(|e| e.created_at).max().unwrap_or(card.created_at);
@@ -1946,7 +1867,6 @@ impl ShellState {
         }
     }
 
-    /// Dismiss one layer in reverse render order. The caller consumes the event.
     pub fn in_settings(&self) -> bool {
         self.selected_nav == NavItem::Settings && self.selected_folder.is_none()
     }
@@ -1989,7 +1909,6 @@ impl ShellState {
         } else if self.exclude_modal_root.take().is_some() {
             self.exclude_modal_current = None;
         } else if self.in_settings() {
-            // Settings owns its nested confirmation and shortcuts dialogs.
             ctx.data_mut(|d| d.insert_temp(egui::Id::unique("settings_dismiss_top"), true));
         } else if self.theme_modal_open {
             self.theme_modal_open = false;
@@ -2309,20 +2228,16 @@ mod overlay_escape_tests {
         };
         let pos = HashMap::new();
 
-        // All empty -> keeps default Movies (no change needed).
         state.ensure_library_models(&[], &pos);
         state.apply_default_library_tab();
         assert_eq!(state.library_tab, crate::view_models::LibraryTab::Movies);
 
-        // Movies empty, Shows non-empty -> opens Shows (Series).
         let show = make_item("s1", "/tv/Show.S01E01.mkv", Some(1), Some(1));
         state.ensure_library_models(&[show], &pos);
         state.apply_default_library_tab();
         assert_eq!(state.library_tab, crate::view_models::LibraryTab::Series);
 
-        // Movies + Shows empty, Videos non-empty -> opens Videos.
         let clip = make_item("v1", "/clips/holiday_clip.mp4", None, None);
-        // Short duration / clip without movie/year metadata goes to Videos
         let mut clip_vid = clip;
         clip_vid.duration = 45.0;
         state.ensure_library_models(&[clip_vid], &pos);

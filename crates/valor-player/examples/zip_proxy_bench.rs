@@ -1,5 +1,3 @@
-//! Bounded synthetic buffering run through Valor's actual localhost ZIP proxy.
-//! Read a signed URL from stdin and isolate the playback cache.
 use std::{
     io::Read,
     time::{Duration, Instant},
@@ -12,7 +10,6 @@ use valor_player::{
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dir = std::env::temp_dir().join(format!("valor-bench-{}", std::process::id()));
     std::fs::create_dir(&dir)?;
-    // Before any other thread starts.
     unsafe {
         std::env::set_var("LOCALAPPDATA", &dir);
     }

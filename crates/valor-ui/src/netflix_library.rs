@@ -68,8 +68,6 @@ pub(crate) struct CrossTransition {
     pub incoming: LayerMotion,
 }
 
-/// Simultaneous cross-dissolve + directional side slide for Netflix Library tab and aspect
-/// switches: the old view glides out as the new view glides in simultaneously with zero blank gap.
 pub(crate) fn tab_cross_transition(
     ui: &Ui,
     current: TabContentKey,
@@ -121,7 +119,6 @@ pub(crate) fn tab_cross_transition(
         let elapsed = now.saturating_duration_since(started).as_secs_f64();
         if elapsed < CROSS_SECS {
             let p = (elapsed / CROSS_SECS).clamp(0.0, 1.0) as f32;
-            // Slow, soulful horizontal side fade-out and side fade-in without card shrink/reload.
             let eased = 0.5 - 0.5 * (std::f32::consts::PI * p).cos();
             let tab_delta = anim.cur.tab_index() - anim.prev.tab_index();
             let dir = if tab_delta != 0 {
@@ -144,7 +141,7 @@ pub(crate) fn tab_cross_transition(
                     key: anim.cur,
                     opacity: eased.clamp(0.0, 1.0),
                     dx: dir * travel * (1.0 - eased),
-                    reveal_t: 1.0,
+                    reveal_t: p,
                 },
             }
         } else {
@@ -219,8 +216,6 @@ impl NavTabKind {
     }
 }
 
-/// Subtle crimson-obsidian top wash matching Valor's Netflix History & Network pages,
-/// painted inside the browse viewport so detail pages can still drive `showcase_bg`.
 #[derive(Debug, Clone, Copy)]
 pub struct TabLayerMotion {
     pub tab: i32,
@@ -241,7 +236,6 @@ struct SharedTabAnim {
     started_at: Option<std::time::Instant>,
 }
 
-/// Slow, soulful horizontal side fade-out / fade-in shared by Library, Music, and Network tabs.
 pub fn tab_slide_transition(
     ui: &Ui,
     id: egui::Id,
@@ -334,7 +328,6 @@ pub fn tab_slide_transition(
 }
 
 pub(crate) fn paint_ambient_wash(_ui: &Ui, _rect: Rect) {
-    // Full-bleed diagonal ambient glow is painted edge-to-edge in shell.rs over body_rect.
 }
 
 pub(crate) fn has_active_filters(state: &ShellState) -> bool {
@@ -371,7 +364,6 @@ fn active_filter_badge_count(state: &ShellState) -> usize {
 }
 
 fn draw_landscape_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
-    // Matched 14px height and 1.35px stroke with draw_portrait_icon.
     let grid = Rect::from_center_size(rect.center(), vec2(17.0, 14.0));
     let gap = 2.4;
     let cell_w = (grid.width() - gap) * 0.5;
@@ -391,7 +383,6 @@ fn draw_landscape_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
 }
 
 fn draw_portrait_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
-    // Matched 14px height and 1.35px stroke with draw_landscape_icon.
     let card = Rect::from_center_size(rect.center(), vec2(10.5, 14.0));
     painter.rect_stroke(card, CornerRadius::same(2), Stroke::new(1.35, color), StrokeKind::Inside);
 }
@@ -437,13 +428,14 @@ fn render_underline_tabs_in_rect(
             tokens.text_secondary
         };
         let label = truncate_text(ui, tab.label(), font.clone(), (r.width() - 8.0).max(16.0));
-        let label_galley_rect = ui.painter().text(
-            r.center(),
-            Align2::CENTER_CENTER,
-            label,
-            font.clone(),
-            col,
-        );
+        let label_galley = ui.painter().layout_no_wrap(label, font.clone(), col);
+        let label_pos = r.center() - label_galley.size() * 0.5;
+        let label_galley_rect = Rect::from_min_size(label_pos, label_galley.size());
+        if selected {
+            crate::motion::paint_text_reveal(ui, label_galley, label_pos, col, 0.0);
+        } else {
+            ui.painter().galley(label_pos, label_galley, col);
+        }
         if selected {
             active_key = Some(i);
             active_rect = Some(Rect::from_center_size(
@@ -505,7 +497,6 @@ fn render_right_toolbar(
 ) {
     ui.spacing_mut().item_spacing.x = 6.0;
 
-    // Music-style icon-only Landscape (16:9) vs Portrait (2:3) form buttons
     if show_aspect_toggle {
         for (portrait_mode, tip) in [
             (false, "Landscape cards (16:9)"),
@@ -544,7 +535,6 @@ fn render_right_toolbar(
         }
     }
 
-    // Stream icon button (borderless Music style)
     let (stream_rect, _) = ui.allocate_exact_size(vec2(32.0, 28.0), Sense::hover());
     if ui.rect_contains_pointer(stream_rect) {
         ui.painter().rect_filled(
@@ -557,7 +547,6 @@ fn render_right_toolbar(
         *action = ShellAction::OpenNetworkStreamDialog;
     }
 
-    // Filters popover icon button (Music active tile style)
     let popup = ActivePopupMenu::Filter;
     let (filter_rect, filter_resp) = ui.allocate_exact_size(vec2(32.0, 28.0), Sense::click());
     let filter_resp = filter_resp
@@ -637,20 +626,23 @@ pub(crate) fn render_header(
             let count_rect = if active_kind == NavTabKind::Playlists {
                 Rect::from_center_size(row_rect.left_center(), Vec2::ZERO)
             } else {
-                let title_rect = ui.painter().text(
-                    row_rect.left_center(),
-                    Align2::LEFT_CENTER,
-                    active_kind.heading(),
+                let tg = ui.painter().layout_no_wrap(
+                    active_kind.heading().to_owned(),
                     FontId::proportional(28.0),
                     tokens.text_primary,
                 );
-                ui.painter().text(
-                    pos2(title_rect.right() + 12.0, row_rect.center().y + 2.0),
-                    Align2::LEFT_CENTER,
-                    &count_text,
+                let title_pos = pos2(row_rect.left(), row_rect.center().y - tg.size().y * 0.5);
+                let title_rect = Rect::from_min_size(title_pos, tg.size());
+                crate::motion::paint_text_reveal(ui, tg, title_pos, tokens.text_primary, 0.0);
+                let cg = ui.painter().layout_no_wrap(
+                    count_text.clone(),
                     FontId::proportional(13.0),
                     tokens.text_secondary,
-                )
+                );
+                let count_pos = pos2(title_rect.right() + 12.0, row_rect.center().y + 2.0 - cg.size().y * 0.5);
+                let count_r = Rect::from_min_size(count_pos, cg.size());
+                crate::motion::paint_text_reveal(ui, cg, count_pos, tokens.text_secondary, 0.08);
+                count_r
             };
 
             let right_w = if show_aspect_toggle { 146.0 } else { 70.0 } + 8.0;
@@ -677,20 +669,21 @@ pub(crate) fn render_header(
         } else {
             let (top_rect, _) = ui.allocate_exact_size(vec2(avail_w, 40.0), Sense::hover());
             if active_kind != NavTabKind::Playlists {
-                let title_rect = ui.painter().text(
-                    top_rect.left_center(),
-                    Align2::LEFT_CENTER,
-                    active_kind.heading(),
+                let tg = ui.painter().layout_no_wrap(
+                    active_kind.heading().to_owned(),
                     FontId::proportional(24.0),
                     tokens.text_primary,
                 );
-                ui.painter().text(
-                    pos2(title_rect.right() + 10.0, top_rect.center().y + 2.0),
-                    Align2::LEFT_CENTER,
-                    &count_text,
+                let title_pos = pos2(top_rect.left(), top_rect.center().y - tg.size().y * 0.5);
+                let title_rect = Rect::from_min_size(title_pos, tg.size());
+                crate::motion::paint_text_reveal(ui, tg, title_pos, tokens.text_primary, 0.0);
+                let cg = ui.painter().layout_no_wrap(
+                    count_text.clone(),
                     FontId::proportional(12.5),
                     tokens.text_secondary,
                 );
+                let count_pos = pos2(title_rect.right() + 10.0, top_rect.center().y + 2.0 - cg.size().y * 0.5);
+                crate::motion::paint_text_reveal(ui, cg, count_pos, tokens.text_secondary, 0.08);
             }
             let right_w = if show_aspect_toggle { 154.0 } else { 74.0 } + 8.0;
             let right_rect = Rect::from_min_max(
@@ -815,7 +808,6 @@ pub(crate) fn render_netflix_movie_card(
         tile_placeholder(ui, visual, pending, state.settings_reduce_motion);
     }
 
-    // Unboxed minimalist corner icons (no pill boxes or bordered text)
     paint_tile_media_icons(
         ui.painter(),
         pos2(visual.right() - 8.0, visual.top() + 8.0),
@@ -824,7 +816,6 @@ pub(crate) fn render_netflix_movie_card(
         card_is_remote(&movie.primary_file_path),
     );
 
-    // Flush bottom progress bar inside the card edge
     if let Some(p) = movie.progress.filter(|&p| p > 0.0) {
         crate::ui_kit::tile_progress(ui.painter(), visual, 10, p, NETFLIX_RED);
     }
@@ -844,7 +835,6 @@ pub(crate) fn render_netflix_movie_card(
     );
 
     if show_caption {
-        // Clean caption below card
         let title_font = FontId::proportional(13.5);
         let title = truncate_text(ui, &movie.display_title, title_font.clone(), card_rect.width());
         ui.painter().text(
@@ -918,7 +908,6 @@ pub(crate) fn render_netflix_movie_card(
     }
 }
 
-/// Width reserved at the trailing edge, including the caption gap.
 pub(crate) fn series_status(p: &egui::Painter, right: egui::Pos2, item: &SeriesCardViewModel) -> f32 {
     if item.episode_count == 0 { return 0.; }
     let (label, ink) = if item.is_completed {
@@ -1021,7 +1010,6 @@ pub(crate) fn render_netflix_series_card(
         tile_placeholder(ui, visual, pending, state.settings_reduce_motion);
     }
 
-    // Top-left status / arrival badge
     let has_new_ep = !state.discovered_media.is_empty()
         && item
             .episodes
@@ -1041,7 +1029,6 @@ pub(crate) fn render_netflix_series_card(
         );
     }
 
-    // Unboxed minimalist corner icons (no pill boxes or bordered text)
     paint_tile_media_icons(
         ui.painter(),
         pos2(visual.right() - 8.0, visual.top() + 8.0),
@@ -1050,7 +1037,6 @@ pub(crate) fn render_netflix_series_card(
         card_is_remote(&item.primary_file_path),
     );
 
-    // Flush bottom progress bar
     if item.progress > 0.0 && !item.is_completed {
         crate::ui_kit::tile_progress(ui.painter(), visual, 10, item.progress, NETFLIX_RED);
     }
@@ -1070,7 +1056,6 @@ pub(crate) fn render_netflix_series_card(
     );
 
     if show_caption {
-        // Clean caption below card
         let title_font = FontId::proportional(13.5);
         let title = truncate_text(ui, &item.title, title_font.clone(), card_rect.width());
         ui.painter().text(
@@ -1250,7 +1235,6 @@ fn push_hero_scrim_shapes(shapes: &mut Vec<egui::Shape>, rect: Rect, clip: Rect)
     shapes.push(egui::Shape::mesh(h_mesh));
 
     let mut v_mesh = Mesh::default();
-    // Gradually dilutes the full-height backdrop behind title, episodes, and actors into deep shadow.
     let v_stops = [
         (0.00_f32, 68_u8),
         (0.18, 28),
@@ -1334,7 +1318,6 @@ pub(crate) fn render_netflix_cast_strip(
                                     Color32::from_gray(200),
                                 );
                             }
-                            // Subtle bottom scrim inside portrait card (matches Spartacus actor tile look).
                             let mut scrim = Mesh::default();
                             let top_y = r.top() + r.height() * 0.66;
                             let clear = Color32::TRANSPARENT;
@@ -1537,11 +1520,9 @@ mod tests {
             out.shapes
         };
 
-        // Default is Landscape (series_tiles == false)
         assert!(!state.series_tiles);
         let shapes = run(&mut state, vec![]);
 
-        // Click "My List" pill tab
         let my_list_pos = shapes
             .iter()
             .find_map(|s| match &s.shape {
@@ -1577,7 +1558,6 @@ mod tests {
         );
         assert_eq!(state.library_subview, LibrarySubView::Favourites);
 
-        // Toggle Portrait mode and verify both Landscape and Portrait render cleanly
         state.series_tiles = true;
         let portrait_shapes = run(&mut state, vec![]);
         assert!(portrait_shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains("Astral Drift"))));
@@ -1762,6 +1742,7 @@ mod tests {
         assert!(out.dx <= 0.0);
         assert_eq!(f1.incoming.key, shows);
         assert!(f1.incoming.dx >= 0.0);
+        assert!(f1.incoming.reveal_t < 0.1);
 
         std::thread::sleep(std::time::Duration::from_millis(470));
         let f2 = frame(shows);
@@ -1769,6 +1750,7 @@ mod tests {
         assert_eq!(f2.incoming.key, shows);
         assert_eq!(f2.incoming.dx, 0.0);
         assert_eq!(f2.incoming.opacity, 1.0);
+        assert_eq!(f2.incoming.reveal_t, 1.0);
     }
 
     #[test]
@@ -1816,7 +1798,6 @@ mod tests {
         state.tmdb_series_cache.insert(key.clone(), info);
 
         let tile_rect = Rect::from_min_size(pos2(80., 120.), vec2(220., 124.));
-        // Simulate recent scroll at t=1.0; hover at t=1.05 should be suppressed, hover at t=1.5 should open.
         ctx.data_mut(|d| d.insert_temp(egui::Id::unique("nf_last_scroll_at"), 1.0_f64));
         let mut run_frame = |t: f64| {
             let mut action = ShellAction::None;
@@ -1917,7 +1898,6 @@ mod tests {
         let origin = Rect::from_min_size(pos2(100., 140.), vec2(220., 124.));
         state.netflix_detail = Some(details::Selection::new("", Some(&key), Some(1)).with_origin(origin));
 
-        // Open past 0.22s animation and check episode 11 is hidden behind the down-chevron.
         let mut out = ctx.run_ui(
             RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1024., 1600.))),
@@ -1960,7 +1940,6 @@ mod tests {
         assert!(!texts.iter().any(|t| t == "Episode 11"));
         assert!(state.netflix_detail.is_some(), "modal should still be open after scroll");
 
-        // Press Escape: closing animates back toward origin before clearing netflix_detail.
         let mut close_start = ctx.run_ui(
             RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1024., 1600.))),

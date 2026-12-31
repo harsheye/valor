@@ -1,6 +1,3 @@
-//! A rolling, byte-addressable cache for finite HTTP files. mpv's native disk
-//! cache is append-only and cannot be reused on reopen. Here the demuxer reads
-//! through a private loopback endpoint and only keeps a small packet queue.
 mod sequential;
 
 use parking_lot::{Condvar, Mutex};
@@ -26,6 +23,166 @@ const MAX_POOL_CONNS: usize = crate::range_plan::MAX_WORKERS;
 const STALL_TIMEOUT: Duration = Duration::from_secs(4);
 const THROTTLE_RECOVERY: Duration = Duration::from_secs(30);
 const FALLBACK_BITRATE_BPS: f64 = 2.0 * 1024.0 * 1024.0;
+const REQUEST_HEADER_TTL: Duration = Duration::from_secs(3600);
+const MAX_REQUEST_HEADER_ENTRIES: usize = 32;
+const MAX_COOKIE_LEN: usize = 8192;
+const MAX_HEADER_VALUE_LEN: usize = 1024;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RequestHeaders {
+    pub cookie: Option<String>,
+    pub referer: Option<String>,
+    pub origin: Option<String>,
+    pub user_agent: Option<String>,
+}
+
+impl RequestHeaders {
+    pub fn is_empty(&self) -> bool {
+        self.cookie.is_none()
+            && self.referer.is_none()
+            && self.origin.is_none()
+            && self.user_agent.is_none()
+    }
+
+    pub fn sanitized(self) -> Result<Self, &'static str> {
+        Ok(Self {
+            cookie: clean_header_value(self.cookie, MAX_COOKIE_LEN)?,
+            referer: clean_header_value(self.referer, MAX_HEADER_VALUE_LEN)?,
+            origin: clean_header_value(self.origin, MAX_HEADER_VALUE_LEN)?,
+            user_agent: clean_header_value(self.user_agent, MAX_HEADER_VALUE_LEN)?,
+        })
+    }
+
+    pub fn header_names(&self) -> Vec<&'static str> {
+        let mut names = Vec::new();
+        if self.cookie.is_some() { names.push("cookie"); }
+        if self.referer.is_some() { names.push("referer"); }
+        if self.origin.is_some() { names.push("origin"); }
+        if self.user_agent.is_some() { names.push("user-agent"); }
+        names
+    }
+}
+
+fn clean_header_value(value: Option<String>, max_len: usize) -> Result<Option<String>, &'static str> {
+    let Some(raw) = value else { return Ok(None); };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > max_len {
+        return Err("header_too_large");
+    }
+    if trimmed.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
+        return Err("invalid_header_value");
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+pub fn validate_handoff_url(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 8192 {
+        return Err("invalid_url");
+    }
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("invalid_url");
+    }
+    let uri = trimmed.parse::<ureq::http::Uri>().map_err(|_| "invalid_url")?;
+    if !matches!(uri.scheme_str(), Some("http" | "https")) {
+        return Err("unsupported_scheme");
+    }
+    let authority = uri.authority().ok_or("invalid_url")?;
+    if authority.as_str().contains('@') || authority.host().is_empty() {
+        return Err("invalid_url");
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn request_headers_store() -> &'static Mutex<std::collections::HashMap<String, (Instant, RequestHeaders)>> {
+    static STORE: std::sync::OnceLock<Mutex<std::collections::HashMap<String, (Instant, RequestHeaders)>>> =
+        std::sync::OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn same_origin(left: &str, right: &str) -> bool {
+    let (Ok(a), Ok(b)) = (left.parse::<ureq::http::Uri>(), right.parse::<ureq::http::Uri>()) else {
+        return false;
+    };
+    a.scheme_str().zip(b.scheme_str()).is_some_and(|(sa, sb)| sa.eq_ignore_ascii_case(sb))
+        && a.authority().zip(b.authority()).is_some_and(|(aa, ab)| {
+            aa.host().eq_ignore_ascii_case(ab.host()) && aa.port_u16() == ab.port_u16()
+        })
+}
+
+pub fn set_request_headers(url: &str, headers: RequestHeaders) -> Result<(), &'static str> {
+    let valid_url = validate_handoff_url(url)?;
+    let clean = headers.sanitized()?;
+    let mut store = request_headers_store().lock();
+    let now = Instant::now();
+    store.retain(|_, (ts, _)| now.duration_since(*ts) < REQUEST_HEADER_TTL);
+    if clean.is_empty() {
+        store.remove(&valid_url);
+        return Ok(());
+    }
+    if store.len() >= MAX_REQUEST_HEADER_ENTRIES && !store.contains_key(&valid_url) {
+        if let Some(oldest) = store
+            .iter()
+            .min_by_key(|(_, (ts, _))| *ts)
+            .map(|(k, _)| k.clone())
+        {
+            store.remove(&oldest);
+        }
+    }
+    let names = clean.header_names();
+    store.insert(valid_url, (now, clean));
+    tracing::info!(headers = ?names, "Stored ephemeral browser handoff headers");
+    Ok(())
+}
+
+pub fn clear_request_headers(url: &str) {
+    request_headers_store().lock().remove(url.trim());
+}
+
+fn request_headers_for(origin_url: &str, target_url: &str) -> Option<RequestHeaders> {
+    let mut store = request_headers_store().lock();
+    let now = Instant::now();
+    let (ts, mut headers) = store.get(origin_url)?.clone();
+    if now.duration_since(ts) >= REQUEST_HEADER_TTL {
+        store.remove(origin_url);
+        return None;
+    }
+    if !same_origin(origin_url, target_url) {
+        headers.cookie = None;
+    }
+    (!headers.is_empty()).then_some(headers)
+}
+
+fn apply_ureq_headers<B>(
+    mut req: ureq::RequestBuilder<B>,
+    origin_url: &str,
+    target_url: &str,
+) -> ureq::RequestBuilder<B> {
+    if let Some(headers) = request_headers_for(origin_url, target_url) {
+        if let Some(v) = headers.cookie { req = req.header("Cookie", v); }
+        if let Some(v) = headers.referer { req = req.header("Referer", v); }
+        if let Some(v) = headers.origin { req = req.header("Origin", v); }
+        if let Some(v) = headers.user_agent { req = req.header("User-Agent", v); }
+    }
+    req
+}
+
+fn apply_reqwest_headers(
+    mut req: reqwest::RequestBuilder,
+    origin_url: &str,
+    target_url: &str,
+) -> reqwest::RequestBuilder {
+    if let Some(headers) = request_headers_for(origin_url, target_url) {
+        if let Some(v) = headers.cookie { req = req.header("Cookie", v); }
+        if let Some(v) = headers.referer { req = req.header("Referer", v); }
+        if let Some(v) = headers.origin { req = req.header("Origin", v); }
+        if let Some(v) = headers.user_agent { req = req.header("User-Agent", v); }
+    }
+    req
+}
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Limits {
     downloader: crate::range_plan::Policy,
@@ -38,7 +195,6 @@ struct Limits {
 impl From<NetworkCache> for Limits {
     fn from(config: NetworkCache) -> Self {
         let c = config.normalized();
-        // Reserve one percent for filesystem metadata and round down to whole blocks.
         let slots = c.disk_mb as u64 * 990_000 / BLOCK;
         let forward = ((slots * c.disk_forward_pct as u64 + 50) / 100).clamp(1, slots - 1);
         Self {
@@ -51,8 +207,6 @@ impl From<NetworkCache> for Limits {
     }
 }
 
-// Keep the old working set while a seek is pending. A Playing event alone
-// can precede the first decoded frame, so require the clock to advance too.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct SeekHold {
     active: bool,
@@ -80,7 +234,6 @@ fn free_space(dir: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     let name = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
     let mut info = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-    // SAFETY: name is NUL-terminated and statvfs initializes info on success.
     unsafe {
         if libc::statvfs(name.as_ptr(), info.as_mut_ptr()) != 0 { return None; }
         let info = info.assume_init();
@@ -97,7 +250,6 @@ fn free_space(dir: &Path) -> Option<u64> {
     }
     let name: Vec<_> = dir.as_os_str().encode_wide().chain([0]).collect();
     let mut available = 0;
-    // SAFETY: valid terminated path and writable output, unused outputs are optional.
     unsafe { (GetDiskFreeSpaceExW(name.as_ptr(), &mut available, std::ptr::null_mut(),
         std::ptr::null_mut()) != 0).then_some(available) }
 }
@@ -268,7 +420,6 @@ fn expire(dir: &Path, limits: Limits) -> io::Result<bool> {
     let _guard = lock(dir)?;
     let mut empty = true;
     let mut live_keys = std::collections::HashSet::new();
-    // The directory mixes HTTP blocks and smaller ZIP pages.
     let mut remaining = limits.slots as u64 * BLOCK;
     for (modified, path) in blocks(dir)?.into_iter().rev() {
         let bytes = path.metadata()?.len();
@@ -301,8 +452,6 @@ fn expire(dir: &Path, limits: Limits) -> io::Result<bool> {
     Ok(empty)
 }
 
-/// A separate process can still observe the lease after the GUI crashes.
-/// It never receives a media URL or a caller-supplied directory.
 pub fn cleanup_worker() {
     let dir = root();
     if !dir.is_dir() {
@@ -322,8 +471,6 @@ pub fn cleanup_worker() {
     let mut limits = Limits::from(NetworkCache::default());
     let mut loaded = None;
     loop {
-        // The helper outlives the UI. Pick up timer and capacity edits even
-        // when no other video has been opened since the settings changed.
         if let Ok(path) = Settings::config_path() {
             let stamp = path.metadata().and_then(|m| m.modified()).ok();
             if stamp != loaded && stamp.is_some() {
@@ -334,8 +481,6 @@ pub fn cleanup_worker() {
             }
         }
         if !dir.exists() || matches!(expire(&dir, limits), Ok(true)) {
-            // Release the worker lock before the final check to avoid missing a
-            // concurrent session that started as the previous cache expired.
             drop(single);
             if dir.exists() && !matches!(expire(&dir, limits), Ok(true)) {
                 start_cleanup();
@@ -346,7 +491,6 @@ pub fn cleanup_worker() {
     }
 }
 
-/// Recover leftovers if both the app and the cleanup process were killed.
 pub fn recover_on_startup() {
     if root().is_dir() {
         start_cleanup();
@@ -385,7 +529,6 @@ fn start_cleanup() {
     }
 }
 
-// Keep signed URLs, file paths and provider response bodies out of diagnostics.
 fn cache_write_error(kind: &str, offset: u64, err: &io::Error) {
     eprintln!("cache_write_error source={kind} offset={offset} kind={:?} errno={:?}",
         err.kind(), err.raw_os_error());
@@ -400,7 +543,6 @@ thread_local! {
 
 struct Store {
     hold: SeekHold,
-    // RAM blocks have the same prefix semantics but are never persisted.
     ram: BTreeMap<u64, Vec<u8>>,
     memory_only: bool,
     _guard: File,
@@ -408,7 +550,6 @@ struct Store {
     key: String,
     meta_path: Option<PathBuf>,
     sizes: BTreeMap<u64, u64>,
-    // Separate from the socket cursor, which can be many seconds ahead.
     playback_block: Option<u64>,
     resume_point: Option<(f64, u64)>,
     media_blocks: u64,
@@ -497,8 +638,6 @@ impl Store {
         });
         self.heartbeat = Instant::now();
     }
-    // An EOF index probe can put the reader inside a retained tail. Only a
-    // continuous prefix from byte zero proves the whole file is available.
     fn initial_request(&self, offset: u64, size: u64, ranges: bool) -> u64 {
         if !ranges || !self.sizes.contains_key(&0) {
             return 0;
@@ -507,24 +646,17 @@ impl Store {
         if gap >= size { self.next_gap(0).min(size) } else { gap }
     }
 
-    /// True when `pos` is already present in the store (RAM or disk).
     fn is_cached_byte(&self, pos: u64) -> bool {
         self.sizes
             .get(&(pos / BLOCK))
             .is_some_and(|&len| len > pos % BLOCK)
     }
 
-    /// Return the first cached byte at or after `hint`. Used when a sequential
-    /// resume lookback (4 MiB) lands before the start of the retained buffer.
     fn cached_from(&self, hint: u64) -> Option<u64> {
         let (&block, &len) = self.sizes.range(hint / BLOCK..).next()?;
         (len > 0).then(|| block * BLOCK)
     }
 
-    /// When replaying a non-range stream from before an already-retained
-    /// buffer, return the start byte of the cached span containing `target`
-    /// if that span starts ahead of `at`. Bytes before it should be read and
-    /// discarded instead of written to disk (which would evict the old buffer).
     fn discard_until(&self, at: u64, target: u64) -> Option<u64> {
         if target <= at {
             return None;
@@ -552,9 +684,6 @@ impl Store {
         }
         at
     }
-    // Opening a container can read several header pages and seek directly to
-    // the trailing MKV cues or MP4 moov atom. Retain up to 2 MiB at each end
-    // within the existing budget, only for pages the decoder already fetched.
     fn startup_page(&self, index: u64) -> bool {
         if self.limits.slots < 64 || self.media_blocks == 0 {
             return index == 0;
@@ -566,8 +695,6 @@ impl Store {
         let count = self.sizes.len();
         (count > 0).then(|| *self.sizes.keys().nth(count / 2).unwrap())
     }
-    // Runs on the writer, never on the settings/UI thread. Rank victims
-    // once so a large slider change does not repeatedly scan the entire cache.
     fn resize(&mut self, limits: Limits, cursor: u64) -> io::Result<()> {
         self.limits = limits;
         let mut remove = (self.sizes.len() + self.older.len()).saturating_sub(limits.slots);
@@ -624,9 +751,6 @@ impl Store {
         self.limits.slots.saturating_sub(ahead)
     }
 
-    /// Actively evict blocks strictly behind `target` once the backward cache
-    /// exceeds the configured `(100 - disk_forward_pct)%` budget, without
-    /// waiting for total disk usage to hit `limits.slots`.
     fn trim_back(
         &mut self,
         target: u64,
@@ -648,7 +772,6 @@ impl Store {
         if back.len() <= budget {
             return Ok(());
         }
-        // `self.sizes` is a BTreeMap, so `back` is sorted ascending (furthest first).
         let mut excess = back.len() - budget;
         for victim in back.drain(..) {
             if excess == 0 {
@@ -668,9 +791,7 @@ impl Store {
         let i = pos / BLOCK;
         if !self.sizes.contains_key(&i) {
             let target = anchor.unwrap_or(i);
-            // Enforce the back-cache cap even while total slots are still free.
             let _ = self.trim_back(target, i, &is_owned);
-            // A finite landing window prevents a paused seek growing forever.
             let extra = if self.hold.active() { (64 << 20) / BLOCK as usize } else { 0 };
             while self.sizes.len() + self.older.len() >= self.limits.slots + extra {
                 if let Some(path) = self.older.pop() {
@@ -681,13 +802,9 @@ impl Store {
                         .sizes
                         .keys()
                         .filter(|&&k| k != i && !is_owned(k) && (!pin_startup || !self.startup_page(k)))
-                        // Keep both the decoder's read cursor and the estimated
-                        // presentation block. Fall back to a protected block only
-                        // if all other candidates are owned by active requests.
                         .max_by_key(|&&k| (
                             k != target,
                             Some(k) != self.playback_block,
-                            // Unread sequential pages cannot be replaced by a range seek.
                             self.sequential && k < target,
                             k.abs_diff(target),
                         ))
@@ -724,7 +841,6 @@ impl Store {
                 }
                 let mut prefix = vec![0; offset as usize];
                 if offset > 0 { File::open(self.path(i))?.read_exact(&mut prefix)?; }
-                // A partially written tail must never be reused by a later session.
                 let _ = fs::remove_file(self.path(i));
                 self.ram.insert(i, prefix);
             }
@@ -766,8 +882,6 @@ impl Drop for Store {
                     }
                 }
             }
-            // A pending seek may temporarily exceed the budget. Trim before
-            // touching files so the cleanup worker won't evict tied pages by name.
             if self.sizes.len() + self.older.len() > self.limits.slots {
                 let cursor = self.playback_block.or_else(|| self.median_block()).unwrap_or(0);
                 let _ = self.resize(self.limits, cursor);
@@ -921,8 +1035,6 @@ impl PageCache {
         self.heartbeat = Instant::now();
     }
 
-    // A second entry can share this directory lease. Only the active cache
-    // owns the budget and can evict pages from the staged entry.
     pub fn read_staged(&mut self, base: u64) -> Option<Vec<u8>> {
         self.staged.as_mut()?.read(base)
     }
@@ -1006,8 +1118,6 @@ impl PageCache {
     pub fn write_staged(&mut self, base: u64, data: &[u8], focus: u64) -> bool {
         let bytes = data.len() as u64;
         if self.staged.is_none() || bytes > self.spare_forward(focus) { return false; }
-        // Reclaim old files and excess history only. The current forward
-        // window and configured backward share remain available.
         let budget = self.limits.slots as u64 * BLOCK;
         let mut used = self.pages.values().sum::<u64>() + self.older.iter().map(|(_, n)| n).sum::<u64>()
             + self.staged.as_ref().unwrap().pages.values().sum::<u64>() + bytes;
@@ -1033,8 +1143,6 @@ impl PageCache {
         self.trim(focus, 0);
     }
 
-    // Keep the container header and final seek-index page inside the existing
-    // budget. Very small history allocations still prioritize the playhead.
     fn resume_page(&self, index: u64) -> bool {
         let history = (self.limits.slots as u64 * BLOCK).saturating_sub(self.limits.ahead);
         history >= 8 * self.page_size && (index < 2 || index == (self.total_size - 1) / self.page_size)
@@ -1214,7 +1322,6 @@ struct Shared {
     meter: crate::transfer::Meter,
     stopped: AtomicBool,
     reader: AtomicU64,
-    // Only inspect media being served to mpv when a single PGS track is selected.
     measure_pgs: AtomicBool,
     pgs_margin: AtomicU64,
     state: Mutex<State>,
@@ -1250,7 +1357,6 @@ impl Session {
 
     pub fn start_at(url: &str, config: NetworkCache, seconds: f64) -> Option<Self> {
         let resuming = seconds > 0.0;
-        // ZIP and torrent proxies already translate seeks and must never be prefetched to EOF.
         if url.starts_with("http://127.0.0.1:")
             && (url.contains("/valor-zip/") || url.contains("/valor-torrent/"))
         {
@@ -1283,13 +1389,9 @@ impl Session {
         {
             let mut s = shared.state.lock();
             s.resuming = resuming;
-            // An index probe near EOF is not proof the resume seek succeeded.
-            // Bound the guard even when opening fails before FileLoaded.
             if resuming {
                 s.resume_deadline = Some(Instant::now() + Duration::from_secs(70));
             }
-            // Instant cache-first open: expose cached bytes to mpv immediately
-            // while the remote handshake validates in the background.
             if let Some(manifest) = config.disk_enabled.then(|| Manifest::load(&meta)).flatten()
                 .filter(|m| m.key == cache_key(url, m.size, &m.etag, &m.last_modified))
             {
@@ -1359,7 +1461,6 @@ impl Session {
                     let retry = s.warm_manifest.is_some() && s.store.is_some();
                     if retry || s.store.is_some() {
                         s.handshake_failed = true;
-                        // Don't let a player-level retry reset the sequential replay budget.
                         if !retry && !s.ranges {
                             s.issue.get_or_insert("VAL-121");
                         }
@@ -1402,7 +1503,6 @@ impl Session {
     }
 
     pub(crate) fn transfer(&self) -> Option<crate::TransferStats> {
-        // A failed handshake can redirect mpv to the upstream URL.
         (!self.shared.state.lock().failed).then(|| self.shared.meter.stats())
     }
 
@@ -1503,9 +1603,6 @@ impl Session {
             return None;
         }
         let store = s.store.as_ref()?;
-        // Prefer the contiguous cached span around the active reader offset
-        // (or saved resume_start) when playing from a retained buffer ahead
-        // of the prefix frontier; otherwise expose the contiguous prefix window.
         let anchor = if store.next_gap(s.offset) > s.offset {
             s.offset
         } else if let Some(start) = s.resume_start.filter(|&r| store.next_gap(r) > r) {
@@ -1526,7 +1623,6 @@ impl Session {
 }
 
 fn serve(mut stream: TcpStream, shared: &Shared, route: &str, url: &str) -> io::Result<()> {
-    // The accept loop polls, but each client has its own blocking worker.
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(3)))?;
     stream.set_write_timeout(Some(Duration::from_secs(15)))?;
@@ -1599,8 +1695,6 @@ fn serve(mut stream: TcpStream, shared: &Shared, route: &str, url: &str) -> io::
     if method == "HEAD" {
         return Ok(());
     }
-    // Publish the reader and its offset together. An old socket may still
-    // be waking up from a cache miss when mpv has already sought elsewhere.
     let generation = {
         let mut s = shared.state.lock();
         let generation = shared.reader.fetch_add(1, Ordering::AcqRel) + 1;
@@ -1641,7 +1735,6 @@ fn serve(mut stream: TcpStream, shared: &Shared, route: &str, url: &str) -> io::
                 else if s.owners.contains_key(&(pos / BLOCK)) { "in_flight" }
                 else if store.sizes.contains_key(&(pos / BLOCK)) { "partial" }
                 else { "uncached" };
-            // A single 512 KiB page can arrive in many socket fragments.
             let miss = (pos / BLOCK, cause);
             if last_miss != Some(miss) {
                 eprintln!("cache_miss source=direct page={} offset={pos} cause={cause}", miss.0);
@@ -1672,9 +1765,6 @@ fn serve(mut stream: TcpStream, shared: &Shared, route: &str, url: &str) -> io::
     Ok(())
 }
 
-// Matroska stores PGS segments inline. A single-object presentation followed
-// by a single window gives the authored bottom inset in canvas coordinates.
-// Ignore signs, multi-window layouts and incomplete packets. Units are 0.01%.
 fn pgs_bottom_margin(bytes: &[u8]) -> Option<u64> {
     for (i, _) in bytes.windows(3).enumerate().filter(|(_, b)| *b == [0x16, 0, 19]) {
         let p = bytes.get(i..i + 35)?;
@@ -1739,8 +1829,6 @@ fn is_gofile(url: &str) -> bool {
         })
 }
 
-// Only try the public direct counterpart of a plain GoFile download URL.
-// Never rewrite a signed query, send cookies, or guess a file from a folder ID.
 pub(crate) fn direct_candidate(url: &str) -> Option<String> {
     if !is_gofile(url) || url.contains(['?', '#']) {
         return None;
@@ -1822,7 +1910,6 @@ fn resolve_page(
     history: &[ureq::http::Uri],
     request: impl FnOnce(&str) -> Result<ureq::http::Response<ureq::Body>, ureq::Error>,
 ) -> Result<(String, ureq::http::Response<ureq::Body>), &'static str> {
-    // A referral may pass through the file host before landing on HTML.
     let candidate = history
         .iter()
         .rev()
@@ -1910,7 +1997,6 @@ pub(crate) fn direct_runtime() -> Option<&'static tokio::runtime::Runtime> {
 }
 
 pub(crate) fn direct_http_client() -> Option<reqwest::Client> {
-    // A connection negotiated under Balanced must never enter the Strict pool.
     static CLIENTS: [std::sync::OnceLock<Option<reqwest::Client>>; 2] =
         [const { std::sync::OnceLock::new() }; 2];
     let strict = STRICT_TLS.load(std::sync::atomic::Ordering::Relaxed);
@@ -2041,8 +2127,6 @@ pub(crate) fn cached_raw_filename(url: &str) -> Option<String> {
     map.get(url.trim()).map(|(name, _)| name.clone())
 }
 
-/// Write a contiguous slice starting at `pos` across 512 KiB `Store` block boundaries.
-/// Returns an error on a write gap or evicted block instead of skipping.
 fn write_span_to_store(
     store: &mut Store,
     mut pos: u64,
@@ -2075,8 +2159,6 @@ fn write_span_to_store(
     Ok(written_total)
 }
 
-/// Write a contiguous slice for an owned pool request. Any ownership loss,
-/// write gap, or evicted block returns an error so the caller requeues.
 fn write_pool_span(
     store: &mut Store,
     mut pos: u64,
@@ -2128,9 +2210,6 @@ struct BufferSample {
     warmup_elapsed: bool,
 }
 
-// A new reader far from the previous cursor needs its landing range first.
-// Count bytes already handed to mpv as well as the contiguous disk buffer.
-// Once the landing is ready, normal playback keeps its parallelism.
 fn prioritize_landing(seek_start: &mut Option<u64>, available_end: u64, size: u64,
                       duration: f64, speed: f64) -> bool {
     let Some(start) = *seek_start else { return false };
@@ -2197,8 +2276,6 @@ fn compute_window_plan(
     }
 }
 
-/// Pick the missing, unowned segment (up to 32 MiB) nearest `playhead`
-/// within `[playhead, window_end)`. Never assigns a block that already has an owner.
 #[allow(clippy::too_many_arguments)]
 fn find_nearest_segment(
     store: &Store,
@@ -2229,7 +2306,6 @@ fn find_nearest_segment(
         if retry_after.get(&b).is_some_and(|(until, _)| *until > now) {
             continue;
         }
-        // A partial final block may already cover the entire playback window.
         if b * BLOCK + existing >= window_end {
             break;
         }
@@ -2334,9 +2410,6 @@ impl Drop for RequestLogGuard {
     }
 }
 
-// Compare completed windows of aggregate payload, including all readers.
-// Never override a lower origin limit. Let healthy requests finish when a
-// probe is unproductive unless they are competing with an urgent read.
 #[derive(Default)]
 struct Parallelism {
     sample: Option<(Instant, u64)>,
@@ -2450,7 +2523,6 @@ impl RangePool {
 
     fn record_throttle(&mut self, active_at_send: usize, now: Instant) {
         self.selector.interrupt();
-        // Avoid double-decrementing past the lowest failing concurrency in the same wave.
         let same_wave = self
             .last_throttle_at
             .is_some_and(|t| now.duration_since(t) < Duration::from_millis(250));
@@ -2505,7 +2577,6 @@ impl RangePool {
                 self.saw_rate_limited_403 = false;
             }
             if !was_active {
-                // Already cancelled/removed by coordinator; its blocks were already released.
                 continue;
             }
             if matches!(&outcome.kind, OutcomeKind::Failed { .. } | OutcomeKind::Throttled { .. }
@@ -2532,9 +2603,6 @@ impl RangePool {
                     let same_wave = self
                         .last_throttle_at
                         .is_some_and(|t| now.duration_since(t) < Duration::from_millis(250));
-                    // Hosts like Pixeldrain reject >N concurrent downloads with 403.
-                    // Permanently cap concurrency below the failing count for this session
-                    // and retry with backoff before treating 403 as terminal.
                     if active_at_send > 1 {
                         self.conn_cap = self.conn_cap.min(active_at_send.saturating_sub(1).max(1));
                     }
@@ -2566,7 +2634,6 @@ impl RangePool {
                         self.retry_after.remove(b);
                     }
                     if outcome.bytes > 0 {
-                        // A sibling completing during a throttle wave is not recovery.
                         if self.throttle_until.is_none_or(|until| now >= until) {
                             self.success_since_throttle = true;
                             self.throttle_backoff_level = 0;
@@ -2629,8 +2696,6 @@ impl RangePool {
         let now = Instant::now();
         self.drain_outcomes(shared, now);
         self.maybe_recover_limit(now);
-        // Expiry makes a block eligible again. Keep its failure count until
-        // progress or a seek, otherwise every failed attempt waits only 200 ms.
         self.retry_after.retain(|_, (until, _)| now.saturating_duration_since(*until) < THROTTLE_RECOVERY);
 
         let Some(rt) = direct_runtime() else {
@@ -2670,8 +2735,6 @@ impl RangePool {
             let outro_secs = s.outro_secs;
             let limits = shared.requested_limits.lock().unwrap_or(limits);
             if s.store.as_ref().is_some_and(|store| store.limits != limits) {
-                // Shrinking can remove blocks that a reader still owns.
-                // Unchanged or growing budgets keep useful transfers alive.
                 if s.store.as_ref().is_some_and(|store| limits.slots < store.limits.slots) {
                     self.cancel_all("resize", &mut s.owners);
                 }
@@ -2714,9 +2777,7 @@ impl RangePool {
             self.retry_after.retain(|&block, _| {
                 block >= playhead / BLOCK && block < plan.window_end.div_ceil(BLOCK)
             });
-            // Reuse overlapping reads unless the new disk budget would be exceeded.
             let disk_end = (playhead / BLOCK * BLOCK).saturating_add(ahead);
-            // After a seek, cancel requests outside the new window.
             let outside_ids: Vec<u64> = self
                 .active
                 .values()
@@ -2727,15 +2788,11 @@ impl RangePool {
                 self.cancel_request(id, "seek", owners);
             }
 
-            // Interrupt a stalled or distant reader. The next admission pass reserves
-            // a slot for this gap without discarding another healthy transfer.
             let first_missing = playhead.saturating_add(contiguous).min(plan.end_limit);
             if first_missing < plan.end_limit {
                 if let Some(&stalled_id) = owners.get(&(first_missing / BLOCK)) {
                     if let Some(stalled_req) = self.active.get(&stalled_id).cloned() {
                         let elapsed = now.duration_since(stalled_req.last_activity());
-                        // A seek into a later block of a long transfer should not
-                        // wait for intervening megabytes to download.
                         let distant = first_missing == playhead
                             && (stalled_req.start + stalled_req.bytes.load(Ordering::Acquire)) / BLOCK < playhead / BLOCK;
                         if distant || elapsed >= STALL_TIMEOUT {
@@ -2755,9 +2812,6 @@ impl RangePool {
                 }
             }
 
-            // A full pool of lookahead reads must not block a newly uncovered
-            // gap after a backward seek or a retry. Pin the actual owner, even
-            // when its request began several blocks behind the current offset.
             let first_block = first_missing / BLOCK;
             let pinned = owners.get(&first_block).copied();
             let landing = prioritize_landing(
@@ -2800,14 +2854,10 @@ impl RangePool {
                 self.cancel_request(furthest_id, "preempt", owners);
             }
 
-            // A moving cursor needs no new speculative transfers. Keep a
-            // decoder miss serviceable, including on a long held key.
             let throttle_ready = (!scrubbing || urgent) && self.throttle_until.is_none_or(|u| now >= u)
                 && shared.meter.cooldown(now).is_none();
             if throttle_ready {
                 self.throttle_until = None;
-                // Grow a full disk ring by whole blocks. Extending it for
-                // every small socket read creates a stream of tiny requests.
                 let max_ahead_end = (plan.playhead / BLOCK * BLOCK)
                     .saturating_add(ahead)
                     .max(plan.playhead.saturating_add(1));
@@ -2815,7 +2865,6 @@ impl RangePool {
                 let max_ahead_end = if urgent {
                     front.recovery_end(first_block * BLOCK, max_ahead_end)
                 } else { max_ahead_end };
-                // During a head retry delay, leave its slot vacant.
                 let cooling = reserve && self.retry_after.get(&first_block)
                     .is_some_and(|(until, _)| *until > now);
                 let length = if adaptive {front.length} else {SEGMENT};
@@ -2989,6 +3038,7 @@ async fn fetch_segment(
         .get(url)
         .header("Accept-Encoding", "identity")
         .header("Range", &range);
+    req = apply_reqwest_headers(req, url, url);
     if !validator.is_empty() && !validator.starts_with("W/") {
         req = req.header("If-Range", validator);
     }
@@ -3271,10 +3321,10 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
             } else {
                 config
             };
-            config.build()
+            let req = config.build()
                 .header("Accept-Encoding", "identity")
-                .header("Range", range)
-                .call()
+                .header("Range", range);
+            apply_ureq_headers(req, url, target).call()
         };
         let reject = |code| {
             let mut state = shared.state.lock();
@@ -3283,9 +3333,6 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
             }
             io::Error::from(io::ErrorKind::Unsupported)
         };
-        // Keep the same local socket open while a cold origin becomes ready.
-        // A cold handshake also delivers the container header. Keep warm
-        // validation probes tiny and leave sequential responses intact.
         let started = Instant::now();
         let mut delays = [400, 800, 1600, 3000, 4000].into_iter();
         let mut response = loop {
@@ -3326,11 +3373,9 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
         if matches!(media_type(&response).as_str(), "text/html" | "application/xhtml+xml") {
             let history = response.get_redirect_history().unwrap_or_default();
             (source, response) = resolve_page(history, |target| request(target, Some(at))).map_err(reject)?;
-            // Retain the selected URL if the disk store cannot open or length is unknown.
             shared.state.lock().redirect = Some(source.clone());
         }
         if !disk {
-            // Pass the validated source to mpv without writing a cache file.
             return Err(io::ErrorKind::Unsupported.into());
         }
         Ok(response)
@@ -3352,9 +3397,7 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
             slot.take().map(|(_, _, response)| response)
         } else { None }
     };
-    let from_preview = preview.is_some();
-    // Consume an already-validated startup probe from remote_zip::detect so
-    // extensionless media URLs avoid a second connection setup and handshake.
+    let mut from_preview = preview.is_some();
     if !from_preview && disk && !is_gofile(url) && initial_at == 0 {
         if let Some(seed) = take_direct_seed(url) {
             let key = cache_key(url, seed.size, &seed.etag, &seed.last_modified);
@@ -3420,13 +3463,12 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
         }
     }
 
-    // If the entire file is already cached on disk, skip fetching a body and
-    // run only a lightweight header check (keeping cached playback alive if HEAD fails).
     let (mut response, mut at, mut size, mut ranges, mut validator) =
         if let Some(response) = preview {
             (response, 0, 0, false, String::new())
         } else if let Some(m) = warm.as_ref().filter(|m| m.ranges && initial_at >= m.size) {
-            if let Ok(head) = agent.head(url).header("Accept-Encoding", "identity").call() {
+            let head_req = agent.head(url).header("Accept-Encoding", "identity");
+            if let Ok(head) = apply_ureq_headers(head_req, url, url).call() {
                 let h = |name: &str| {
                     head.headers()
                         .get(name)
@@ -3461,6 +3503,34 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
             (resp, initial_at, 0, false, String::new())
         };
 
+    let final_url = if from_preview {
+        response.extensions().get::<reqwest::Url>().map(ToString::to_string)
+    } else {
+        Some(response.get_uri().to_string())
+    };
+    if let Some(target) = final_url.filter(|target| target != url) {
+        if response.status().as_u16() == 200 {
+            // A redirect can drop Range even when the final media endpoint supports it.
+            let end = if cold && initial_at == 0 { STARTUP_BYTES as u64 - 1 } else { initial_at };
+            let range = format!("bytes={initial_at}-{end}");
+            let probe_req = agent.get(&target).header("Accept-Encoding", "identity").header("Range", range);
+            match apply_ureq_headers(probe_req, url, &target).call() {
+                Ok(probe) if probe.status().as_u16() == 206 && probe.headers().get("content-range")
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| parse_content_range_size(value, initial_at)).is_some() => {
+                    tracing::info!(offset = initial_at, "Resolved media endpoint accepted resume range");
+                    response = probe;
+                    at = initial_at;
+                    from_preview = false;
+                }
+                Err(cause) => tracing::debug!(offset = initial_at, error_kind = ?std::mem::discriminant(&cause), "Resolved media range probe failed"),
+                _ => {}
+            }
+        }
+        if response.status().as_u16() == 206 {
+            shared.state.lock().redirect = Some(target);
+        }
+    }
     if size == 0 {
         let header = |name: &str| {
             response
@@ -3512,14 +3582,11 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
             s.issue = None;
             shared.wake.notify_all();
         } else {
-            // Release any prior warm store lock before reopening under the new key.
             if warm.is_some() {
                 let old = shared.state.lock().store.take();
                 drop(old);
             }
             let mut store = Store::open_media(dir.to_path_buf(), key, limits, size)?;
-            // Publish only an exact, validated prefix. A short or stalled
-            // response leaves byte zero for the usual range retry path.
             let prefix = size.min(STARTUP_BYTES as u64);
             if from_preview && ranges && store.next_gap(0) == 0 {
                 let buffered = response.extensions().get::<Arc<std::sync::atomic::AtomicUsize>>()
@@ -3568,13 +3635,11 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
         }
     }
 
-    // For range sources, the pool is the ONLY writer.
     if ranges {
         drop(response);
         return run_range_pool(shared, url, &validator, size, limits);
     }
 
-    // Non-range sequential ureq read loop.
     if let Some(store) = shared.state.lock().store.as_mut() {
         store.sequential = true;
     }
@@ -3602,7 +3667,6 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
         let limits = shared.requested_limits.lock().unwrap_or(limits);
         if let Some(store) = s.store.as_mut().filter(|store| store.limits != limits) {
             store.resize(limits, offset / BLOCK)?;
-            // A smaller budget can expose a hole behind the HTTP cursor.
             let gap = store.next_gap(offset);
             if gap < at {
                 connected = false;
@@ -3659,14 +3723,11 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
             }
         }
         if !discarding && at > gap {
-            // A resize or a backwards seek exposed an earlier hole.
             connected = false;
         }
         let write_at = if connected { at } else { gap };
         drop(s);
         if !connected {
-            // Ask for the missing bytes first. A server that ignores Range may
-            // only replay a small cumulative prefix across all reconnects.
             match open(write_at, false) {
                 Ok(resp) => {
                     let header = |name: &str| resp.headers().get(name)?.to_str().ok();
@@ -3765,15 +3826,12 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
         shared.meter.record(n);
         if discarding || at + n as u64 > gap { failures = 0; }
         if discarding {
-            // Discard bytes already behind or inside the retained buffer so
-            // playback continues from the old buffer without evicting it.
             at += n as u64;
             continue;
         }
         let mut s = shared.state.lock();
         let reader = s.offset / BLOCK;
         let Some(store) = s.store.as_mut() else { break };
-        // A storage error cannot be repaired by downloading the file again.
         write_span_to_store(store, at, &buf[..n], Some(reader))?;
         at += n as u64;
         s.frontier = s.frontier.max(at);
@@ -3813,18 +3871,14 @@ mod tests {
         let mut pool = RangePool::new().unwrap();
         let now = Instant::now();
         assert_eq!(pool.conn_limit, MAX_POOL_CONNS);
-        // Simulate 429 when 3 connections were active -> drops limit to 2.
         pool.record_throttle(3, now);
         assert_eq!(pool.conn_limit, 2);
-        // Another 429 later drops to minimum 1, never 0 or disabled.
         pool.record_throttle(2, now + Duration::from_secs(1));
         assert_eq!(pool.conn_limit, 1);
         pool.record_throttle(1, now + Duration::from_secs(2));
         assert_eq!(pool.conn_limit, 1);
-        // 30s without success does not raise limit yet.
         pool.maybe_recover_limit(now + Duration::from_secs(33));
         assert_eq!(pool.conn_limit, 1);
-        // After 30s of success, limit raises by 1.
         pool.success_since_throttle = true;
         pool.maybe_recover_limit(now + Duration::from_secs(33));
         assert_eq!(pool.conn_limit, 2);
@@ -3839,7 +3893,6 @@ mod tests {
         let mut store = Store::open(dir.clone(), "span-".into(), limits(4)).unwrap();
         let start = BLOCK - 6;
         let payload = b"0123456789ab";
-        // Pre-seed block 0 up to BLOCK - 2 so we also test overlap skipping across the boundary.
         let prefix = vec![b'x'; (BLOCK - 6) as usize];
         store.append_near(0, &prefix, Some(0), |_| false).unwrap();
         store.append_near(start, b"0123", Some(0), |_| false).unwrap();
@@ -3865,16 +3918,13 @@ mod tests {
         store.append_near(0, b"aaaa", Some(2), |k| owners.contains_key(&k)).unwrap();
         store.append_near(BLOCK, b"bbbb", Some(2), |k| owners.contains_key(&k)).unwrap();
         store.append_near(2 * BLOCK, b"cccc", Some(2), |k| owners.contains_key(&k)).unwrap();
-        // Block 3 needs eviction, but blocks 0..=2 are all owned -> StorageFull, never evicts owned.
         let err = store.append_near(3 * BLOCK, b"dddd", Some(3), |k| owners.contains_key(&k)).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::StorageFull);
-        // Unown block 0 -> now block 0 can be evicted, while owned blocks 1 & 2 stay intact.
         owners.remove(&0);
         owners.insert(3, 4);
         store.append_near(3 * BLOCK, b"dddd", Some(3), |k| owners.contains_key(&k)).unwrap();
         assert!(!store.sizes.contains_key(&0));
         assert!(store.sizes.contains_key(&1) && store.sizes.contains_key(&2));
-        // Writing to block 0 at offset > 0 (simulating evicted block / write gap) is an error.
         owners.insert(0, 5);
         let gap_err = write_pool_span(&mut store, 1024, b"oops", Some(0), &owners, 5).unwrap_err();
         assert_eq!(gap_err.kind(), io::ErrorKind::InvalidData);
@@ -4078,8 +4128,7 @@ mod tests {
     #[test]
     fn window_plan_tiers_and_eof_outro_clamping() {
         let size = 100 * 1024 * 1024;
-        let duration = 100.0; // 1 MiB/s
-        // <30s: 2 conns (4 if slow), 30s window.
+        let duration = 100.0;
         let p_fast = compute_window_plan(
             0,
             size,
@@ -4107,7 +4156,6 @@ mod tests {
             },
         );
         assert_eq!(p_slow.target_conns, 4);
-        // 30-60s: 3 conns, 60s window.
         let p_mid = compute_window_plan(
             0,
             size,
@@ -4122,7 +4170,6 @@ mod tests {
         );
         assert_eq!(p_mid.target_conns, 3);
         assert_eq!(p_mid.window_end, 60 * 1024 * 1024);
-        // >60s: up to 8 conns, 90s+ window.
         let p_high = compute_window_plan(
             0,
             size,
@@ -4137,7 +4184,6 @@ mod tests {
         );
         assert_eq!(p_high.target_conns, MAX_POOL_CONNS);
         assert!(p_high.window_end >= 90 * 1024 * 1024);
-        // Clamp to outro.
         let p_outro = compute_window_plan(
             10 * 1024 * 1024,
             size,
@@ -4148,7 +4194,6 @@ mod tests {
         );
         assert_eq!(p_outro.end_limit, 25 * 1024 * 1024);
         assert_eq!(p_outro.window_end, 25 * 1024 * 1024);
-        // Clamp to EOF.
         let p_eof = compute_window_plan(
             90 * 1024 * 1024,
             size,
@@ -4227,7 +4272,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/referral", listener.local_addr().unwrap());
         let server = thread::spawn(move || {
-            for _ in 0..2 {
+            for request in 0..3 {
                 let Ok((mut conn, _)) = listener.accept() else { break };
                 let mut buf = [0; 2048];
                 let n = conn.read(&mut buf).unwrap_or(0);
@@ -4236,6 +4281,8 @@ mod tests {
                 let path = text.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
                 if path == "/referral" {
                     let _ = write!(conn, "HTTP/1.1 302 Found\r\nLocation: /video.mkv\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                } else if request == 1 {
+                    let _ = write!(conn, "HTTP/1.1 200 OK\r\nContent-Type: video/x-matroska\r\nContent-Length: 4\r\nConnection: close\r\n\r\ntest");
                 } else {
                     let range = text.lines()
                         .filter_map(|l| l.split_once(':'))
@@ -4256,6 +4303,7 @@ mod tests {
         let session = Session::start(&url, NetworkCache::default()).unwrap();
         let response = ureq::get(&session.url).call().unwrap();
         assert_eq!(response.into_body().read_to_vec().unwrap(), b"test");
+        assert!(session.shared.state.lock().ranges);
         assert_eq!(session.issue(), None);
         drop(session);
         let _ = server.join();
@@ -4326,8 +4374,6 @@ mod tests {
         };
         let mut store = Store::open_media(dir.clone(), "backevict-".into(), lim, 400 * BLOCK).unwrap();
         let block = vec![7u8; BLOCK as usize];
-        // Write startup header (0..4) plus more blocks behind playhead than the 20% back budget,
-        // while staying far below total `lim.slots`.
         let extra_back = 10usize;
         let total_written = 4 + back_budget + extra_back;
         assert!(total_written < lim.slots);
@@ -4335,11 +4381,9 @@ mod tests {
         for b in 0..total_written {
             store.append_near(b as u64 * BLOCK, &block, Some(target), |_| false).unwrap();
         }
-        // Startup header blocks stay pinned.
         for b in 0..4u64 {
             assert!(store.sizes.contains_key(&b), "startup block {b} should stay pinned");
         }
-        // Furthest non-startup blocks behind `target` must have been evicted down to `back_budget`.
         let remaining_back = store
             .sizes
             .keys()
@@ -4401,7 +4445,7 @@ mod tests {
         let mut store = Store::open(dir.clone(), "abc-".into(), limits(100)).unwrap();
         FORCED_FREE.with(|v| v.set(Some(DISK_RESERVE)));
         for i in 0..70 {
-            store.append(i * BLOCK, &[i as u8]).unwrap();
+            store.append_near(i * BLOCK, &[i as u8], Some(0), |_| false).unwrap();
         }
         FORCED_FREE.with(|v| v.set(None));
         assert_eq!(store.ram.len(), RAM_SLOTS);
@@ -4524,7 +4568,6 @@ mod tests {
         let key = "abcd-".to_string();
         let page_size = 8;
         let total_size = 20;
-        // Reserve backward space too. The default forward budget exceeds this tiny fixture.
         let limits = Limits { ahead: 2 * BLOCK, ..limits(4) };
         let mut cache = PageCache::open_in(dir.clone(), meta.clone(), key.clone(), total_size, "\"e1\"", page_size, limits).unwrap();
         cache.write(0, b"01234567", 0);
@@ -4581,7 +4624,7 @@ mod tests {
         let mut first = Store::open(dir.clone(), "a-".into(), limits(3)).unwrap();
         first.append(0, b"old").unwrap();
         drop(first);
-        let mut store = Store::open(dir.clone(), "b-".into(), limits(3)).unwrap();
+        let mut store = Store::open(dir.clone(), "b-".into(), Limits { ahead: BLOCK, ..limits(3) }).unwrap();
         for index in 0..6 {
             store.append(index * BLOCK, b"bytes").unwrap();
             assert!(blocks(&dir).unwrap().len() <= 3);
@@ -4631,10 +4674,8 @@ mod tests {
         assert_eq!(Manifest::load(&meta), Some(manifest));
         assert!(!valid_cache_key("../escape-"));
         assert!(!valid_cache_key("no_dash"));
-        // Orphaned manifest (no matching .part files) is removed on expire().
         assert!(expire(&dir, limits(4)).unwrap());
         assert!(!meta.exists());
-        // Live manifest with a matching .part file is retained.
         let mut store = Store::open(dir.clone(), key.clone(), limits(4)).unwrap();
         store.meta_path = Some(meta.clone());
         store.append(0, b"data").unwrap();
@@ -4656,7 +4697,7 @@ mod tests {
     #[test]
     fn pruning_preserves_presentation_block_and_decoder_cursor() {
         let dir = test_dir();
-        let mut store = Store::open(dir.clone(), "abc-".into(), limits(4)).unwrap();
+        let mut store = Store::open(dir.clone(), "abc-".into(), Limits { ahead: BLOCK, ..limits(4) }).unwrap();
         for i in [1, 5, 6, 7] {
             store.append(i * BLOCK, b"old").unwrap();
         }
@@ -4673,10 +4714,11 @@ mod tests {
     #[test]
     fn sequential_cache_keeps_unread_pages_when_forward_share_exceeds_half() {
         let dir = test_dir();
-        let mut store = Store::open_media(dir.clone(), "seq-".into(), limits(100), 300 * BLOCK).unwrap();
+        let split = Limits { ahead: 70 * BLOCK, ..limits(100) };
+        let mut store = Store::open_media(dir.clone(), "seq-".into(), split, 300 * BLOCK).unwrap();
         store.sequential = true;
         for i in 0..100 {
-            store.append(i * BLOCK, b"frame").unwrap();
+            store.append_near(i * BLOCK, b"frame", Some(0), |_| false).unwrap();
         }
         for i in 100..112 {
             store.append_near(i * BLOCK, b"frame", Some(30), |_| false).unwrap();
@@ -4704,7 +4746,6 @@ mod tests {
     #[test]
     fn full_cache_reopens_header_index_and_resume_before_origin_replies() {
         let _guard = shared_root_lock();
-        // A listening socket with no accept loop keeps the validation request pending.
         let origin = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let url = format!("http://{}/resume.mkv", origin.local_addr().unwrap());
         let dir = root();
@@ -4719,11 +4760,9 @@ mod tests {
             store.append(BLOCK, b"tracks").unwrap();
             store.append(42685 * BLOCK, b"cues").unwrap();
             for i in 8200..8450 {
-                store.append(i * BLOCK, b"frame").unwrap();
+                store.append_near(i * BLOCK, b"frame", Some(8350), |_| false).unwrap();
             }
             assert_eq!(store.sizes.len(), limits.slots);
-            // Closing during a seek must trim the temporary overflow without
-            // losing the index, the playhead, or the first few header pages.
             store.playback_block = Some(8423);
             store.hold.begin();
             store.append(8500 * BLOCK, b"seek").unwrap();
@@ -4749,7 +4788,6 @@ mod tests {
     #[test]
     fn warm_cache_serves_bytes_immediately_before_remote_handshake() {
         let _dir_guard = shared_root_lock();
-        // Bind a mock origin that deliberately stalls before replying.
         let origin = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let origin_addr = origin.local_addr().unwrap();
         let url = format!("http://{origin_addr}/movie.mp4");
@@ -4826,7 +4864,6 @@ mod tests {
         assert!(headers.contains("Content-Range: bytes 10-19/100"));
     }
 
-    // These mock origins assert native range request boundaries and retry counts.
     fn native_range_config() -> NetworkCache {
         NetworkCache {
             downloader: valor_core::settings::Downloader::Adaptive,
@@ -4876,7 +4913,6 @@ mod tests {
                     );
                     let _ = s.write_all(slice);
                 } else if req_num == 4 {
-                    // Send only the first 300 bytes and drop the connection abruptly.
                     let end = payload.len() - 1;
                     let slice = &payload[start..start + 300];
                     let _ = write!(
@@ -4927,13 +4963,13 @@ mod tests {
     #[test]
     fn header_probe_during_resume_preserves_resume_cluster() {
         let dir = test_dir();
-        let mut store = Store::open(dir.clone(), "a-".into(), limits(4)).unwrap();
+        // This fixture needs three retained back blocks before the header read.
+        let mut store = Store::open(dir.clone(), "a-".into(), Limits { ahead: BLOCK, ..limits(4) }).unwrap();
         for index in 10..14 {
             store.append(index * BLOCK, b"cached").unwrap();
         }
         let anchor = store.median_block();
         store.append_near(0, b"header", anchor, |_| false).unwrap();
-        // Only one edge block should be evicted to fit the header probe.
         assert_eq!(blocks(&dir).unwrap().len(), 4);
         assert!(store.sizes.contains_key(&0));
         assert!(store.sizes.contains_key(&11));
@@ -5014,7 +5050,6 @@ mod tests {
                                     g.len()
                                 };
                                 if attempt == 1 {
-                                    // Send headers and 64 KiB, then stall > 4s so the pool cancels and re-requests from 64 KiB.
                                     let _ = write!(
                                         s,
                                         "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n",
@@ -5050,7 +5085,7 @@ mod tests {
         });
 
         let session = Session::start_with_resume(&url, native_range_config(), false).unwrap();
-        session.set_duration(24.0); // 1 MiB/s -> 30s window covers full 24 MiB
+        session.set_duration(24.0);
         let resp = ureq::get(&session.url).call().unwrap();
         let got = resp
             .into_body()
@@ -5149,14 +5184,12 @@ mod tests {
                                 data.len()
                             );
 
-                            // Mid-body disconnect on first transfer after the prefix.
                             if start == STARTUP_BYTES && !disc_done.swap(true, Ordering::AcqRel) {
                                 let cut = start + (512 * 1024).min(len);
                                 let _ = s.write_all(&data[start..cut]);
                                 return;
                             }
 
-                            // Pace chunks slightly so multiple connections overlap (< 1.5x bitrate triggers 3rd conn).
                             let mut pos = start;
                             let limit = end + 1;
                             while pos < limit && !stop.load(Ordering::Acquire) {
@@ -5181,23 +5214,19 @@ mod tests {
         });
 
         let session = Session::start_with_resume(&url, native_range_config(), false).unwrap();
-        // 32 MiB / 2s = 16 MiB/s bitrate -> slow paced server (< 1.5x bitrate) opens 3rd connection and triggers 429.
         session.set_duration(2.0);
-        // Read initial 1 MiB (verifies mid-body disconnect at 512 KiB recovered cleanly).
         let mut resp = ureq::get(&session.url).call().unwrap();
         let mut head = vec![0u8; 1024 * 1024];
         resp.body_mut().as_reader().read_exact(&mut head).unwrap();
         assert_eq!(head, payload[..1024 * 1024]);
         drop(resp);
 
-        // Wait briefly to ensure 3rd connection 429 is observed if not already.
         let deadline = Instant::now() + Duration::from_secs(3);
         while !saw_429.load(Ordering::Acquire) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(25));
         }
         assert!(saw_429.load(Ordering::Acquire), "expected 429 on 3rd connection");
 
-        // Seek to 24 MiB and read through EOF (8 MiB). Must cancel old requests outside window and never get early EOF.
         let seek_pos = 24 * 1024 * 1024;
         let seek_resp = ureq::get(&session.url)
             .header("Range", format!("bytes={seek_pos}-"))
@@ -5254,13 +5283,13 @@ mod tests {
         let dir = test_dir();
         let store = Store::open(dir.clone(), "stall-".into(), limits(16)).unwrap();
         let shared = Arc::new(Shared::default());
-        let size = 12 * BLOCK; // 48 MiB
+        let size = 12 * BLOCK;
         {
             let mut s = shared.state.lock();
             s.store = Some(store);
             s.size = size;
             s.ranges = true;
-            s.duration_secs = 48.0; // 1 MiB/s -> buffer < 30s at 0
+            s.duration_secs = 48.0;
         }
         let mut pool = RangePool::new().unwrap();
         let old = Instant::now() - Duration::from_secs(5);
@@ -5292,8 +5321,6 @@ mod tests {
             for b in [2, 3] { s.owners.insert(b, 2); }
             for b in [4, 5] { s.owners.insert(b, 3); }
         }
-        // Tick with an unreachable dummy URL: should cancel req3 ("preempt") and req1 ("stall"),
-        // keep req2, and immediately re-request blocks [0, 1] as id=4.
         let _ = pool.tick(&shared, "http://127.0.0.1:1/dummy", "", size, limits(16));
         assert_eq!(*req3.cancel_reason.lock(), Some("preempt"));
         assert_eq!(*req1.cancel_reason.lock(), Some("stall"));
@@ -5408,7 +5435,6 @@ mod tests {
         });
 
         let session = Session::start_with_resume(&url, native_range_config(), false).unwrap();
-        // 24 MiB / 1.5s = 16 MiB/s -> slow paced server (< 1.5x bitrate) ramps >2 connections and triggers 403.
         session.set_duration(1.5);
         let resp = ureq::get(&session.url).call().unwrap();
         let got = resp
@@ -5497,7 +5523,6 @@ mod tests {
         }
         assert_eq!(session.issue(), Some("VAL-115"));
 
-        // Already-cached prefix bytes must still be served instead of returning 422 prematurely.
         let mut cached_resp = ureq::get(&session.url)
             .header("Range", &format!("bytes=0-{}", STARTUP_BYTES - 1))
             .call()
@@ -5510,7 +5535,6 @@ mod tests {
             .unwrap();
         assert_eq!(cached_got, payload[..STARTUP_BYTES]);
 
-        // Uncached offsets beyond the gap must fail with 422.
         let err = ureq::get(&session.url)
             .header("Range", "bytes=1048576-1048600")
             .call()
@@ -5562,5 +5586,39 @@ mod tests {
         pool.success_since_throttle = true;
         pool.maybe_recover_limit(now + THROTTLE_RECOVERY + Duration::from_secs(1));
         assert_eq!(pool.conn_limit, 3, "must not exceed 403-discovered conn_cap");
+    }
+
+    #[test]
+    fn request_headers_validate_and_scope_cookies_to_same_origin() {
+        let url = "https://store-example.gofile.io/download/web/unit-test-1/video.mkv";
+        clear_request_headers(url);
+        assert!(validate_handoff_url("file:///tmp/a.mkv").is_err());
+        assert!(validate_handoff_url("https://user:pass@example.com/a.mkv").is_err());
+        assert!(set_request_headers(
+            url,
+            RequestHeaders {
+                cookie: Some("a=b\r\nX-Injected: 1".into()),
+                ..Default::default()
+            }
+        )
+        .is_err());
+        set_request_headers(
+            url,
+            RequestHeaders {
+                cookie: Some("accountToken=abc".into()),
+                referer: Some("https://gofile.io/".into()),
+                origin: Some("https://gofile.io".into()),
+                user_agent: Some("TestBrowser/1.0".into()),
+            },
+        )
+        .unwrap();
+        let same = request_headers_for(url, url).unwrap();
+        assert_eq!(same.cookie.as_deref(), Some("accountToken=abc"));
+        assert_eq!(same.referer.as_deref(), Some("https://gofile.io/"));
+        let cross = request_headers_for(url, "https://cdn.other.example/video.mkv").unwrap();
+        assert!(cross.cookie.is_none());
+        assert_eq!(cross.referer.as_deref(), Some("https://gofile.io/"));
+        clear_request_headers(url);
+        assert!(request_headers_for(url, url).is_none());
     }
 }

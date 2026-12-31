@@ -1,4 +1,3 @@
-//! Data-only VLC settings extensions. Never execute files from the configuration directory.
 use std::{cell::RefCell, collections::BTreeMap, fs, io::{self, Read}, path::Path};
 use valor_core::settings::Settings;
 
@@ -50,7 +49,7 @@ fn read_pack(path: &Path) -> io::Result<Labels> {
     #[cfg(target_os = "macos")]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(0x100 | 0x04); // Darwin O_NOFOLLOW | O_NONBLOCK
+        options.custom_flags(0x100 | 0x04);
     }
     let file = options.open(path)?;
     if !file.metadata()?.is_file() { return Err(io::ErrorKind::InvalidInput.into()); }
