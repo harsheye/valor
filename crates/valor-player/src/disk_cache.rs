@@ -1752,6 +1752,27 @@ fn resolve_page(
 pub(crate) const MEDIA_USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
+static STRICT_TLS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn configure_media_tls(settings: &valor_core::settings::Settings) {
+    let strict = settings.skin_id == "vlc" && settings.vlc_strict_tls;
+    if STRICT_TLS.swap(strict, std::sync::atomic::Ordering::Relaxed) != strict {
+        tracing::info!(strict, "Changed TLS policy for new media clients");
+    }
+}
+
+fn media_provider(strict: bool) -> rustls::crypto::CryptoProvider {
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    if strict {
+        provider.cipher_suites.retain(|suite| suite.version() == &rustls::version::TLS13);
+    }
+    provider
+}
+
+pub(crate) fn current_media_provider() -> rustls::crypto::CryptoProvider {
+    media_provider(STRICT_TLS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 pub(crate) fn media_agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .user_agent(MEDIA_USER_AGENT)
@@ -1759,7 +1780,7 @@ pub(crate) fn media_agent() -> ureq::Agent {
         .tls_config(
             ureq::tls::TlsConfig::builder()
                 .unversioned_rustls_crypto_provider(Arc::new(
-                    rustls::crypto::aws_lc_rs::default_provider(),
+                    current_media_provider(),
                 ))
                 .build(),
         )
@@ -1783,16 +1804,19 @@ fn direct_runtime() -> Option<&'static tokio::runtime::Runtime> {
 }
 
 pub(crate) fn direct_http_client() -> Option<reqwest::Client> {
-    static CLIENT: std::sync::OnceLock<Option<reqwest::Client>> = std::sync::OnceLock::new();
-    CLIENT
+    // A connection negotiated under Balanced must never enter the Strict pool.
+    static CLIENTS: [std::sync::OnceLock<Option<reqwest::Client>>; 2] =
+        [const { std::sync::OnceLock::new() }; 2];
+    let strict = STRICT_TLS.load(std::sync::atomic::Ordering::Relaxed);
+    CLIENTS[usize::from(strict)]
         .get_or_init(|| {
             let roots =
                 rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
             let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::aws_lc_rs::default_provider(),
+                media_provider(strict),
             ))
             .with_safe_default_protocol_versions()
-            .ok()?
+            .map_err(|error| tracing::error!(strict, %error, "Media TLS configuration failed")).ok()?
             .with_root_certificates(roots)
             .with_no_client_auth();
             reqwest::Client::builder()
@@ -1805,9 +1829,34 @@ pub(crate) fn direct_http_client() -> Option<reqwest::Client> {
                 .connect_timeout(Duration::from_secs(10))
                 .read_timeout(Duration::from_secs(20))
                 .build()
+                .map_err(|error| tracing::error!(strict, builder = error.is_builder(), "Media HTTP client creation failed"))
                 .ok()
         })
         .clone()
+}
+
+#[test]
+fn vlc_media_tls_policy_switch() {
+    let mut settings = valor_core::settings::Settings::default();
+    settings.skin_id = "vlc".into();
+    let defaults = rustls::crypto::aws_lc_rs::default_provider().cipher_suites;
+    for strict in [false, true, false] {
+        settings.vlc_strict_tls = strict;
+        configure_media_tls(&settings);
+        let suites = current_media_provider().cipher_suites;
+        assert!(!suites.is_empty());
+        if strict {
+            assert!(suites.iter().all(|s| s.version() == &rustls::version::TLS13));
+        } else {
+            assert_eq!(suites, defaults);
+        }
+        assert!(direct_http_client().is_some());
+        let _agent = media_agent();
+    }
+    settings.vlc_strict_tls = true;
+    settings.skin_id = "netflix".into();
+    configure_media_tls(&settings);
+    assert_eq!(current_media_provider().cipher_suites, defaults);
 }
 
 pub(crate) struct DirectSeed {

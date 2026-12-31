@@ -2012,9 +2012,12 @@ pub fn render_network_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut Network
     setting_row_spec(ui, tk, 32.0, "Verify certificates against the system trust store", Some("Certificate verification stays enabled. No exceptions are allowed."), |ui| {
         ui.label(egui::RichText::new("Always on").color(tk.fg_a2));
     });
-    setting_row_spec(ui, tk, 36.0, "Cipher preference", Some("TLS cipher suite selection preference."), |ui| {
+    setting_row_spec(ui, tk, 36.0, "Cipher preference", Some("Strict limits new Valor media clients to TLS 1.3 cipher suites. Existing connections keep their settings."), |ui| {
         compact_dropdown(ui, tk, Id::unique("nw_ciph"), 310.0, CIPH, &mut st.cipher_idx);
     });
+    if st.cipher_idx == 1 {
+        ui.label(egui::RichText::new("Strict applies to Valor’s media cache and archive requests. Direct libmpv streams and external tools use their own TLS settings.").color(tk.fg_a2));
+    }
 
     ui.add_space(20.0);
     false

@@ -3345,6 +3345,7 @@ fn player_options(ui: &mut Ui, tk: &crate::skins::vlc::tokens::VlcThemeTokens, c
     local.video.seed_ratios(&s.vlc_framing, &s.vlc_framing.aspect, &s.vlc_framing.crop);
     local.subtitles.seed_folders(&s.vlc_sub_folders);
     local.network.seed_proxy(&s.vlc_http_proxy);
+    local.network.cipher_idx = usize::from(s.vlc_strict_tls);
     local.subtitles.seed_mono(&s.vlc_mono_font);
     local.playback.seed_disc(&s.vlc_disc_path);
     local.playback.timeshift_folder.clone_from(&s.vlc_timeshift_folder);
@@ -3390,6 +3391,7 @@ fn player_options(ui: &mut Ui, tk: &crate::skins::vlc::tokens::VlcThemeTokens, c
     if category == "picture" { local.video.save_ratios(&mut s.vlc_framing, true); }
     local.subtitles.save_folders(&mut s.vlc_sub_folders);
     local.network.save_proxy(&mut s.vlc_http_proxy);
+    s.vlc_strict_tls = local.network.cipher_idx == 1;
     local.subtitles.save_mono(&mut s.vlc_mono_font);
     local.playback.save_disc(&mut s.vlc_disc_path);
     s.vlc_timeshift_folder.clone_from(&local.playback.timeshift_folder);

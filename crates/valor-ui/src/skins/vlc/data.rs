@@ -85,6 +85,7 @@ pub struct Preferences {
     pub video_layout: valor_core::settings::VideoLayout,
     pub sub_folders: String,
     pub http_proxy: String,
+    pub strict_tls: bool,
     pub timeshift_folder: String,
     pub mono_font: String,
     pub disc_path: String,
@@ -165,6 +166,7 @@ impl Preferences {
             video_layout: s.vlc_video_layout,
             sub_folders: s.vlc_sub_folders.clone(),
             http_proxy: s.vlc_http_proxy.clone(),
+            strict_tls: s.vlc_strict_tls,
             timeshift_folder: s.vlc_timeshift_folder.clone(),
             mono_font: s.vlc_mono_font.clone(),
             disc_path: s.vlc_disc_path.clone(),
@@ -192,6 +194,7 @@ impl Preferences {
         s.vlc_video_layout = self.video_layout;
         s.vlc_sub_folders.clone_from(&self.sub_folders);
         s.vlc_http_proxy.clone_from(&self.http_proxy);
+        s.vlc_strict_tls = self.strict_tls;
         s.vlc_timeshift_folder.clone_from(&self.timeshift_folder);
         s.vlc_mono_font.clone_from(&self.mono_font);
         s.vlc_disc_path.clone_from(&self.disc_path);
@@ -240,6 +243,19 @@ impl Preferences {
         s.audio_downmix = self.audio_downmix.clone();
         s.vlc_waveform_seekbar = self.waveform_seekbar;
         s.vlc_subtitle_timeline = self.subtitle_timeline;
+    }
+}
+
+#[test]
+fn vlc_media_tls_preferences() {
+    let mut settings = Settings::default();
+    assert!(!settings.vlc_strict_tls);
+    for strict in [true, false] {
+        let mut prefs = Preferences::read(&settings);
+        prefs.strict_tls = strict;
+        prefs.apply(&mut settings);
+        settings = serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(Preferences::read(&settings).strict_tls, strict);
     }
 }
 

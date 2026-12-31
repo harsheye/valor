@@ -4,7 +4,7 @@ This inventory covers the 182 added rows rendered through `setting_row_spec`. Ex
 
 The [search index](../crates/valor-ui/src/skins/vlc/catalog.rs) links each added label to a global category and, where rendered, a player page. The VLC column lists related options inspected in [VideoLAN’s core configuration](https://github.com/videolan/vlc/blob/master/src/libvlc-module.c) and [image adjustment filter](https://github.com/videolan/vlc/blob/master/modules/video_filter/adjust.c). These are reference points. Units and available modes differ in libmpv. A dash means no verified upstream match. For example, time-shift granularity controls chunk size and cannot directly limit total storage.
 
-**175 rows have bindings in this change.** Certificate verification is fixed on and additional command line options are skipped. Pending means no playback or persistence binding established here for this row, even if a similar function exists elsewhere. File indicates the player modal only. Global indicates defaults. Short skip is shared. The HTTPS remote is off by default.
+**176 rows have bindings in this change.** Certificate verification is fixed on and additional command line options are skipped. Pending means no playback or persistence binding established here for this row, even if a similar function exists elsewhere. File indicates the player modal only. Global indicates defaults. Short skip is shared. The HTTPS remote is off by default.
 
 ## VLC settings language packs
 
@@ -211,7 +211,7 @@ Only local JSON dictionaries are supported. Scripts and native code are never lo
 | HTTP proxy | `http-proxy` | Enter http://host:port without credentials and press Enter. Clear for defaults. Applies on the next direct HTTP(S) video open through libmpv. Proxied playback bypasses the disk downloader. ZIP, loopback and /api/valor/ sources are excluded. |
 | HTTP proxy password | `http-proxy-pwd` | Pending |
 | Verify certificates against the system trust store | — | Always on. Direct playback sets libmpv tls-verify with no certificate exceptions. |
-| Cipher preference | — | Pending |
+| Cipher preference | — | Global and player. Strict restricts new Valor media cache and archive clients to TLS 1.3 suites. Balanced uses rustls defaults. Existing clients, direct libmpv streams and external tools retain their policies. |
 
 ## [render_performance_content](../crates/valor-ui/src/skins/vlc/settings_pages.rs)
 

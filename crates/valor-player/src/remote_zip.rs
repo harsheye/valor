@@ -246,7 +246,7 @@ pub fn probe_speed(url: &str) -> Result<(u32, u32)> {
         .tls_config(
             ureq::tls::TlsConfig::builder()
                 .unversioned_rustls_crypto_provider(Arc::new(
-                    rustls::crypto::aws_lc_rs::default_provider(),
+                    crate::disk_cache::current_media_provider(),
                 ))
                 .build(),
         )

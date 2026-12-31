@@ -1047,6 +1047,7 @@ impl ValorShellApp {
         let (lan_scan_tx, lan_scan_rx) = mpsc::channel();
         let (remote_name_tx, remote_name_rx) = mpsc::channel();
         let mut state = ShellState::new();
+        valor_player::disk_cache::configure_media_tls(&state.settings);
         if state.settings.vlc_load_addons {
             valor_ui::skins::vlc::languages::rescan();
         }
@@ -3684,6 +3685,7 @@ impl eframe::App for ValorShellApp {
     // catalog changes and peer polling on the same scheduled logic loop.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.quit_requested { return; }
+        valor_player::disk_cache::configure_media_tls(&self.state.settings);
         #[cfg(target_os = "macos")]
         mac_window::opacity(_frame, &self.state.settings, self.is_pip);
         self.handle_window_events(ctx);
