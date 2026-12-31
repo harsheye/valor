@@ -2763,15 +2763,8 @@ fn render_general_tab(
         // Published notes: docs/releases/v1.3.0.md and the v1.3.0 package tag.
         let mut close = false;
         let bounds = ui.ctx().content_rect();
-        let modal = egui::Modal::new(Id::unique("valor_whats_new_modal"))
-            .backdrop_color(Color32::from_black_alpha(192))
-            .frame(
-                Frame::new()
-                    .fill(pal.window_bg)
-                    .corner_radius(10)
-                    .inner_margin(22)
-                    .stroke(Stroke::new(1.0, pal.border_strong)),
-            )
+        let modal = crate::skin_layout::for_skin(&state.settings.skin_id).modals
+            .release_notes(pal.window_bg, pal.border_strong)
             .show(ui.ctx(), |ui| {
                 ui.set_width((bounds.width() - 80.0).clamp(240.0, 620.0));
                 ui.horizontal(|ui| {

@@ -38,6 +38,7 @@ pub mod shell_state;
 pub mod shell_tokens;
 pub mod skin;
 mod skin_layout;
+pub use skin_layout::reload_skin_layouts;
 pub mod skins;
 pub mod spinner;
 pub mod texture_cache;

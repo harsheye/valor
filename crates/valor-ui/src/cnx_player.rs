@@ -1191,7 +1191,8 @@ pub fn show_cnx_player(
         let is_playing = snapshot.state == PlaybackState::Playing;
         let play_ico = if is_playing { CnxIcon::PauseFilled } else { CnxIcon::PlayFilled };
         let glyph_c = if is_playing { play_r.center() } else { pos2(play_r.center().x + 1.0, play_r.center().y) };
-        draw_cnx_icon(ui.painter(), Rect::from_center_size(glyph_c, vec2(24.0, 24.0)), play_ico, Color32::WHITE, 2.0);
+        let icon_size = 24. * crate::skin_layout::for_skin("default").player.play_icon_scale;
+        draw_cnx_icon(ui.painter(), Rect::from_center_size(glyph_c, vec2(icon_size, icon_size)), play_ico, Color32::WHITE, 2.0);
         if play_resp.clicked() {
             if is_playing { command_sender(PlayerCommand::Pause { token: snapshot.token }); } else { command_sender(PlayerCommand::Play { token: snapshot.token }); }
         }
@@ -3067,12 +3068,13 @@ fn handle_cnx_segment_skip(
         state.skip_toast.take_if(|(_, ts)| ts.elapsed().as_secs_f32() >= 2.6);
         if let Some((msg, _)) = state.osd_message.as_ref().or(state.skip_toast.as_ref()) {
             ui.ctx().request_repaint_after(Duration::from_millis(80));
-            let offset = crate::player_ui::NOTICE_TOP.min(win_rect.height() - 40.0).max(0.0);
+            let style = crate::skin_layout::for_skin(&state.player_skin).player;
+            let offset = style.notice_offset(win_rect.height());
             egui::Area::new(Id::unique("cnx_player_notice"))
                 .order(Order::Foreground)
                 .anchor(Align2::CENTER_TOP, vec2(0.0, offset))
                 .interactable(false)
-                .show(ui.ctx(), |ui| crate::player_ui::player_notice(ui, msg, theme_accent));
+                .show(ui.ctx(), |ui| crate::player_ui::player_notice(ui, msg, theme_accent, style));
         }
     }
 }
