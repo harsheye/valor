@@ -7,7 +7,7 @@
   <meta name="description" content="Explore Valor Desktop v1.3.0: switch between Netflix Cinema and the rebuilt VLC skin, test Adaptive vs Conservative downloaders, stream ZIPs and magnets, and enjoy disc menus, PiP, and directional subtitle shadows.">
   <meta property="og:title" content="Valor Desktop v1.3.0">
   <meta property="og:description" content="Native Rust media player with dual skin system, VLC mode, adaptive downloader tester, and instant ZIP/magnet streaming.">
-  <meta property="og:image" content="https://valorplayer.site/assets/v130-vlc-fullscreen.png">
+  <meta property="og:image" content="https://valorplayer.site/assets/v130-vlc-player-settings.png">
   <link rel="icon" type="image/svg+xml" href="/assets/valor-icon.svg">
   <link rel="shortcut icon" href="/assets/valor-icon.svg">
   <link rel="apple-touch-icon" href="/assets/valor.png">
@@ -56,21 +56,21 @@
 
         <div class="hero-stage">
           <div class="stage-frame">
-            <img src="/assets/v130-vlc-fullscreen.png" alt="Valor v1.3.0 VLC skin fullscreen playback view" class="is-active" data-caption="VLC Fullscreen · Unified controls, PiP &amp; Stream Stats" fetchpriority="high">
-            <img src="/assets/v130-vlc-compact.png" alt="Valor v1.3.0 VLC compact mode view" data-caption="VLC Compact · Windowed controls with instant queue">
+            <img src="/assets/v130-vlc-player-settings.png" alt="Valor v1.3.0 VLC skin Player Settings modal" class="is-active" data-caption="VLC Skin · Compact Player Settings &amp; unified menu bar" fetchpriority="high">
+            <img src="/assets/v130-vlc-playlist.png" alt="Valor v1.3.0 VLC skin playlist drawer" data-caption="VLC Playlist · Live queue with episode progress">
+            <img src="/assets/v130-vlc-actions.png" alt="Valor v1.3.0 VLC skin quick actions menu" data-caption="VLC Actions · Record, tracks, View &amp; Media shortcuts">
             <img src="/assets/v120-home.png" alt="Valor Netflix Cinema home screen with Continue watching" data-caption="Netflix Cinema · Ambient backdrops &amp; Continue watching">
             <img src="/assets/v120-archive.png" alt="Series ZIP preview with episode picker" data-caption="ZIP Episode Picker · Live search &amp; watched badges">
-            <img src="/assets/v130-vlc-music.png" alt="Valor v1.3.0 music library view" data-caption="Music View · 10-band EQ, FLAC &amp; Last.fm scrobbling">
           </div>
           <div class="stage-bar">
             <div class="stage-tabs" role="tablist" aria-label="Preview modes">
-              <button type="button" role="tab" aria-selected="true" data-stage="0">VLC Fullscreen</button>
-              <button type="button" role="tab" aria-selected="false" data-stage="1">Compact</button>
-              <button type="button" role="tab" aria-selected="false" data-stage="2">Netflix UI</button>
-              <button type="button" role="tab" aria-selected="false" data-stage="3">ZIP Picker</button>
-              <button type="button" role="tab" aria-selected="false" data-stage="4">Music</button>
+              <button type="button" role="tab" aria-selected="true" data-stage="0">VLC Settings</button>
+              <button type="button" role="tab" aria-selected="false" data-stage="1">Playlist</button>
+              <button type="button" role="tab" aria-selected="false" data-stage="2">Actions Menu</button>
+              <button type="button" role="tab" aria-selected="false" data-stage="3">Netflix UI</button>
+              <button type="button" role="tab" aria-selected="false" data-stage="4">ZIP Picker</button>
             </div>
-            <span class="stage-caption" id="stageCaption">VLC Fullscreen · Unified controls, PiP &amp; Stream Stats</span>
+            <span class="stage-caption" id="stageCaption">VLC Skin · Compact Player Settings &amp; unified menu bar</span>
           </div>
         </div>
       </div>
@@ -101,19 +101,19 @@
         <div class="skin-panel is-active" data-skin-panel="vlc">
           <div class="skin-grid">
             <figure class="shot" data-lightbox>
-              <img loading="lazy" src="/assets/v130-vlc-movies.png" alt="VLC skin movies view with clean grid">
-              <figcaption>Movies · Fast scan, filters &amp; unified top navigation</figcaption>
+              <img loading="lazy" src="/assets/v130-vlc-player-settings.png" alt="VLC skin Player Settings modal">
+              <figcaption>Player Settings · Playback speed, autoplay &amp; repeat</figcaption>
             </figure>
             <figure class="shot" data-lightbox>
-              <img loading="lazy" src="/assets/v130-vlc-series.png" alt="VLC skin series view">
-              <figcaption>Series · Season grouping &amp; instant episode resume</figcaption>
+              <img loading="lazy" src="/assets/v130-vlc-audio.png" alt="VLC skin Audio settings panel">
+              <figcaption>Audio Controls · Live delay, volume &amp; track switcher</figcaption>
             </figure>
             <figure class="shot" data-lightbox>
-              <img loading="lazy" src="/assets/v130-vlc-settings.png" alt="VLC skin compact settings panel">
-              <figcaption>Compact Settings · Live search across every preference</figcaption>
+              <img loading="lazy" src="/assets/v130-vlc-actions.png" alt="VLC skin unified actions menu">
+              <figcaption>Unified Menus · Record, Video, Subtitle &amp; Tools</figcaption>
             </figure>
             <figure class="shot" data-lightbox>
-              <img loading="lazy" src="/assets/v130-vlc-playlist.png" alt="VLC community playlist drawer">
+              <img loading="lazy" src="/assets/v130-vlc-playlist.png" alt="VLC skin playlist drawer">
               <figcaption>Queue &amp; Playlist · Reorder tracks and episodes live</figcaption>
             </figure>
           </div>
@@ -248,18 +248,18 @@
       </div>
 
       <div class="gallery-grid" id="galleryGrid">
-        <figure class="shot" data-cat="vlc" data-lightbox><img loading="lazy" src="/assets/v130-vlc-fullscreen.png" alt="VLC Fullscreen"><figcaption>VLC · Fullscreen Player</figcaption></figure>
-        <figure class="shot" data-cat="vlc" data-lightbox><img loading="lazy" src="/assets/v130-vlc-compact.png" alt="VLC Compact Mode"><figcaption>VLC · Compact Mode</figcaption></figure>
-        <figure class="shot" data-cat="vlc" data-lightbox><img loading="lazy" src="/assets/v130-vlc-search.png" alt="VLC Search"><figcaption>VLC · Instant Search</figcaption></figure>
+        <figure class="shot" data-cat="vlc" data-lightbox><img loading="lazy" src="/assets/v130-vlc-player-settings.png" alt="VLC Player Settings"><figcaption>VLC · Player Settings</figcaption></figure>
+        <figure class="shot" data-cat="vlc" data-lightbox><img loading="lazy" src="/assets/v130-vlc-playlist.png" alt="VLC Playlist Drawer"><figcaption>VLC · Playlist Drawer</figcaption></figure>
+        <figure class="shot" data-cat="vlc" data-lightbox><img loading="lazy" src="/assets/v130-vlc-audio.png" alt="VLC Audio Panel"><figcaption>VLC · Audio Delay &amp; Track</figcaption></figure>
         <figure class="shot" data-cat="vlc" data-lightbox><img loading="lazy" src="/assets/v130-vlc-actions.png" alt="VLC Quick Actions"><figcaption>VLC · Unified Actions Menu</figcaption></figure>
-        <figure class="shot" data-cat="vlc" data-lightbox><img loading="lazy" src="/assets/v130-vlc-settings.png" alt="VLC Settings"><figcaption>VLC · Compact Settings</figcaption></figure>
-        <figure class="shot" data-cat="vlc" data-lightbox><img loading="lazy" src="/assets/v130-vlc-music.png" alt="VLC Music"><figcaption>VLC · Music Library</figcaption></figure>
+        <figure class="shot" data-cat="vlc" data-lightbox><img loading="lazy" src="/assets/v114-vlc-theme.png" alt="VLC Dark Player Theme"><figcaption>VLC · Fullscreen Player</figcaption></figure>
+        <figure class="shot" data-cat="vlc" data-lightbox><img loading="lazy" src="/assets/v130-vlc-settings.png" alt="Playback Settings"><figcaption>Settings · Playback &amp; Cache</figcaption></figure>
         <figure class="shot" data-cat="netflix" data-lightbox><img loading="lazy" src="/assets/v120-home.png" alt="Netflix Home"><figcaption>Netflix · Home &amp; Resume</figcaption></figure>
         <figure class="shot" data-cat="netflix" data-lightbox><img loading="lazy" src="/assets/v120-archive.png" alt="ZIP Episode Picker"><figcaption>Netflix · ZIP Picker</figcaption></figure>
+        <figure class="shot" data-cat="tools" data-lightbox><img loading="lazy" src="/assets/v130-vlc-network.png" alt="Network Sources"><figcaption>Network · Peers &amp; Servers</figcaption></figure>
+        <figure class="shot" data-cat="tools" data-lightbox><img loading="lazy" src="/assets/v130-vlc-music.png" alt="Music Library"><figcaption>Music · FLAC &amp; Library</figcaption></figure>
         <figure class="shot" data-cat="tools" data-lightbox><img loading="lazy" src="/assets/v114-hdr.png" alt="HDR Tone Mapping"><figcaption>HDR Tone Mapping</figcaption></figure>
-        <figure class="shot" data-cat="tools" data-lightbox><img loading="lazy" src="/assets/v114-eq.png" alt="10-Band EQ"><figcaption>10-Band Music EQ</figcaption></figure>
         <figure class="shot" data-cat="tools" data-lightbox><img loading="lazy" src="/assets/v114-cast.png" alt="Cast and SyncPlay"><figcaption>Cast &amp; SyncPlay</figcaption></figure>
-        <figure class="shot" data-cat="tools" data-lightbox><img loading="lazy" src="/assets/v120-stream.png" alt="Open a stream dialog"><figcaption>Stream &amp; Magnet Dialog</figcaption></figure>
       </div>
     </section>
 
