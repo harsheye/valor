@@ -273,7 +273,67 @@ pub struct VlcPalette {
     pub icon_default: Color32,
 }
 
+pub fn import_colors(bytes: &[u8], file: &str) -> Result<valor_core::settings::VlcSkin, &'static str> {
+    use valor_core::settings::VlcSkin;
+    if bytes.len() > 262144 { return Err("Skin exceeds 256 KiB"); }
+    let skin: crate::skin::ValorSkin = serde_json::from_slice(bytes).map_err(|_| "Invalid skin JSON")?;
+    let rgb = |value: Option<String>| -> Result<Option<[u8; 3]>, &'static str> {
+        value.map(|s| {
+            let hex = s.trim().strip_prefix('#').unwrap_or(s.trim());
+            if !hex.is_ascii() || !matches!(hex.len(), 6 | 8) { return Err("Invalid skin color"); }
+            let color = crate::skin::parse_hex_color(hex).ok_or("Invalid skin color")?;
+            if color.a() != 255 { return Err("Use opaque skin colors"); }
+            Ok([color.r(), color.g(), color.b()])
+        }).transpose()
+    };
+    let c = skin.colors;
+    let result = VlcSkin {
+        enabled: true, file: file.chars().filter(|c| !c.is_control()).take(128).collect(),
+        accent: rgb(c.accent)?, surface: rgb(c.content_surface.or(c.window_bg))?,
+        panel: rgb(c.chrome_bg)?, sidebar: rgb(c.nav_surface)?, card: rgb(c.card_fill)?,
+        field: rgb(c.field_fill)?, primary: rgb(c.text_primary)?, secondary: rgb(c.text_secondary)?,
+    };
+    if [result.accent, result.surface, result.panel, result.sidebar, result.card, result.field,
+        result.primary, result.secondary].iter().all(Option::is_none) {
+        return Err("No supported skin colors");
+    }
+    Ok(result)
+}
+
+#[test]
+fn vlc_skin_import_is_bounded_and_reversible() {
+    let ctx = egui::Context::default();
+    let mut skin = import_colors(br##"{"colors":{"accent":"#123456","nav_surface":"#334455"}}"##, "demo.json").unwrap();
+    let resolve = |s: &valor_core::settings::VlcSkin| VlcPalette::custom(&ctx, "dark", raw::DARK_ACCENT_MAIN, s);
+    assert_eq!(resolve(&skin).accent, Color32::from_rgb(18,52,86));
+    assert_eq!(resolve(&skin).sidebar_bg, Color32::from_rgb(51,68,85));
+    skin.enabled = false;
+    assert_eq!(resolve(&skin).accent, raw::DARK_ACCENT_MAIN);
+    assert!(import_colors(&vec![0; 262145], "big.json").is_err());
+    assert!(import_colors(r#"{"colors":{"accent":"aé123"}}"#.as_bytes(), "bad.json").is_err());
+    assert!(import_colors(b"{}", "empty.json").is_err());
+}
+
 impl VlcPalette {
+    pub fn custom(ctx: &egui::Context, appearance: &str, accent: Color32, skin: &valor_core::settings::VlcSkin) -> Self {
+        if !skin.enabled { return Self::resolve(ctx, appearance, accent); }
+        let rgb = |[r,g,b]: [u8; 3]| Color32::from_rgb(r,g,b);
+        let mut p = Self::resolve(ctx, appearance, skin.accent.map(rgb).unwrap_or(accent));
+        p.tokens.accent_main = p.accent;
+        for (color, field, token) in [
+            (skin.surface, &mut p.surface, &mut p.tokens.bg_b1),
+            (skin.panel, &mut p.panel, &mut p.tokens.bg_a3),
+            (skin.sidebar, &mut p.sidebar_bg, &mut p.tokens.bg_a5),
+            (skin.card, &mut p.card, &mut p.tokens.bg_a1),
+            (skin.field, &mut p.input_bg, &mut p.tokens.bg_b2),
+            (skin.primary, &mut p.text_primary, &mut p.tokens.fg_1),
+            (skin.secondary, &mut p.text_secondary, &mut p.tokens.fg_a2),
+        ] {
+            if let Some(value) = color { *field = rgb(value); *token = *field; }
+        }
+        p
+    }
+
     pub fn resolve(ctx: &egui::Context, appearance: &str, accent: Color32) -> Self {
         let is_dark = match appearance.to_ascii_lowercase().as_str() {
             "light" => false,

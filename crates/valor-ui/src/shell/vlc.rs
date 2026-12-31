@@ -41,10 +41,11 @@ fn shell_accent(state: &ShellState) -> Color32 {
 }
 
 pub(crate) fn shell_palette(ui: &Ui, state: &ShellState) -> crate::skins::vlc::tokens::VlcPalette {
-    crate::skins::vlc::tokens::VlcPalette::resolve(
+    crate::skins::vlc::tokens::VlcPalette::custom(
         ui.ctx(),
         &state.settings.vlc_appearance,
         shell_accent(state),
+        &state.settings.vlc_skin,
     )
 }
 

@@ -39,11 +39,13 @@ impl AllSettingsLocalState {
         self.video.snap_sequential = capture.sequential;
         self.video.snap_preview = capture.preview;
         self.recording.save_folder.clone_from(&capture.recording_folder);
+        self.recording.remux_only = capture.remux_only;
     }
 
     pub(crate) fn save_capture(&self, capture: &mut valor_core::settings::CaptureSettings) {
         capture.folder.clone_from(&self.video.snap_folder);
         capture.recording_folder.clone_from(&self.recording.save_folder);
+        capture.remux_only = self.recording.remux_only;
         capture.prefix.clone_from(&self.video.snap_prefix);
         capture.format = self.video.snap_format_idx.min(2) as u8;
         capture.original = self.video.snap_size_idx == 1;
@@ -238,6 +240,7 @@ fn capture_layout_rejects_invalid_ratios() {
     let mut layout = valor_core::settings::VideoLayout::default();
     editor.seed_layout(layout);
     editor.monitor_par = "5:4".into();
+    editor.deinterlace_method_idx = 2;
     editor.zoom_idx = 2;
     editor.save_layout(&mut layout);
     for invalid in ["0:0", "4:0", "0:4", "333:1", "1:2:3", "NaN:1"] {
@@ -248,6 +251,7 @@ fn capture_layout_rejects_invalid_ratios() {
     let mut restored = VideoState::default();
     restored.seed_layout(layout);
     assert_eq!(restored.monitor_par, "5:4");
+    assert_eq!(restored.deinterlace_method_idx, 2);
     assert!(!restored.scale_to_window);
 }
 
@@ -260,6 +264,8 @@ fn capture_preferences_roundtrip() {
     editor.video.snap_sequential = false;
     editor.video.snap_prefix = "Frame".into();
     editor.recording.save_folder = "/tmp/clips".into();
+    assert!(editor.recording.remux_only);
+    editor.recording.remux_only = false;
     editor.save_capture(&mut settings);
     let mut next = AllSettingsLocalState::default();
     next.seed_capture(&settings);
@@ -267,6 +273,7 @@ fn capture_preferences_roundtrip() {
     assert!(!next.video.snap_sequential);
     assert_eq!(next.video.snap_prefix, "Frame");
     assert_eq!(next.recording.save_folder, "/tmp/clips");
+    assert!(!next.recording.remux_only);
 }
 
 #[test]
@@ -371,8 +378,7 @@ fn vlc_catalog_effects() {
 
 #[derive(Debug, Clone)]
 pub struct InterfaceState {
-    pub use_custom_skin: bool,
-    pub skin_file: String,
+    pub skin: valor_core::settings::VlcSkin,
     pub play_inside_main: bool,
     pub resize_to_fit_idx: usize,
     pub remember_window_geo: bool,
@@ -403,8 +409,7 @@ pub struct InterfaceState {
 impl Default for InterfaceState {
     fn default() -> Self {
         Self {
-            use_custom_skin: true,
-            skin_file: String::new(),
+            skin: Default::default(),
             play_inside_main: true,
             resize_to_fit_idx: 0,
             remember_window_geo: true,
@@ -437,6 +442,9 @@ impl Default for InterfaceState {
 impl InterfaceState {
     pub(crate) fn seed_window(&mut self, w: valor_core::settings::VlcWindow) {
         self.show_tray_icon = w.tray;
+        self.file_browser_in_open = w.file_browser_in_open;
+        self.track_popup_idx = w.track_popup.min(2).into();
+        self.popup_duration_secs = f64::from(w.popup_half_seconds.min(20)) / 2.;
         self.window_opacity = w.opacity.clamp(10, 100).into();
         self.playlist_tree = w.playlist_tree;
         self.show_cover_art = w.show_cover;
@@ -450,6 +458,9 @@ impl InterfaceState {
     pub(crate) fn save_window(&self, w: &mut valor_core::settings::VlcWindow) {
         let enable_start = self.start_minimized_tray && !w.start_in_tray;
         w.tray = self.show_tray_icon || enable_start;
+        w.file_browser_in_open = self.file_browser_in_open;
+        w.track_popup = self.track_popup_idx.min(2) as u8;
+        w.popup_half_seconds = (self.popup_duration_secs * 2.).round().clamp(0., 20.) as u8;
         w.start_in_tray = self.start_minimized_tray && w.tray;
         w.pause_minimized = self.pause_when_minimized;
         w.opacity = self.window_opacity.round().clamp(10., 100.) as u8;
@@ -467,6 +478,8 @@ fn vlc_window_controls_restore_and_keep_tray_reachable() {
     let mut editor = InterfaceState::default();
     editor.seed_window(w);
     editor.start_minimized_tray = true;
+    editor.track_popup_idx = 1;
+    editor.popup_duration_secs = 3.5;
     editor.fs_controls_opacity = 55.;
     editor.window_opacity = 67.;
     editor.playlist_tree = true;
@@ -474,7 +487,10 @@ fn vlc_window_controls_restore_and_keep_tray_reachable() {
     editor.pause_when_minimized = true;
     editor.save_window(&mut w);
     assert!(w.start_in_tray && w.tray);
+    assert_eq!((w.track_popup, w.popup_half_seconds), (1, 7));
+    editor = InterfaceState::default();
     editor.seed_window(w);
+    assert_eq!((editor.track_popup_idx, editor.popup_duration_secs), (1, 3.5));
     assert!(editor.show_tray_icon && editor.pause_when_minimized);
     assert_eq!(editor.window_opacity, 67.);
     assert!(w.playlist_tree && !w.show_cover);
@@ -492,11 +508,23 @@ pub fn render_interface_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut Inter
 
     section_header(ui, tk, "Skin");
     setting_row_spec(ui, tk, 32.0, "Use a custom skin", Some("Apply a custom skin file to the player interface."), |ui| {
-        changed |= toggle(ui, tk, &mut st.use_custom_skin).clicked();
+        if toggle(ui, tk, &mut st.skin.enabled).clicked() {
+            if st.skin.enabled && st.skin.file.is_empty() {
+                st.skin.enabled = false;
+                ui.data_mut(|d| d.insert_temp(Id::unique("vlc_pick_skin"), true));
+                ui.ctx().request_repaint();
+            }
+            changed = true;
+        }
     });
-    setting_row_spec(ui, tk, 36.0, "Skin file", Some("Path to the custom skin archive."), |ui| {
-        small_action_button(ui, "Browse", tk.bg_a4, tk.fg_a2, tk.bg_a2);
-        text_input(ui, tk, 210.0, 36.0, &mut st.skin_file, "", true);
+    setting_row_spec(ui, tk, 36.0, "Skin file", Some("Import colors from a Valor JSON skin. VLC controls and layout stay in place."), |ui| {
+        if small_action_button(ui, "Browse", tk.bg_a4, tk.fg_a2, tk.bg_a2).clicked() {
+            ui.data_mut(|d| d.insert_temp(Id::unique("vlc_pick_skin"), true));
+            ui.ctx().request_repaint();
+        }
+        let error = ui.data(|d| d.get_temp::<String>(Id::unique("vlc_skin_error")));
+        let label = error.as_deref().unwrap_or_else(|| if st.skin.file.is_empty() { "Choose JSON" } else { &st.skin.file });
+        ui.add(egui::Label::new(egui::RichText::new(label).color(if error.is_some() { tk.accent_main } else { tk.fg_a2 })).truncate()).on_hover_text(label);
     });
 
     ui.add_space(20.0);
@@ -735,12 +763,57 @@ pub struct PlaybackState {
     pub when_finished_idx: usize,
     pub seek_precisely: bool,
     pub show_thumb_scrub: bool,
-    pub optical_drive_idx: usize,
+    disc_path: String,
+    disc_source: Option<String>,
     pub repair_avi_idx: usize,
     pub load_matching_mkv: bool,
     pub advanced_open: bool,
     pub timeshift_folder: String,
     pub timeshift_size_idx: usize,
+}
+
+impl PlaybackState {
+    pub(crate) fn seed_disc(&mut self, saved: &str) {
+        if self.disc_source.as_deref() != Some(saved) {
+            self.disc_path = saved.to_owned();
+            self.disc_source = Some(saved.to_owned());
+        }
+    }
+
+    pub(crate) fn save_disc(&self, saved: &mut String) {
+        if self.disc_path.is_empty() || valor_core::settings::Settings::valid_disc_path(&self.disc_path) {
+            saved.clone_from(&self.disc_path);
+        }
+    }
+}
+
+#[test]
+fn vlc_disc_dialog_preferences() {
+    let mut s = valor_core::settings::Settings::default();
+    s.skin_id = "vlc".into();
+    let fallback = s.disc_dialog_path();
+    let path = if cfg!(windows) { r"E:\Movies\Film.iso" } else { "/Volumes/Movies/Film.iso" };
+    let mut editor = PlaybackState::default();
+    editor.seed_disc(&s.vlc_disc_path);
+    editor.disc_path = path.into();
+    editor.save_disc(&mut s.vlc_disc_path);
+    assert_eq!(s.disc_dialog_path(), path);
+    for bad in ["https://example.invalid/a.iso", "../relative", "//server/share", "/dev/\n"] {
+        editor.disc_path = bad.into();
+        editor.save_disc(&mut s.vlc_disc_path);
+        assert_eq!(s.disc_dialog_path(), path);
+    }
+    editor.disc_path.clear();
+    editor.save_disc(&mut s.vlc_disc_path);
+    assert_eq!(s.disc_dialog_path(), fallback);
+    let mut ui = InterfaceState::default();
+    ui.seed_window(s.vlc_window);
+    assert!(ui.file_browser_in_open);
+    ui.file_browser_in_open = false;
+    ui.save_window(&mut s.vlc_window);
+    let mut restored = InterfaceState::default();
+    restored.seed_window(s.vlc_window);
+    assert!(!restored.file_browser_in_open);
 }
 
 impl Default for PlaybackState {
@@ -760,7 +833,8 @@ impl Default for PlaybackState {
             when_finished_idx: 0,
             seek_precisely: true,
             show_thumb_scrub: true,
-            optical_drive_idx: 0,
+            disc_path: String::new(),
+            disc_source: None,
             repair_avi_idx: 0,
             load_matching_mkv: true,
             advanced_open: true,
@@ -772,7 +846,6 @@ impl Default for PlaybackState {
 
 pub fn render_playback_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut PlaybackState) -> bool {
     let mut changed = false;
-    const DRV: &[DropdownItem<'static>] = &[DropdownItem::text("-")];
     const AVI: &[DropdownItem<'static>] = &[DropdownItem::text("Ask"), DropdownItem::text("Always fix"), DropdownItem::text("Never")];
     const BUF: &[DropdownItem<'static>] = &[DropdownItem::text("Small"), DropdownItem::text("Medium"), DropdownItem::text("Large")];
 
@@ -784,7 +857,11 @@ pub fn render_playback_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut Playba
     ui.add_space(20.0);
     section_header(ui, tk, "Files & Discs");
     setting_row_spec(ui, tk, 36.0, "Default optical drive", Some("Device path used when opening discs."), |ui| {
-        compact_dropdown(ui, tk, Id::unique("pb_drv"), 310.0, DRV, &mut st.optical_drive_idx);
+        let response = text_input(ui, tk, 310., 36., &mut st.disc_path, "Drive or ISO path", true);
+        if !st.disc_path.is_empty() && !valor_core::settings::Settings::valid_disc_path(&st.disc_path) {
+            ui.painter().rect_stroke(response.rect, 2., egui::Stroke::new(1., tk.accent_main), egui::StrokeKind::Inside);
+            response.on_hover_text("Enter an absolute local path or clear to use the system default.");
+        }
     });
     setting_row_spec(ui, tk, 36.0, "Repair damaged AVI files", Some("Action when opening broken or incomplete AVI indexes."), |ui| {
         compact_dropdown(ui, tk, Id::unique("pb_avi"), 310.0, AVI, &mut st.repair_avi_idx);
@@ -915,6 +992,7 @@ impl VideoState {
 
     pub(crate) fn seed_layout(&mut self, layout: valor_core::settings::VideoLayout) {
         self.deinterlace_idx = layout.deinterlace.min(2).into();
+        self.deinterlace_method_idx = layout.deinterlace_method.min(2).into();
         self.position_idx = layout.position.min(2).into();
         self.zoom_idx = layout.zoom_mode.min(2).into();
         self.scale_to_window = self.zoom_idx != 2;
@@ -926,6 +1004,7 @@ impl VideoState {
 
     pub(crate) fn save_layout(&mut self, layout: &mut valor_core::settings::VideoLayout) {
         layout.deinterlace = self.deinterlace_idx.min(2) as u8;
+        layout.deinterlace_method = self.deinterlace_method_idx.min(2) as u8;
         layout.position = self.position_idx.min(2) as u8;
         layout.zoom_mode = self.zoom_idx.min(2) as u8;
         if let Some(pair) = valor_core::settings::VideoLayout::parse_ratio(&self.monitor_par) {
@@ -965,7 +1044,8 @@ pub fn render_video_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut VideoStat
         changed |= compact_dropdown(ui, tk, Id::unique("vd_deint"), 310.0, AUTO, &mut st.deinterlace_idx);
     });
     setting_row_spec(ui, tk, 36.0, "Method", Some("Algorithm used when deinterlacing is active."), |ui| {
-        changed |= compact_dropdown(ui, tk, Id::unique("vd_dmeth"), 310.0, AUTO, &mut st.deinterlace_method_idx);
+        const METHODS: &[DropdownItem<'static>] = &[DropdownItem::text("Automatic"), DropdownItem::text("YADIF"), DropdownItem::text("BWDIF")];
+        changed |= compact_dropdown(ui, tk, Id::unique("vd_dmeth"), 310.0, METHODS, &mut st.deinterlace_method_idx);
     });
 
     ui.add_space(20.0);
@@ -1784,7 +1864,7 @@ pub fn render_recording_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut Recor
     setting_row_spec(ui, tk, 36.0, "Save recordings to", Some("Output folder for recorded streams and clips."), |ui| {
         capture_folder(ui, tk, &mut st.save_folder, true);
     });
-    setting_row_spec(ui, tk, 32.0, "Record without re-encoding when possible", None, |ui| {
+    setting_row_spec(ui, tk, 32.0, "Record without re-encoding when possible", Some("Turn off to encode MKV clips as H.264 and AAC after recording stops. Keep Valor open until encoding finishes."), |ui| {
         toggle(ui, tk, &mut st.remux_only);
     });
 

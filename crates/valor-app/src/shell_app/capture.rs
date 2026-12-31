@@ -8,6 +8,79 @@ type Saved = Result<Option<egui::ColorImage>, &'static str>;
 #[derive(Default)]
 pub(super) struct Capture {
     pending: Option<(u64, mpsc::Receiver<Saved>)>,
+    recording: Option<(PathBuf, PathBuf)>,
+    encoding: Option<mpsc::Receiver<bool>>,
+}
+
+fn encode_clip(input: &Path, target: &Path) -> std::io::Result<()> {
+    use std::process::{Command, Stdio};
+    let dir = target.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let output = tempfile::NamedTempFile::new_in(dir)?;
+    let binary = valor_cast::find_binary("ffmpeg").ok_or(std::io::ErrorKind::NotFound)?;
+    let status = Command::new(binary)
+        .args(["-nostdin", "-v", "error", "-protocol_whitelist", "file", "-f", "matroska", "-i"])
+        .arg(input)
+        .args(["-map", "0:v:0?", "-map", "0:a?", "-map", "0:s?", "-c:v", "libx264",
+            "-preset", "fast", "-c:a", "aac", "-c:s", "copy", "-f", "matroska", "pipe:1"])
+        .stdout(output.reopen()?).stderr(Stdio::null()).status()?;
+    if !status.success() || output.as_file().metadata()?.len() == 0 {
+        tracing::warn!(code = ?status.code(), "Recording encoder failed");
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    output.as_file().sync_all()?;
+    output.persist_noclobber(target).map_err(|e| e.error)?;
+    Ok(())
+}
+
+impl Capture {
+    pub(super) fn start_clip(&mut self, player: &PlayerService, target: PathBuf, native: bool) -> Result<(), String> {
+        if self.recording.is_some() { return Err("A recording is still active.".into()); }
+        if native { return player.record_stream(Some(&target)); }
+        if self.encoding.is_some() { return Err("Wait for the previous recording to finish encoding.".into()); }
+        if !target.is_absolute() || !target.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mkv"))
+            || target.try_exists().unwrap_or(true) {
+            return Err("Choose a new .mkv filename for the encoded recording.".into());
+        }
+        let raw = tempfile::Builder::new().prefix("Valor-original-").suffix(".mkv")
+            .tempfile_in(target.parent().ok_or("Invalid recording folder")?)
+            .map_err(|e| format!("Cannot create recording ({:?})", e.kind()))?;
+        player.record_stream(Some(raw.path()))?;
+        let (_, path) = raw.keep().map_err(|e| {
+            let _ = player.record_stream(None);
+            format!("Cannot retain recording ({:?})", e.error.kind())
+        })?;
+        self.recording = Some((path, target));
+        Ok(())
+    }
+
+    pub(super) fn stop_clip(&mut self, player: &PlayerService) -> Result<(), String> {
+        if let Err(error) = player.record_stream(None) {
+            tracing::warn!(%error, "Could not stop stream capture");
+            return Err("Could not stop recording. Try again.".into());
+        }
+        let Some((raw, target)) = self.recording.take() else { return Ok(()); };
+        let (tx, rx) = mpsc::channel();
+        tracing::info!("Starting recording conversion");
+        if let Err(e) = std::thread::Builder::new().name("valor-clip".into()).spawn(move || {
+            let success = match encode_clip(&raw, &target) {
+                Ok(()) => {
+                    if let Err(e) = std::fs::remove_file(raw) {
+                        tracing::warn!(cause = ?e.kind(), "Could not remove original clip");
+                    }
+                    true
+                }
+                Err(e) => {
+                    tracing::warn!(cause = ?e.kind(), "Conversion failed, original clip retained");
+                    false
+                }
+            };
+            let _ = tx.send(success);
+        }) {
+            tracing::warn!(cause = ?e.kind(), "Could not start recording encoder");
+        }
+        self.encoding = Some(rx);
+        Ok(())
+    }
 }
 
 fn folder(value: &str) -> Result<Option<PathBuf>, &'static str> {
@@ -94,6 +167,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn vlc_clip_encoding_preserves_existing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("raw.mkv");
+        let output = dir.path().join("encoded.mkv");
+        assert!(std::process::Command::new(valor_cast::find_binary("ffmpeg").unwrap())
+            .args(["-v","error","-f","lavfi","-i","color=size=64x64:duration=1","-f","lavfi",
+                "-i","sine=duration=1","-c:v","ffv1","-c:a","pcm_s16le"])
+            .arg(&input).status().unwrap().success());
+        encode_clip(&input, &output).unwrap();
+        let probe = std::process::Command::new("ffprobe").args(["-v","error","-show_entries",
+            "stream=codec_name","-of","csv=p=0"]).arg(&output).output().unwrap();
+        assert!(probe.status.success());
+        assert_eq!(String::from_utf8(probe.stdout).unwrap().lines().collect::<Vec<_>>(), ["h264","aac"]);
+        let saved = std::fs::read(&output).unwrap();
+        assert!(encode_clip(&input, &output).is_err());
+        assert_eq!(std::fs::read(output).unwrap(), saved);
+        assert!(input.exists());
+    }
+
+    #[test]
     fn capture_formats_dimensions_and_numbering() {
         let tmp = tempfile::tempdir().unwrap();
         let mut settings = CaptureSettings::default();
@@ -172,6 +265,16 @@ impl Capture {
     }
 
     pub(super) fn poll(&mut self, ctx: &egui::Context, active: u64) -> Option<&'static str> {
+        if let Some(rx) = &self.encoding {
+            match rx.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(250)),
+                result => {
+                    self.encoding = None;
+                    return Some(if matches!(result, Ok(true)) { "Recording encoded." }
+                        else { "Encoding failed. The Valor-original clip is in the recording folder." });
+                }
+            }
+        }
         let (token, rx) = self.pending.as_ref()?;
         let result = match rx.try_recv() {
             Ok(r) => r,

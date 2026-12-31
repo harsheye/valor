@@ -80,6 +80,8 @@ pub struct Preferences {
     pub framing: valor_core::settings::FramingDefaults,
     pub video_layout: valor_core::settings::VideoLayout,
     pub sub_folders: String,
+    pub disc_path: String,
+    pub skin: valor_core::settings::VlcSkin,
     pub volume_limit: u16,
     pub sub_style: valor_core::settings::VlcSubtitleStyle,
     pub subtitle_timeline: bool,
@@ -151,6 +153,8 @@ impl Preferences {
             framing: s.vlc_framing.clone(),
             video_layout: s.vlc_video_layout,
             sub_folders: s.vlc_sub_folders.clone(),
+            disc_path: s.vlc_disc_path.clone(),
+            skin: s.vlc_skin.clone(),
             volume_limit: s.vlc_output.normalized().max_volume,
             sub_style: s.vlc_sub_style,
             subtitle_timeline: s.vlc_subtitle_timeline,
@@ -170,6 +174,8 @@ impl Preferences {
         s.vlc_framing.clone_from(&self.framing);
         s.vlc_video_layout = self.video_layout;
         s.vlc_sub_folders.clone_from(&self.sub_folders);
+        s.vlc_disc_path.clone_from(&self.disc_path);
+        s.vlc_skin.enabled = self.skin.enabled;
         s.vlc_sub_style = self.sub_style;
         s.vlc_player_accent = self.accent;
         s.vlc_appearance = self.appearance.clone();

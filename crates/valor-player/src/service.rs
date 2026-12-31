@@ -157,6 +157,23 @@ impl From<&valor_core::settings::Settings> for VideoPreferences {
     }
 }
 
+fn apply_deinterlace(mpv: &Mpv, mode: u8, method: u8) -> Result<(), String> {
+    // Only replace our own filter. Flips, Dolby Vision and picture effects coexist.
+    let _ = mpv.command("vf", &["remove", "@valor_deint"]);
+    let native = match mode { 0 => "auto", 1 => "yes", _ => "no" };
+    if mode <= 1 && matches!(method, 1 | 2) {
+        let algorithm = if method == 1 { "yadif" } else { "bwdif" };
+        let frames = if mode == 0 { "interlaced" } else { "all" };
+        let filter = format!("@valor_deint:lavfi=[{algorithm}=mode=send_field:parity=auto:deint={frames}]");
+        mpv.set_property("deinterlace", "no").map_err(|e| e.to_string())?;
+        match mpv.command("vf", &["add", &filter]) {
+            Ok(_) => return Ok(()),
+            Err(error) => tracing::warn!(%error, algorithm, "Using decoder fallback for deinterlacing"),
+        }
+    }
+    mpv.set_property("deinterlace", native).map_err(|e| e.to_string())
+}
+
 impl VideoPreferences {
     fn hwdec(&self) -> &str {
         match self.decoder.as_str() {
@@ -173,12 +190,13 @@ impl VideoPreferences {
         let ratio = f64::from(w) / f64::from(h);
         let ratio = if (0.03125..=32.).contains(&ratio) { ratio } else { 1. };
         let align = match layout.position { 1 => -1_f64, 2 => 1., _ => 0. };
-        let deinterlace = match layout.deinterlace { 0 => "auto", 1 => "yes", _ => "no" };
+        if let Err(error) = apply_deinterlace(mpv, layout.deinterlace, layout.deinterlace_method) {
+            tracing::warn!(%error, "Deinterlacing preference rejected");
+        }
         for (property, result) in [
             ("monitorpixelaspect", mpv.set_property("monitorpixelaspect", ratio)),
             ("video-align-y", mpv.set_property("video-align-y", align)),
             ("video-unscaled", mpv.set_property("video-unscaled", if layout.zoom_mode == 2 { "yes" } else { "no" })),
-            ("deinterlace", mpv.set_property("deinterlace", deinterlace)),
         ] {
             if let Err(error) = result {
                 tracing::warn!(property, %error, "Video layout setting rejected");
@@ -1117,7 +1135,9 @@ impl PlayerService {
     }
 
     pub fn set_deinterlace(&self, enabled: bool) -> Result<(), String> {
-        self.core.lock().mpv()?.set_property("deinterlace", enabled).map_err(|e| e.to_string())
+        let mut core = self.core.lock();
+        let method = core.video_preferences.as_ref().map_or(0, |p| p.layout.deinterlace_method);
+        apply_deinterlace(core.mpv()?, if enabled { 1 } else { 2 }, method)
     }
 
     pub fn record_stream(&self, path: Option<&std::path::Path>) -> Result<(), String> {
@@ -5060,7 +5080,7 @@ mod tests {
         let mut settings = valor_core::settings::Settings::default();
         settings.skin_id = "vlc".into();
         settings.vlc_video_layout = valor_core::settings::VideoLayout {
-            deinterlace: 1, zoom_mode: 2, pixel_ratio: [5, 4], position: 1,
+            deinterlace: 1, deinterlace_method: 0, zoom_mode: 2, pixel_ratio: [5, 4], position: 1,
         };
         player.set_video_preferences((&settings).into());
         {
@@ -5070,6 +5090,19 @@ mod tests {
             assert_eq!(mpv.get_property::<f64>("video-align-y").unwrap(), -1.);
             assert_eq!(mpv.get_property::<String>("video-unscaled").unwrap(), "yes");
             assert_eq!(mpv.get_property::<String>("deinterlace").unwrap(), "yes");
+        }
+        for method in [1, 2] {
+            settings.vlc_video_layout.deinterlace_method = method;
+            player.set_video_preferences((&settings).into());
+            player.set_deinterlace(true).unwrap();
+            {
+                let core = player.core.lock();
+                let mpv = core.mpv.as_ref().unwrap();
+                assert_eq!(mpv.get_property::<String>("deinterlace").unwrap(), "no");
+                assert!(mpv.command("vf", &["remove", "@valor_deint"]).is_ok());
+            }
+            player.set_deinterlace(true).unwrap();
+            player.set_deinterlace(false).unwrap();
         }
         settings.skin_id = "netflix".into();
         player.set_video_preferences((&settings).into());

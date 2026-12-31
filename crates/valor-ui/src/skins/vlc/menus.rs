@@ -1042,6 +1042,8 @@ pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut V
             all.seed_capture(&st.vlc_preferences.capture);
             all.video.seed_layout(st.vlc_preferences.video_layout);
             all.subtitles.seed_folders(&st.vlc_preferences.sub_folders);
+            all.playback.seed_disc(&st.vlc_preferences.disc_path);
+            all.interface.skin.clone_from(&st.vlc_preferences.skin);
             all.interface.seed_window(st.vlc_preferences.window);
             all.library.open = st.vlc_preferences.media_open;
             all.recording.seed_cast(st.vlc_preferences.cast_output);
@@ -1223,6 +1225,8 @@ pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut V
                 view(c);
             }
             all.subtitles.save_folders(&mut prefs.sub_folders);
+            all.playback.save_disc(&mut prefs.disc_path);
+            prefs.skin.enabled = all.interface.skin.enabled;
             all.interface.save_window(&mut prefs.window);
             prefs.media_open = all.library.open;
             all.recording.save_cast(&mut prefs.cast_output);

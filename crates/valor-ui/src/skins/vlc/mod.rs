@@ -264,11 +264,13 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         .accent
         .map(|[r, g, b]| Color32::from_rgb(r, g, b))
         .unwrap_or(ORANGE);
-    let pal = VlcPalette::resolve(
+    let pal = VlcPalette::custom(
         &ctx,
         &controller.ui_state().vlc_preferences.appearance,
         accent,
+        &controller.ui_state().vlc_preferences.skin,
     );
+    let accent = pal.accent;
     ctx.data_mut(|data| {
         data.insert_temp(Id::unique("vlc_palette"), pal);
         data.insert_temp(Id::unique("vlc_player_accent"), accent);

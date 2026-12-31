@@ -18,6 +18,7 @@ mod stream_ui;
 mod updates;
 mod episode_mapping;
 mod music;
+mod track_popup;
 
 /// Used by the native screenshot example without opening the user's database.
 #[cfg(debug_assertions)]
@@ -219,6 +220,7 @@ pub struct ValorShellApp {
     tmdb_in_flight: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     confirmed_series: std::collections::HashMap<String, u64>,
     music: music::Music,
+    track_popup: track_popup::TrackPopup,
     player: PlayerService,
     playback_power: crate::power::PowerWakeLock,
     hero_preview: valor_player::HeroPreviewService,
@@ -1061,6 +1063,7 @@ impl ValorShellApp {
             download: None,
             permissions: Default::default(),
             music: music::Music::new(db.clone()),
+            track_popup: Default::default(),
             lan: lan::Scheduler::new(db.clone()),
             db,
             state,
@@ -1622,8 +1625,11 @@ impl ValorShellApp {
             self.apply_video_preferences();
         }
         if self.player_ui.vlc_recording {
-            let _ = self.player.record_stream(None);
-            self.player_ui.vlc_recording = false;
+            if let Err(error) = self.capture.stop_clip(&self.player) {
+                tracing::warn!(%error, "Could not finalize recording on player close");
+            } else {
+                self.player_ui.vlc_recording = false;
+            }
         }
         let waiting = matches!(
             snapshot.state,
@@ -3635,6 +3641,7 @@ impl eframe::App for ValorShellApp {
         if self.quit_requested { return; }
         // eframe may skip ui() entirely while the window is minimized.
         self.player.pump();
+        self.track_popup.update(ctx, &self.state.settings, &self.player.snapshot().read(), &self.music);
         if ctx.input(|i| i.viewport().minimized.unwrap_or(false) || !i.viewport().visible().unwrap_or(true)) {
             self.was_focused = false;
             let state = self.player.snapshot().read().state;
@@ -3677,6 +3684,7 @@ impl eframe::App for ValorShellApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         valor_ui::icons::Icon::set_theme(ui.ctx(), &self.state.settings.skin_id);
         if self.quit_requested { return; }
+        self.track_popup.show(ui.ctx(), &self.state.settings);
         if self.confirm_quit {
             match stream_ui::confirm_quit(ui.ctx()) {
                 Some(true) => self.request_quit(ui.ctx()),
@@ -3686,6 +3694,37 @@ impl eframe::App for ValorShellApp {
             return;
         }
         self.state.flush_settings_on_leave();
+        if ui.ctx().data_mut(|d| d.remove_temp::<bool>(egui::Id::unique("vlc_pick_skin"))) == Some(true)
+            && self.state.settings.skin_id == "vlc" {
+            if let Some(path) = rfd::FileDialog::new().add_filter("Valor skin", &["json"]).pick_file() {
+                use std::io::Read;
+                let error_id = egui::Id::unique("vlc_skin_error");
+                let load = || {
+                    if !path.is_file() { return Err("Select a regular JSON file"); }
+                    let mut bytes = Vec::new();
+                    std::fs::File::open(&path).and_then(|f| f.take(262145).read_to_end(&mut bytes))
+                        .map_err(|error| {
+                            tracing::warn!(cause = ?error.kind(), "Could not read VLC skin");
+                            "Cannot read skin file"
+                        })?;
+                    valor_ui::skins::vlc::tokens::import_colors(&bytes,
+                        path.file_name().and_then(|v| v.to_str()).unwrap_or("Valor skin"))
+                };
+                match load() {
+                    Ok(skin) => {
+                        ui.data_mut(|d| d.remove::<String>(error_id));
+                        self.state.settings.vlc_skin = skin;
+                        self.state.persist_settings();
+                        tracing::info!("Imported VLC skin palette");
+                    }
+                    Err(reason) => {
+                        tracing::warn!(reason, "Rejected VLC skin");
+                        ui.data_mut(|d| d.insert_temp(error_id, reason.to_owned()));
+                    }
+                }
+                ui.ctx().request_repaint();
+            }
+        }
         if ui.ctx().data_mut(|d| d.remove_temp::<bool>(egui::Id::unique("vlc_log_browse"))) == Some(true) {
             let html = self.state.settings.vlc_log.log_format_idx == 1;
             let name = if html { "Valor.html" } else { "Valor.log" };
@@ -3889,7 +3928,7 @@ impl eframe::App for ValorShellApp {
         let dialog_theme = (self.state.settings.skin_id == "vlc").then(|| {
             use valor_ui::skins::vlc::tokens::{VlcPalette,raw};
             let accent = self.state.settings.vlc_player_accent.map(|[r,g,b]| egui::Color32::from_rgb(r,g,b)).unwrap_or(raw::DARK_ACCENT_MAIN);
-            VlcPalette::resolve(&ctx,&self.state.settings.vlc_appearance,accent).tokens
+            VlcPalette::custom(&ctx,&self.state.settings.vlc_appearance,accent,&self.state.settings.vlc_skin).tokens
         });
         ctx.data_mut(|d| d.insert_temp(egui::Id::unique("vlc_dialog_theme"),dialog_theme));
         self.poll_clipboard(&ctx);
@@ -5373,8 +5412,11 @@ impl eframe::App for ValorShellApp {
                 && (self.state.settings.skin_id != "vlc"
                     || self.player_ui.vlc_loaded_token != Some(snapshot.token))
             {
-                let _ = self.player.record_stream(None);
-                self.player_ui.vlc_recording = false;
+                if let Err(error) = self.capture.stop_clip(&self.player) {
+                    tracing::warn!(%error, "Could not finalize recording on source change");
+                } else {
+                    self.player_ui.vlc_recording = false;
+                }
             }
             if self.state.settings.skin_id == "vlc" {
                 use valor_ui::skins::vlc::data::{Preferences,Entry};
@@ -6160,14 +6202,14 @@ impl eframe::App for ValorShellApp {
                 }
                 if action.vlc_record {
                     if self.player_ui.vlc_recording {
-                        result = self.player.record_stream(None);
+                        result = self.capture.stop_clip(&self.player);
                         if result.is_ok() {
                             self.player_ui.vlc_recording = false;
                         }
                     } else {
                         match capture::recording(&self.state.settings.vlc_capture) {
                             Ok(Some(path)) => {
-                                result = self.player.record_stream(Some(&path));
+                                result = self.capture.start_clip(&self.player, path, self.state.settings.vlc_capture.remux_only);
                                 self.player_ui.vlc_recording = result.is_ok();
                             }
                             Ok(None) => {}
@@ -6428,7 +6470,7 @@ impl eframe::App for ValorShellApp {
                 } else if ctx.input(|i| i.key_pressed(egui::Key::F)) {
                     self.choose_folder();
                 } else if ctx.input(|i| i.key_pressed(egui::Key::D)) {
-                    self.file_dialog = Some((FileDialogKind::Disc, String::from("D:\\")));
+                    self.file_dialog = Some((FileDialogKind::Disc, self.state.settings.disc_dialog_path()));
                 } else if ctx.input(|i| i.key_pressed(egui::Key::N)) {
                     self.network.cancel_resume();
                     self.stream_bar = Some(Default::default());
@@ -6897,7 +6939,7 @@ impl ValorShellApp {
             let (title, hint, action_lbl) = match kind {
                 FileDialogKind::Disc => (
                     "Open Disc",
-                    "Drive path or ISO file (e.g. D:\\ or C:\\movie.iso)",
+                    "Local drive path or ISO file",
                     "Play",
                 ),
                 FileDialogKind::CaptureDevice => (
@@ -6980,7 +7022,11 @@ impl ValorShellApp {
                     }
                     ui.add_space(15.);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let valid = !input_val.trim().is_empty();
+                        let valid = if kind == FileDialogKind::Disc {
+                            valor_core::settings::Settings::valid_disc_path(input_val.trim())
+                        } else {
+                            !input_val.trim().is_empty()
+                        };
                         let button = |name: &str, primary: bool| {
                             Button::new(RichText::new(name).size(13.).color(if primary {
                                 palette.text_on_accent
@@ -7004,7 +7050,8 @@ impl ValorShellApp {
                             FileDialogKind::Disc
                                 | FileDialogKind::ConvertSave
                                 | FileDialogKind::Stream
-                        ) && ui.add(button("Browse…", false)).clicked()
+                        ) && (self.state.settings.skin_id != "vlc" || self.state.settings.vlc_window.file_browser_in_open)
+                            && ui.add(button("Browse…", false)).clicked()
                         {
                             if let Some(path) = rfd::FileDialog::new().pick_file() {
                                 input_val = path.to_string_lossy().into_owned();
@@ -7505,7 +7552,7 @@ impl ValorShellApp {
             ShellAction::OpenMultipleFilesPicker => self.open_multiple_files(),
             ShellAction::OpenFolderPicker => self.choose_folder(),
             ShellAction::OpenDiscDialog => {
-                self.file_dialog = Some((FileDialogKind::Disc, String::from("D:\\")));
+                self.file_dialog = Some((FileDialogKind::Disc, self.state.settings.disc_dialog_path()));
             }
             ShellAction::OpenNetworkStreamDialog => {
                 self.network.cancel_resume();
@@ -8246,7 +8293,7 @@ impl ValorShellApp {
                 self.state.quit_at_end_of_playlist = !self.state.quit_at_end_of_playlist
             }
             ShellAction::OpenDiscDialog => {
-                self.file_dialog = Some((FileDialogKind::Disc, String::new()))
+                self.file_dialog = Some((FileDialogKind::Disc, self.state.settings.disc_dialog_path()))
             }
             ShellAction::OpenCaptureDeviceDialog => {
                 self.file_dialog = Some((FileDialogKind::CaptureDevice, String::new()))

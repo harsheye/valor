@@ -722,9 +722,27 @@ impl Default for VlcSubtitleStyle {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VlcSkin {
+    pub enabled: bool,
+    pub file: String,
+    pub accent: Option<[u8; 3]>,
+    pub surface: Option<[u8; 3]>,
+    pub panel: Option<[u8; 3]>,
+    pub sidebar: Option<[u8; 3]>,
+    pub card: Option<[u8; 3]>,
+    pub field: Option<[u8; 3]>,
+    pub primary: Option<[u8; 3]>,
+    pub secondary: Option<[u8; 3]>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VlcWindow {
+    pub file_browser_in_open: bool,
+    pub track_popup: u8,
+    pub popup_half_seconds: u8,
     pub playlist_tree: bool,
     pub show_cover: bool,
     pub opacity: u8,
@@ -744,6 +762,8 @@ pub struct VlcWindow {
 impl Default for VlcWindow {
     fn default() -> Self {
         Self { fit_video: false, remember_geometry: true, geometry: None,
+            track_popup: 0, popup_half_seconds: 8,
+            file_browser_in_open: true,
             opacity: 100, primary_fullscreen: false,
             playlist_tree: false, show_cover: true,
             decorations: cfg!(target_os = "macos"),
@@ -822,6 +842,7 @@ impl PlaybackSource {
 #[serde(default)]
 pub struct VideoLayout {
     pub deinterlace: u8,
+    pub deinterlace_method: u8,
     pub position: u8,
     pub zoom_mode: u8,
     pub pixel_ratio: [u16; 2],
@@ -829,7 +850,7 @@ pub struct VideoLayout {
 
 impl Default for VideoLayout {
     fn default() -> Self {
-        Self { deinterlace: 2, position: 0, zoom_mode: 0, pixel_ratio: [1, 1] }
+        Self { deinterlace: 2, deinterlace_method: 0, position: 0, zoom_mode: 0, pixel_ratio: [1, 1] }
     }
 }
 
@@ -949,6 +970,7 @@ impl FramingDefaults {
 pub struct CaptureSettings {
     pub folder: String,
     pub recording_folder: String,
+    pub remux_only: bool,
     pub prefix: String,
     pub format: u8,
     pub original: bool,
@@ -960,6 +982,7 @@ impl Default for CaptureSettings {
     fn default() -> Self {
         Self {
             folder: String::new(), recording_folder: String::new(),
+            remux_only: true,
             prefix: "Snapshot".into(), format: 0, original: true,
             sequential: true, preview: true,
         }
@@ -984,6 +1007,8 @@ pub struct Settings {
     pub vlc_video_layout: VideoLayout,
     pub vlc_capture: CaptureSettings,
     pub vlc_sub_folders: String,
+    pub vlc_disc_path: String,
+    pub vlc_skin: VlcSkin,
     pub vlc_source: PlaybackSource,
     pub vlc_window: VlcWindow,
     pub vlc_open: MediaOpenSettings,
@@ -1174,6 +1199,8 @@ impl Default for Settings {
             vlc_cast: Default::default(),
             vlc_video_layout: VideoLayout::default(),
             vlc_sub_folders: String::new(),
+            vlc_disc_path: String::new(),
+            vlc_skin: Default::default(),
             vlc_window: VlcWindow::default(),
             vlc_open: Default::default(),
             vlc_collect_stats: true,
@@ -1273,6 +1300,24 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub fn valid_disc_path(value: &str) -> bool {
+        let path = std::path::Path::new(value);
+        value.len() <= 4096 && path.is_absolute() && !value.starts_with("//")
+            && !value.starts_with(r"\\") && !value.contains("://")
+            && !value.chars().any(char::is_control)
+            && !path.components().any(|part| part == std::path::Component::ParentDir)
+    }
+
+    pub fn disc_dialog_path(&self) -> String {
+        if self.skin_id == "vlc" && Self::valid_disc_path(&self.vlc_disc_path) {
+            self.vlc_disc_path.clone()
+        } else if cfg!(windows) {
+            String::from("D:\\")
+        } else {
+            String::new()
+        }
+    }
+
     pub fn discover_cast(&self) -> bool {
         self.skin_id != "vlc" || self.vlc_cast.discover
     }

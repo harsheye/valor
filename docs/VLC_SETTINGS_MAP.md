@@ -4,7 +4,7 @@ This inventory covers the 182 added rows rendered through `setting_row_spec`. Ex
 
 The [search index](../crates/valor-ui/src/skins/vlc/catalog.rs) links each added label to a global category and, where rendered, a player page. The VLC column lists related options inspected in [VideoLAN’s core configuration](https://github.com/videolan/vlc/blob/master/src/libvlc-module.c) and [image adjustment filter](https://github.com/videolan/vlc/blob/master/modules/video_filter/adjust.c). These are reference points. Units and available modes differ in libmpv. A dash means no verified upstream match. For example, time-shift granularity controls chunk size and cannot directly limit total storage.
 
-**135 rows have bindings in this change.** Pending means no playback or persistence binding established here for this row, even if a similar function exists elsewhere. File indicates the player modal only. Global indicates defaults. Short skip is shared. No raw VLC command line, remote service, plugin or credential is enabled by this mapping.
+**143 rows have bindings in this change.** Pending means no playback or persistence binding established here for this row, even if a similar function exists elsewhere. File indicates the player modal only. Global indicates defaults. Short skip is shared. No raw VLC command line, remote service, plugin or credential is enabled by this mapping.
 
 ## How changes reach playback
 
@@ -37,20 +37,20 @@ The [search index](../crates/valor-ui/src/skins/vlc/catalog.rs) links each added
 
 | Control | Related VLC option | Valor binding |
 | --- | --- | --- |
-| Use a custom skin | — | Pending |
-| Skin file | — | Pending |
+| Use a custom skin | — | Toggle imported palette overrides for VLC Home and player without changing the layout. |
+| Skin file | — | Import supported opaque colors from a Valor JSON skin up to 256 KiB. Saves colors locally. Archive and icon imports are unsupported here. |
 | Auto-hide the controls | — | Global and file · fullscreen only, always or never |
 | Hide after | — | Global and file · 0–10 seconds |
 | Show a system tray icon | — | Valor tray independent of sharing |
 | Start minimized to the tray | — | Hide on first frame only with working tray and no active media |
-| Show a popup when the track changes | — | Pending |
-| Popup duration | — | Pending |
+| Show a popup when the track changes | — | Non-activating desktop notification on music and video transitions. Minimized, always or never. |
+| Popup duration | — | Half-second steps up to ten seconds. Zero suppresses notifications. |
 | Show the playlist as a tree | `playlist-tree` | Player queue · collapsible local folders, up to four levels. Drag and playback use the original queue indices. |
 | Window opacity | — | macOS · apply 10–100% to the main window. PiP uses full opacity. |
 | Pause video when window is minimized | — | Pause on minimize transition outside PiP |
 | Bring VLC to the front when playback starts | — | Focus once per token, respecting minimized windows |
 | Show cover art in the window when playing audio | — | Show or hide the current cover in the music transport and Now Playing card. |
-| Show the file browser inside the open dialog | — | Pending |
+| Show the file browser inside the open dialog | — | Controls the Browse button in Disc, Convert and Stream dialogs. |
 | Allow the app icon to change | — | Pending |
 | Fullscreen controls opacity | — | Fullscreen toolbar alpha, 10–100% |
 | Fullscreen controls sensitivity | — | Motion threshold and top-edge distance |
@@ -87,7 +87,7 @@ The [search index](../crates/valor-ui/src/skins/vlc/catalog.rs) links each added
 | Control | Related VLC option | Valor binding |
 | --- | --- | --- |
 | Seek precisely | `input-fast-seek` | Global and file · invert fast seek, preserve bounded stream seeks |
-| Default optical drive | `dvd` | Pending |
+| Default optical drive | `dvd` | Prefills Open Disc with an absolute local drive or image path from either settings panel. |
 | Repair damaged AVI files | — | Pending |
 | Load matching .mkv files from the same folder | — | Local MKV linked segments via ordered chapters. Disabled for ZIP and network inputs. |
 | Time-shift buffer folder | `input-timeshift-path` | Pending |
@@ -103,7 +103,7 @@ The [search index](../crates/valor-ui/src/skins/vlc/catalog.rs) links each added
 | Saturation | `saturation` | Global and file · vibrance |
 | Gamma | `gamma` | Shared picture shadows control via libmpv gamma |
 | Deinterlacing | `deinterlace` | Automatic, on or off with per-file restore |
-| Method | `deinterlace-mode` | Pending |
+| Method | `deinterlace-mode` | Automatic, YADIF or BWDIF. Automatic deinterlacing filters flagged frames only. On filters every frame. Off removes the filter. |
 | Aspect ratio | `aspect-ratio` | File · viewing_options_command |
 | Crop | `crop` | File · SetCrop |
 | Scale video to the window | `autoscale` | Toggle unscaled playback |
@@ -221,7 +221,7 @@ The [search index](../crates/valor-ui/src/skins/vlc/catalog.rs) links each added
 | Control | Related VLC option | Valor binding |
 | --- | --- | --- |
 | Save recordings to | `input-record-path` | Initial folder for the recording save dialog |
-| Record without re-encoding when possible | `input-record-native` | Pending |
+| Record without re-encoding when possible | `input-record-native` | Direct capture by default. When disabled, stopping converts a new MKV to H.264/AAC with FFmpeg. Keep Valor open during conversion. Failure retains the original. |
 | Play locally while streaming | `sout-display` | When off, pause matching local video once the cast receiver starts playing. |
 | Include audio | `sout-audio` | Cast stream selection. Omitting audio requires HLS and disables the direct file route. |
 | Include video | `sout-video` | Cast audio alone via HLS without video or subtitles. At least one track type is required. |

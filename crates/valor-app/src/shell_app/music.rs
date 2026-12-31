@@ -656,6 +656,10 @@ impl Music {
             }
         }
     }
+    pub(super) fn notification_track(&self) -> Option<(usize, &str, &str)> {
+        let song = self.queue.get(self.index)?;
+        (self.loaded && self.playing()).then_some((self.index, &song.key, &song.label))
+    }
     pub(super) fn playing(&self) -> bool {
         !self.queue.is_empty() && !self.paused && !self.interrupted && self.error.is_empty()
     }

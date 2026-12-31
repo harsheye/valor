@@ -3339,6 +3339,8 @@ fn player_options(ui: &mut Ui, tk: &crate::skins::vlc::tokens::VlcThemeTokens, c
     local.video.seed_layout(s.vlc_video_layout);
     local.video.seed_ratios(&s.vlc_framing, &s.vlc_framing.aspect, &s.vlc_framing.crop);
     local.subtitles.seed_folders(&s.vlc_sub_folders);
+    local.playback.seed_disc(&s.vlc_disc_path);
+    local.interface.skin.clone_from(&s.vlc_skin);
     local.interface.seed_window(s.vlc_window);
     local.library.open = s.vlc_open;
     local.recording.seed_cast(s.vlc_cast);
@@ -3368,6 +3370,8 @@ fn player_options(ui: &mut Ui, tk: &crate::skins::vlc::tokens::VlcThemeTokens, c
     local.video.save_layout(&mut s.vlc_video_layout);
     if category == "picture" { local.video.save_ratios(&mut s.vlc_framing, true); }
     local.subtitles.save_folders(&mut s.vlc_sub_folders);
+    local.playback.save_disc(&mut s.vlc_disc_path);
+    s.vlc_skin.enabled = local.interface.skin.enabled;
     if category == "general" { local.interface.save_window(&mut s.vlc_window); }
     if local.controls.reset_shortcuts { s.vlc_shortcuts.clear(); }
     s.vlc_precise_seek = local.playback.seek_precisely;
