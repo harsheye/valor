@@ -485,7 +485,7 @@ impl Default for InterfaceState {
             bring_to_front_idx: 0,
             show_cover_art: true,
             file_browser_in_open: true,
-            allow_app_icon_change: true,
+            allow_app_icon_change: false,
             fs_controls_opacity: 100.0, // matches settings-interface-2.txt fill 315/316
             fs_controls_sensitivity: 1.0, // matches settings-interface-2.txt fill 158/316 (Medium)
         }
@@ -495,6 +495,7 @@ impl Default for InterfaceState {
 impl InterfaceState {
     pub(crate) fn seed_window(&mut self, w: valor_core::settings::VlcWindow) {
         self.show_tray_icon = w.tray;
+        self.allow_app_icon_change = w.allow_app_icon_change;
         self.file_browser_in_open = w.file_browser_in_open;
         self.track_popup_idx = w.track_popup.min(2).into();
         self.popup_duration_secs = f64::from(w.popup_half_seconds.min(20)) / 2.;
@@ -511,6 +512,7 @@ impl InterfaceState {
     pub(crate) fn save_window(&self, w: &mut valor_core::settings::VlcWindow) {
         let enable_start = self.start_minimized_tray && !w.start_in_tray;
         w.tray = self.show_tray_icon || enable_start;
+        w.allow_app_icon_change = self.allow_app_icon_change;
         w.file_browser_in_open = self.file_browser_in_open;
         w.track_popup = self.track_popup_idx.min(2) as u8;
         w.popup_half_seconds = (self.popup_duration_secs * 2.).round().clamp(0., 20.) as u8;
@@ -531,6 +533,7 @@ fn vlc_window_controls_restore_and_keep_tray_reachable() {
     let mut editor = InterfaceState::default();
     editor.seed_window(w);
     editor.start_minimized_tray = true;
+    editor.allow_app_icon_change = true;
     editor.track_popup_idx = 1;
     editor.popup_duration_secs = 3.5;
     editor.fs_controls_opacity = 55.;
@@ -545,6 +548,7 @@ fn vlc_window_controls_restore_and_keep_tray_reachable() {
     editor.seed_window(w);
     assert_eq!((editor.track_popup_idx, editor.popup_duration_secs), (1, 3.5));
     assert!(editor.show_tray_icon && editor.pause_when_minimized);
+    assert!(editor.allow_app_icon_change);
     assert_eq!(editor.window_opacity, 67.);
     assert!(w.playlist_tree && !w.show_cover);
     assert_eq!(editor.fs_controls_opacity, 55.);
@@ -629,8 +633,10 @@ pub fn render_interface_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut Inter
         setting_row_spec(ui, tk, 32.0, "Show the file browser inside the open dialog", None, |ui| {
             changed |= toggle(ui, tk, &mut st.file_browser_in_open).clicked();
         });
-        setting_row_spec(ui, tk, 32.0, "Allow the app icon to change", None, |ui| {
-            changed |= toggle(ui, tk, &mut st.allow_app_icon_change).clicked();
+        setting_row_spec(ui, tk, 32.0, "Allow the app icon to change", Some("Show play and pause badges on the macOS Dock icon."), |ui| {
+            ui.add_enabled_ui(cfg!(target_os = "macos"), |ui| {
+                changed |= toggle(ui, tk, &mut st.allow_app_icon_change).clicked();
+            });
         });
         setting_row_spec(ui, tk, 47.0, "Fullscreen controls opacity", None, |ui| {
             changed |= slider_with_ticks_and_labels(ui, tk, Id::unique("if_fs_op"), 310.0, &mut st.fs_controls_opacity, 10.0..=100.0, 10, &["10%", "100%"]);

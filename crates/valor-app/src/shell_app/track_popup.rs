@@ -6,8 +6,42 @@ use valor_ui::skins::vlc::tokens::{raw, VlcPalette, VlcTokens};
 
 #[derive(Default)]
 pub(super) struct TrackPopup {
+    #[cfg(target_os = "macos")]
+    badge: u8,
     last: Option<egui::Id>,
     active: Option<(Instant, String)>,
+}
+
+#[cfg(target_os = "macos")]
+fn playback_badge(settings: &Settings, state: PlaybackState, music_playing: bool, music_paused: bool) -> u8 {
+    if settings.skin_id != "vlc" || !settings.vlc_window.allow_app_icon_change {
+        return 0;
+    }
+    match state {
+        PlaybackState::Playing => 1,
+        PlaybackState::Paused => 2,
+        _ if music_playing => 1,
+        _ if music_paused => 2,
+        _ => 0,
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn vlc_dock_badge_tracks_playback_and_clears() {
+    use PlaybackState::*;
+    let mut settings = Settings::default();
+    settings.skin_id = "vlc".into();
+    assert_eq!(playback_badge(&settings, Playing, false, false), 0);
+    settings.vlc_window.allow_app_icon_change = true;
+    assert_eq!(playback_badge(&settings, Playing, false, false), 1);
+    assert_eq!(playback_badge(&settings, Paused, false, false), 2);
+    assert_eq!(playback_badge(&settings, Idle, true, false), 1);
+    assert_eq!(playback_badge(&settings, Idle, false, true), 2);
+    assert_eq!(playback_badge(&settings, Idle, false, false), 0);
+    assert_eq!(playback_badge(&settings, Error, false, false), 0);
+    settings.skin_id = "default".into();
+    assert_eq!(playback_badge(&settings, Playing, false, false), 0);
 }
 
 impl TrackPopup {
@@ -35,6 +69,17 @@ impl TrackPopup {
 
     pub(super) fn update(&mut self, ctx: &egui::Context, settings: &Settings,
                          player: &PlayerSnapshot, music: &Music) {
+        #[cfg(target_os = "macos")]
+        {
+            let badge = playback_badge(settings, player.state, music.playing(), music.paused_for_badge());
+            if self.badge != badge {
+                extern "C" { fn valor_playback_badge(state: u8); }
+                // SAFETY: eframe calls this update on AppKit's main thread.
+                unsafe { valor_playback_badge(badge) };
+                self.badge = badge;
+                tracing::debug!(badge, "Updated Dock playback badge");
+            }
+        }
         let hidden = ctx.input(|i| i.viewport().minimized == Some(true)
             || i.viewport().visible() == Some(false));
         let track = if player.state == PlaybackState::Playing {

@@ -4,7 +4,7 @@ This inventory covers the 182 added rows rendered through `setting_row_spec`. Ex
 
 The [search index](../crates/valor-ui/src/skins/vlc/catalog.rs) links each added label to a global category and, where rendered, a player page. The VLC column lists related options inspected in [VideoLAN’s core configuration](https://github.com/videolan/vlc/blob/master/src/libvlc-module.c) and [image adjustment filter](https://github.com/videolan/vlc/blob/master/modules/video_filter/adjust.c). These are reference points. Units and available modes differ in libmpv. A dash means no verified upstream match. For example, time-shift granularity controls chunk size and cannot directly limit total storage.
 
-**163 rows have bindings in this change.** Pending means no playback or persistence binding established here for this row, even if a similar function exists elsewhere. File indicates the player modal only. Global indicates defaults. Short skip is shared. The HTTPS remote is off by default.
+**164 rows have bindings in this change.** Pending means no playback or persistence binding established here for this row, even if a similar function exists elsewhere. File indicates the player modal only. Global indicates defaults. Short skip is shared. The HTTPS remote is off by default.
 
 ## How changes reach playback
 
@@ -51,7 +51,7 @@ The [search index](../crates/valor-ui/src/skins/vlc/catalog.rs) links each added
 | Bring VLC to the front when playback starts | — | Focus once per token, respecting minimized windows |
 | Show cover art in the window when playing audio | — | Show or hide the current cover in the music transport and Now Playing card. |
 | Show the file browser inside the open dialog | — | Controls the Browse button in Disc, Convert and Stream dialogs. |
-| Allow the app icon to change | — | Pending |
+| Allow the app icon to change | — | Global, opt-in play and pause badges on the macOS Dock icon for VLC video and music playback |
 | Fullscreen controls opacity | — | Fullscreen toolbar alpha, 10–100% |
 | Fullscreen controls sensitivity | — | Motion threshold and top-edge distance |
 

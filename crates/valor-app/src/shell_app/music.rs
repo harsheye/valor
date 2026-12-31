@@ -679,6 +679,10 @@ impl Music {
     pub(super) fn playing(&self) -> bool {
         !self.queue.is_empty() && !self.paused && !self.interrupted && self.error.is_empty()
     }
+    #[cfg(target_os = "macos")]
+    pub(super) fn paused_for_badge(&self) -> bool {
+        self.has_queue() && self.loaded && self.paused && self.error.is_empty()
+    }
     pub(super) fn stop(&mut self) {
         self.visualizer.reset();
         self.last_sample = None;

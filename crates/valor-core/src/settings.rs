@@ -751,6 +751,7 @@ pub struct VlcSkin {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VlcWindow {
+    pub allow_app_icon_change: bool,
     pub media_role: u8,
     pub visualizer: u8,
     pub visualization_size: u8,
@@ -776,6 +777,7 @@ pub struct VlcWindow {
 impl Default for VlcWindow {
     fn default() -> Self {
         Self { fit_video: false, remember_geometry: true, geometry: None,
+            allow_app_icon_change: false,
             track_popup: 0, popup_half_seconds: 8,
             visualizer: 0, visualization_size: 0,
             media_role: 0,
@@ -791,6 +793,8 @@ impl Default for VlcWindow {
 #[test]
 fn window_geometry_preferences_roundtrip() {
     let mut prefs: VlcWindow = toml::from_str("tray = true").unwrap();
+    assert!(!prefs.allow_app_icon_change);
+    prefs.allow_app_icon_change = true;
     assert!(prefs.remember_geometry && prefs.tray && !prefs.fit_video);
     assert_eq!(prefs.geometry, None);
     prefs.geometry = Some([55, 80, 1024, 720]);

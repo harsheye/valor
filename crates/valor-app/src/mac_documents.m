@@ -1,5 +1,9 @@
 #import <AppKit/AppKit.h>
 
+void valor_playback_badge(unsigned char state) {
+    NSApp.dockTile.badgeLabel = state == 1 ? @"▶" : (state == 2 ? @"Ⅱ" : nil);
+}
+
 // Deliver one Finder selection as a single queue, including on cold launch.
 typedef void (*WindowRestored)(void);
 typedef void (*OpenDocuments)(const char *const *, size_t);
