@@ -1,4 +1,5 @@
 pub mod cinema;
+pub mod tissuepaper;
 pub mod vlc;
 
 use crate::player_controller::PlayerController;
@@ -71,6 +72,15 @@ fn registry() -> &'static RwLock<BTreeMap<&'static str, SkinEntry>> {
                 id: vlc_skin.id(),
                 name: vlc_skin.name(),
                 skin: vlc_skin,
+            },
+        );
+        let tissuepaper_skin: Arc<dyn PlayerSkin> = Arc::new(tissuepaper::TissuepaperSkin);
+        map.insert(
+            tissuepaper_skin.id(),
+            SkinEntry {
+                id: tissuepaper_skin.id(),
+                name: tissuepaper_skin.name(),
+                skin: tissuepaper_skin,
             },
         );
         RwLock::new(map)
