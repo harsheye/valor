@@ -160,7 +160,7 @@ impl MediaLayout {
             _ => (190., 400.),
         };
         let columns = (((width + gap) / (min + gap)).floor() as usize).max(1);
-        let card = ((width + gap) / columns as f32 - gap).clamp(1., max);
+        let card = crate::ui_kit::tile_width(width, columns, gap).min(max);
         (columns, card, gap)
     }
 }

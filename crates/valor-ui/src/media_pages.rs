@@ -884,13 +884,12 @@ pub(crate) fn render_unified_media_card(
                 crate::ui_kit::tile_progress(ui.painter(), thumb_rect, style.tile_radius, p, if netflix { NETFLIX_RED } else { tokens.accent });
             }
         }
-        ui.painter().rect_stroke(
+        crate::ui_kit::tile_stroke(
+            ui.painter(),
             thumb_rect,
-            tile_radius,
-            Stroke::new(
-                style.border_width,
-                if response.hovered() || response.has_focus() { focus } else { tokens.divider },
-            ),
+            style.tile_radius,
+            style.border_width,
+            if response.hovered() || response.has_focus() { focus } else { tokens.divider },
             StrokeKind::Inside,
         );
         if response.hovered() {

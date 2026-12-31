@@ -524,7 +524,7 @@ pub(super) fn page(
         }
         let gap = metrics().square_gap;
         let n = column_count(w, pad, 6, gap);
-        let side = ((w - 2. * pad + gap) / n as f32 - gap).max(1.);
+        let side = crate::ui_kit::tile_width(w - 2. * pad, n, gap);
         for audio in [true, false] {
             let len = if audio {
                 s.music_search.len()
@@ -774,7 +774,7 @@ fn grid(
     let style = metrics();
     let gap = style.tile_gap;
     let cols = column_count(w, pad, max_cols, gap);
-    let width = ((w - 2. * pad + gap) / cols as f32 - gap).max(1.);
+    let width = crate::ui_kit::tile_width(w - 2. * pad, cols, gap);
     let height = width * 9. / 16.;
     for chunk in cards.chunks(cols) {
         let (row, _) = ui.allocate_exact_size(
@@ -811,17 +811,26 @@ fn grid(
             } else {
                 card.art(ui, s, cache)
             };
-            if let Some(tex) = art.as_ref() {
-                crate::design_tokens::paint_cover_image(ui, tex, r, CornerRadius::same(style.artwork_radius));
-            } else {
-                let tk = shell_palette(ui, s).tokens;
-                ui.painter().rect_filled(r, style.tile_radius, tk.bg_a4);
-                draw_svg_icon(ui.painter(), r.center(), 32., tk.fg_a3, "play");
-            }
+            let tk = shell_palette(ui, s).tokens;
+            crate::ui_kit::tile_artwork(
+                ui,
+                r,
+                art.as_ref(),
+                tk.bg_a4,
+                style.tile_radius,
+                style.artwork_radius,
+                |ui, rect| draw_svg_icon(ui.painter(), rect.center(), 32., tk.fg_a3, "play"),
+            );
             if !videos && (resp.hovered() || resp.has_focus()) {
                 let accent = style.focus_color.unwrap_or_else(|| shell_palette(ui, s).accent);
-                ui.painter()
-                    .rect_stroke(r, style.tile_radius, Stroke::new(style.border_width, accent), StrokeKind::Outside);
+                crate::ui_kit::tile_stroke(
+                    ui.painter(),
+                    r,
+                    style.tile_radius,
+                    style.border_width,
+                    accent,
+                    StrokeKind::Outside,
+                );
             }
             if resp.clicked() {
                 crate::motion::origin(ui.ctx(), r, art.as_ref());

@@ -959,6 +959,55 @@ pub fn tile_progress(p: &egui::Painter, rect: egui::Rect, radius: u8, progress: 
     painter.with_clip_rect(filled).rect_filled(rect, radius, color);
 }
 
+/// Shared width calculation for tile rows and shelves with horizontal spacing.
+pub fn tile_width(row_width: f32, cols: usize, gap: f32) -> f32 {
+    let cols = cols.max(1) as f32;
+    ((row_width + gap) / cols - gap).max(1.)
+}
+
+/// Shared tile border / focus highlight painter driven by `global.json` metrics.
+pub fn tile_stroke(
+    painter: &egui::Painter,
+    rect: Rect,
+    radius: u8,
+    width: f32,
+    color: Color32,
+    kind: StrokeKind,
+) {
+    painter.rect_stroke(rect, CornerRadius::same(radius), Stroke::new(width, color), kind);
+}
+
+/// Shared tile artwork painter with cover scaling and caller-provided placeholder.
+pub fn tile_artwork(
+    ui: &mut Ui,
+    rect: Rect,
+    texture: Option<&egui::TextureHandle>,
+    fill_color: Color32,
+    fill_radius: u8,
+    art_radius: u8,
+    placeholder: impl FnOnce(&mut Ui, Rect),
+) {
+    if let Some(tex) = texture {
+        crate::design_tokens::paint_cover_image(ui, tex, rect, CornerRadius::same(art_radius));
+    } else {
+        ui.painter().rect_filled(rect, fill_radius, fill_color);
+        placeholder(ui, rect);
+    }
+}
+
+#[cfg(test)]
+mod tile_tests {
+    use super::tile_width;
+
+    #[test]
+    fn tile_width_splits_row_evenly_and_clamps_narrow_rows() {
+        assert!((tile_width(400., 4, 16.) - 88.).abs() < 0.001);
+        assert!((tile_width(240., 1, 12.) - 240.).abs() < 0.001);
+        assert!((tile_width(240., 0, 12.) - 240.).abs() < 0.001);
+        assert_eq!(tile_width(10., 6, 16.), 1.);
+    }
+}
+
 pub fn dialog_surface(ctx: &egui::Context, rect: egui::Rect, radius: f32) -> egui::Shape {
     let (base, glow) = page_colors(ctx);
     let mut mesh = egui::Mesh::default();
