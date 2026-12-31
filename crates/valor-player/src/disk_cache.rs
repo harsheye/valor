@@ -616,17 +616,66 @@ impl Store {
         if self.memory_only { requested.min((RAM_SLOTS as u64 / 2) * BLOCK) } else { requested }
     }
 
+    fn back_budget(&self) -> usize {
+        if self.limits.slots <= 1 {
+            return 0;
+        }
+        let ahead = (self.limits.ahead / BLOCK).clamp(1, self.limits.slots as u64 - 1) as usize;
+        self.limits.slots.saturating_sub(ahead)
+    }
+
+    /// Actively evict blocks strictly behind `target` once the backward cache
+    /// exceeds the configured `(100 - disk_forward_pct)%` budget, without
+    /// waiting for total disk usage to hit `limits.slots`.
+    fn trim_back(
+        &mut self,
+        target: u64,
+        keep: u64,
+        is_owned: &impl Fn(u64) -> bool,
+    ) -> io::Result<()> {
+        if self.hold.active() {
+            return Ok(());
+        }
+        let reserve = usize::from(keep < target && !self.sizes.contains_key(&keep));
+        let budget = self.back_budget().saturating_sub(reserve);
+        let pin_startup = self.limits.slots >= 8;
+        let mut back: Vec<u64> = self
+            .sizes
+            .keys()
+            .copied()
+            .filter(|&k| k < target && (!pin_startup || !self.startup_page(k)))
+            .collect();
+        if back.len() <= budget {
+            return Ok(());
+        }
+        // `self.sizes` is a BTreeMap, so `back` is sorted ascending (furthest first).
+        let mut excess = back.len() - budget;
+        for victim in back.drain(..) {
+            if excess == 0 {
+                break;
+            }
+            if victim == keep || Some(victim) == self.playback_block || is_owned(victim) {
+                continue;
+            }
+            self.remove_block(victim)?;
+            excess -= 1;
+        }
+        Ok(())
+    }
+
     fn append_checked(&mut self, pos: u64, bytes: &[u8], anchor: Option<u64>,
                       is_owned: impl Fn(u64) -> bool) -> io::Result<()> {
         let i = pos / BLOCK;
         if !self.sizes.contains_key(&i) {
+            let target = anchor.unwrap_or(i);
+            // Enforce the back-cache cap even while total slots are still free.
+            let _ = self.trim_back(target, i, &is_owned);
             // A finite landing window prevents a paused seek growing forever.
             let extra = if self.hold.active() { (64 << 20) / BLOCK as usize } else { 0 };
             while self.sizes.len() + self.older.len() >= self.limits.slots + extra {
                 if let Some(path) = self.older.pop() {
                     fs::remove_file(path)?;
                 } else {
-                    let target = anchor.unwrap_or(i);
                     let pin_startup = self.limits.slots >= 8 && self.sizes.len() > 2;
                     let victim = *self
                         .sizes
@@ -2637,6 +2686,10 @@ impl RangePool {
             if store.heartbeat.elapsed() > Duration::from_secs(10) {
                 store.touch();
             }
+            if !resuming {
+                let cursor_block = playhead / BLOCK;
+                let _ = store.trim_back(cursor_block, cursor_block, &|k| owners.contains_key(&k));
+            }
             let ahead = if resuming && !store.sizes.is_empty() {
                 limits.ahead.min(SEGMENT)
             } else {
@@ -4250,6 +4303,49 @@ mod tests {
         let mut id = [0; 8];
         getrandom::fill(&mut id).unwrap();
         std::env::temp_dir().join(format!("valor-disk-check-{}", u64::from_le_bytes(id)))
+    }
+
+    #[test]
+    fn active_back_eviction_enforces_forward_split_before_cache_full() {
+        let dir = test_dir();
+        let cfg = NetworkCache {
+            disk_mb: 64,
+            disk_forward_pct: 80,
+            retention_minutes: 0,
+            ..Default::default()
+        };
+        let lim = Limits::from(cfg);
+        let back_budget = {
+            let ahead = (lim.ahead / BLOCK).clamp(1, lim.slots as u64 - 1) as usize;
+            lim.slots.saturating_sub(ahead)
+        };
+        let mut store = Store::open_media(dir.clone(), "backevict-".into(), lim, 400 * BLOCK).unwrap();
+        let block = vec![7u8; BLOCK as usize];
+        // Write startup header (0..4) plus more blocks behind playhead than the 20% back budget,
+        // while staying far below total `lim.slots`.
+        let extra_back = 10usize;
+        let total_written = 4 + back_budget + extra_back;
+        assert!(total_written < lim.slots);
+        let target = total_written as u64;
+        for b in 0..total_written {
+            store.append_near(b as u64 * BLOCK, &block, Some(target), |_| false).unwrap();
+        }
+        // Startup header blocks stay pinned.
+        for b in 0..4u64 {
+            assert!(store.sizes.contains_key(&b), "startup block {b} should stay pinned");
+        }
+        // Furthest non-startup blocks behind `target` must have been evicted down to `back_budget`.
+        let remaining_back = store
+            .sizes
+            .keys()
+            .filter(|&&k| k < target && !store.startup_page(k))
+            .count();
+        assert_eq!(remaining_back, back_budget);
+        for b in 4..(4 + extra_back as u64) {
+            assert!(!store.sizes.contains_key(&b), "old back block {b} should have been evicted");
+        }
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
