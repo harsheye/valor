@@ -861,6 +861,13 @@ impl SkipTransitionState {
         let elapsed = now.saturating_duration_since(self.started);
         elapsed >= std::time::Duration::from_millis(if seeking { 1000 } else { 80 })
     }
+
+    pub fn suppresses_spinner(&self, snapshot: &PlayerSnapshot) -> bool {
+        let target = self.target_secs;
+        snapshot.playable_landing(target)
+            || snapshot.ram_ranges.iter().any(|&(a, b)| a <= target && b >= target)
+            || snapshot.disk_ranges.iter().any(|&(a, b)| a <= target && b >= target)
+    }
 }
 
 pub fn poll_skip_transition(state: &mut PlayerUiState, seeking: bool) {

@@ -530,7 +530,12 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
 
     draw_cinema_volume_osd(ui, win_rect, &tk, &mut state, prefers_reduced);
 
-    if (controller.buffering || seeking) && controller.error().is_none() {
+    let cached_skip = controller
+        .ui_state()
+        .skip_transition
+        .as_ref()
+        .is_some_and(|tr| tr.suppresses_spinner(controller.snapshot()));
+    if (controller.buffering || seeking) && !cached_skip && controller.error().is_none() {
         crate::spinner::buffering_loader(ui, win_rect, tk.accent, prefers_reduced, controller.snapshot());
     }
 
@@ -1698,6 +1703,42 @@ mod tests {
             let visible = out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
                 if t.galley.text() == "37%" && (t.pos + t.galley.size() * 0.5).distance(screen.center()) < 2.));
             assert_eq!(visible, label);
+        }
+    }
+
+    #[test]
+    fn cinema_suppresses_buffering_spinner_for_cached_skip() {
+        let ctx = egui::Context::default();
+        crate::cnx_theme::install_cnx_fonts(&ctx);
+        let tokens = ShellTokens::from_skin_id("netflix");
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 720.));
+        for (ram, disk, expect_ring) in [
+            (vec![], vec![], true),
+            (vec![(80., 120.)], vec![], false),
+            (vec![], vec![(80., 120.)], false),
+        ] {
+            let mut snap = sample_snapshot("https://example.invalid/movie.mp4");
+            snap.state = PlaybackState::Buffering;
+            snap.seek_in_progress = true;
+            snap.ram_ranges = ram;
+            snap.disk_ranges = disk;
+            let mut player = PlayerUiState::default();
+            player.skip_transition = Some(crate::player_ui::SkipTransitionState::new(100.));
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    let mut send = |_| {};
+                    let mut ctrl = PlayerController::new(&snap, &tokens, None, &mut player, None, &mut send);
+                    render_cinema(ui, &mut ctrl);
+                },
+            );
+            out.textures_delta.clear();
+            let ring = out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Mesh(m)
+                if m.calc_bounds().center().distance(screen.center()) < 2. && m.calc_bounds().width() > 80.));
+            assert_eq!(ring, expect_ring);
         }
     }
 
