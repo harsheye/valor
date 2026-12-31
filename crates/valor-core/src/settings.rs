@@ -934,6 +934,7 @@ impl VideoLayout {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PlaybackDefaults {
+    pub pause_other_audio: bool,
     pub resume_mode: u8,
     pub quality: u8,
     pub audio: Option<i16>,

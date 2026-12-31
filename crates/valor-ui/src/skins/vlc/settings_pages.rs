@@ -875,7 +875,7 @@ impl Default for PlaybackState {
             continue_idx: 0,
             autoplay_on_open: true,
             default_speed: 1.0,
-            pause_other_audio: true,
+            pause_other_audio: false,
             video_quality_idx: 0,
             menu_lang_idx: 0,
             default_audio_track: "1".into(),
@@ -2151,8 +2151,13 @@ pub(crate) fn startup(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut PlaybackState) 
     setting_row_spec(ui, tk, 47.0, "Default playback speed", None, |ui| {
         slider_with_ticks_and_labels(ui, tk, Id::unique("pb_spd"), 310.0, &mut st.default_speed, 0.25..=2.0, 7, &["0.25", "0.5", "0.75", "1", "1.25", "1.5", "1.75", "2"]);
     });
-    setting_row_spec(ui, tk, 32.0, "Pause when another app uses audio", Some("Automatically pause when system audio focus shifts."), |ui| {
-        toggle(ui, tk, &mut st.pause_other_audio).clicked();
+    let hint = if cfg!(target_os = "macos") {
+        "Pause when another app starts audio output. Resume manually. Requires Core Audio process support."
+    } else { "Available on macOS with Core Audio process support." };
+    setting_row_spec(ui, tk, 32.0, "Pause when another app uses audio", Some(hint), |ui| {
+        ui.add_enabled_ui(cfg!(target_os = "macos"), |ui| {
+            toggle(ui, tk, &mut st.pause_other_audio);
+        });
     });
 
 }

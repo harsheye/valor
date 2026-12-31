@@ -19,6 +19,8 @@ mod updates;
 mod episode_mapping;
 mod music;
 mod track_popup;
+#[cfg(target_os = "macos")]
+mod audio_focus;
 
 /// Used by the native screenshot example without opening the user's database.
 #[cfg(debug_assertions)]
@@ -251,6 +253,8 @@ pub struct ValorShellApp {
     capture: capture::Capture,
     tray_retry_at: Option<std::time::Instant>,
     window_minimized: bool,
+    #[cfg(target_os = "macos")]
+    audio_focus: audio_focus::Monitor,
     focused_playback: Option<u64>,
     fitted_video: Option<u64>,
     decorations: bool,
@@ -1120,6 +1124,8 @@ impl ValorShellApp {
             capture: capture::Capture::default(),
             tray_retry_at: None,
             window_minimized: false,
+            #[cfg(target_os = "macos")]
+            audio_focus: Default::default(),
             focused_playback: None,
             fitted_video: None,
             decorations: cfg!(target_os = "macos"),
@@ -3654,6 +3660,8 @@ impl eframe::App for ValorShellApp {
         #[cfg(target_os = "macos")]
         mac_window::opacity(_frame, &self.state.settings, self.is_pip);
         self.handle_window_events(ctx);
+        #[cfg(target_os = "macos")]
+        self.check_other_audio(ctx);
         self.music.set_mixer_role((self.state.settings.skin_id == "vlc")
             .then_some(self.state.settings.vlc_window.media_role));
         self.poll_folder_open();

@@ -1184,7 +1184,7 @@ impl Music {
             .collect()
     }
 
-    fn toggle(&mut self) {
+    pub(super) fn toggle(&mut self) {
         if self.paused
             && self
                 .mpv

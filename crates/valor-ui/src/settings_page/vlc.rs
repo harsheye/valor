@@ -816,7 +816,9 @@ fn render_playback_tab(
         let initial = settings.playback_speed.clamp(0.25, 2.);
         all.playback.default_speed = initial;
         all.playback.continue_idx = settings.vlc_defaults.resume_mode.min(2).into();
+        all.playback.pause_other_audio = settings.vlc_defaults.pause_other_audio;
         crate::skins::vlc::settings_pages::startup(ui, tk, &mut all.playback);
+        settings.vlc_defaults.pause_other_audio = all.playback.pause_other_audio;
         settings.vlc_defaults.resume_mode = all.playback.continue_idx.min(2) as u8;
         if initial != all.playback.default_speed {
             settings.playback_speed = all.playback.default_speed.clamp(0.25, 2.);
