@@ -995,9 +995,58 @@ pub fn tile_artwork(
     }
 }
 
+/// Shared section/shelf heading with single-line ellipsis truncation.
+pub fn shelf_heading(
+    ui: &mut Ui,
+    width: f32,
+    pad: f32,
+    height: f32,
+    title: &str,
+    font_size: f32,
+    color: Color32,
+) {
+    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let galley = layout_single_line_ellipsis(
+        ui.ctx(),
+        title,
+        font_outfit_semibold(font_size),
+        color,
+        (width - pad * 2.).max(1.),
+    );
+    let pos = pos2(rect.left() + pad, rect.center().y - galley.size().y * 0.5);
+    ui.painter().galley(pos, galley, color);
+}
+
+/// Shared shelf row allocator with horizontal culling, padding, and column positioning.
+#[allow(clippy::too_many_arguments)]
+pub fn shelf_row(
+    ui: &mut Ui,
+    width: f32,
+    pad: f32,
+    row_height: f32,
+    count: usize,
+    cols: usize,
+    gap: f32,
+    mut draw_item: impl FnMut(&mut Ui, usize, egui::Pos2, f32),
+) {
+    let (row, _) = ui.allocate_exact_size(vec2(width, row_height), Sense::hover());
+    if !ui.is_rect_visible(row) {
+        return;
+    }
+    let item_width = tile_width(width - 2. * pad, cols, gap);
+    for index in 0..count.min(cols) {
+        let min = row.min + vec2(pad + index as f32 * (item_width + gap), 0.);
+        draw_item(ui, index, min, item_width);
+    }
+}
+
 #[cfg(test)]
 mod tile_tests {
-    use super::tile_width;
+    use super::{shelf_heading, shelf_row, tile_width};
+    use egui::{Color32, Pos2};
 
     #[test]
     fn tile_width_splits_row_evenly_and_clamps_narrow_rows() {
@@ -1005,6 +1054,34 @@ mod tile_tests {
         assert!((tile_width(240., 1, 12.) - 240.).abs() < 0.001);
         assert!((tile_width(240., 0, 12.) - 240.).abs() < 0.001);
         assert_eq!(tile_width(10., 6, 16.), 1.);
+    }
+
+    #[test]
+    fn shelf_row_positions_items_and_renders_heading() {
+        let ctx = egui::Context::default();
+        let mut positions = Vec::new();
+        let mut seen_width = 0.0_f32;
+        let frame = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(640., 360.))),
+                ..Default::default()
+            },
+            |ui| {
+                shelf_heading(ui, 440., 20., 47., "Continue Watching", 20., Color32::WHITE);
+                shelf_row(ui, 440., 20., 120., 3, 4, 16., |_ui, i, min, w| {
+                    positions.push((i, min.x));
+                    seen_width = w;
+                });
+            },
+        );
+        assert!((seen_width - 88.).abs() < 0.001);
+        assert_eq!(positions.len(), 3);
+        assert!((positions[0].1 - 20.).abs() < 0.001);
+        assert!((positions[1].1 - 124.).abs() < 0.001);
+        assert!((positions[2].1 - 228.).abs() < 0.001);
+        assert!(frame.shapes.iter().any(|s| {
+            matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "Continue Watching")
+        }));
     }
 }
 

@@ -4409,7 +4409,7 @@ impl<'a> ShellRenderer<'a> {
             return;
         }
         let columns = (((width + gap) / (target_tile_w + gap)).floor() as usize).max(1);
-        let tile_width = ((width - (gap * (columns - 1) as f32)) / columns as f32).max(120.0);
+        let tile_width = crate::ui_kit::tile_width(width, columns, gap).max(120.0);
         let thumb_height = if square {
             tile_width
         } else {

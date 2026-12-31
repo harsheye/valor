@@ -544,12 +544,8 @@ pub(super) fn page(
                     "Frequently Visited Folders"
                 },
             );
-            let (line, _) = ui.allocate_exact_size(vec2(w, side + 60.), Sense::hover());
-            for i in 0..n.min(len) {
-                let r = Rect::from_min_size(
-                    line.min + vec2(pad + i as f32 * (side + gap), 0.),
-                    egui::Vec2::splat(side),
-                );
+            crate::ui_kit::shelf_row(ui, w, pad, side + 60., len, n, gap, |ui, i, min, side| {
+                let r = Rect::from_min_size(min, egui::Vec2::splat(side));
                 let h = ui
                     .interact(r, ui.scope_id().with((audio, i)), Sense::click())
                     .on_hover_cursor(CursorIcon::PointingHand);
@@ -609,7 +605,7 @@ pub(super) fn page(
                         action = ShellAction::SelectFolder(root.path.clone());
                     }
                 }
-            }
+            });
         }
     });
     action
@@ -748,14 +744,13 @@ fn column_count(w: f32, pad: f32, max_cols: usize, gap: f32) -> usize {
     target.clamp(1, max_cols).max((available / (max_width + gap)).ceil() as usize)
 }
 fn shelf_heading(ui: &mut Ui, width: f32, pad: f32, title: &str) {
-    let (rect, _) = ui.allocate_exact_size(vec2(width, 47.), Sense::hover());
-    text(
+    crate::ui_kit::shelf_heading(
         ui,
-        rect.left_center() + vec2(pad, 0.),
-        width - pad * 2.,
+        width,
+        pad,
+        47.,
         title,
         20.,
-        true,
         crate::skins::vlc::palette(ui).text_primary,
     );
 }
@@ -777,18 +772,17 @@ fn grid(
     let width = crate::ui_kit::tile_width(w - 2. * pad, cols, gap);
     let height = width * 9. / 16.;
     for chunk in cards.chunks(cols) {
-        let (row, _) = ui.allocate_exact_size(
-            vec2(w, height + if videos { 72. } else { 57. }),
-            Sense::hover(),
-        );
-        if !ui.is_rect_visible(row) {
-            continue;
-        }
-        for (index, &card) in chunk.iter().enumerate() {
-            let r = Rect::from_min_size(
-                row.min + vec2(pad + index as f32 * (width + gap), 0.),
-                vec2(width, height),
-            );
+        crate::ui_kit::shelf_row(
+            ui,
+            w,
+            pad,
+            height + if videos { 72. } else { 57. },
+            chunk.len(),
+            cols,
+            gap,
+            |ui, index, min, width| {
+            let card = chunk[index];
+            let r = Rect::from_min_size(min, vec2(width, height));
             let resp = ui
                 .interact(
                     r.expand2(vec2(0., 24.)).translate(vec2(0., 24.)),
@@ -905,7 +899,8 @@ fn grid(
                 false,
                 crate::skins::vlc::palette(ui).text_secondary,
             );
-        }
+        },
+        );
     }
 }
 fn view_toggle_icons(ui: &mut Ui, right_x: f32, cy: f32, is_grid: bool) -> Option<bool> {
