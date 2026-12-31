@@ -7,6 +7,10 @@ use std::{fs, io::Read, path::Path};
 const BASE: &str = include_str!("../../../assets/skins/base/global.json");
 const DEFAULT: &str = include_str!("../../../assets/skins/default/global.json");
 const CLASSIC: &str = include_str!("../../../assets/skins/vlc/global.json");
+const NETFLIX: &str = include_str!("../../../assets/skins/netflix/global.json");
+const YOUTUBE: &str = include_str!("../../../assets/skins/youtube/global.json");
+const CINEMA: &str = include_str!("../../../assets/skins/cinema/global.json");
+const OLED_BLACK: &str = include_str!("../../../assets/skins/oled-black/global.json");
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Layout {
@@ -555,6 +559,14 @@ fn read_override(path: &Path, builtin: &str) -> Result<Layout, String> {
 
 static AMBER: LazyLock<RwLock<Layout>> = LazyLock::new(|| RwLock::new(load("default", DEFAULT)));
 static VLC: LazyLock<RwLock<Layout>> = LazyLock::new(|| RwLock::new(load("vlc", CLASSIC)));
+static NETFLIX_LAYOUT: LazyLock<RwLock<Layout>> =
+    LazyLock::new(|| RwLock::new(load("netflix", NETFLIX)));
+static YOUTUBE_LAYOUT: LazyLock<RwLock<Layout>> =
+    LazyLock::new(|| RwLock::new(load("youtube", YOUTUBE)));
+static CINEMA_LAYOUT: LazyLock<RwLock<Layout>> =
+    LazyLock::new(|| RwLock::new(load("cinema", CINEMA)));
+static OLED_BLACK_LAYOUT: LazyLock<RwLock<Layout>> =
+    LazyLock::new(|| RwLock::new(load("oled-black", OLED_BLACK)));
 
 fn refresh(root: &Path, id: &str, builtin: &str, active: &RwLock<Layout>) -> bool {
     match read_override(&root.join(id).join("global.json"), builtin) {
@@ -582,13 +594,25 @@ pub fn reload_skin_layouts() -> bool {
     let root = dirs.config_dir().join("skin-overrides");
     let amber = refresh(&root, "default", DEFAULT, &AMBER);
     let classic = refresh(&root, "vlc", CLASSIC, &VLC);
-    amber && classic
+    let netflix = refresh(&root, "netflix", NETFLIX, &NETFLIX_LAYOUT);
+    let youtube = refresh(&root, "youtube", YOUTUBE, &YOUTUBE_LAYOUT);
+    let cinema = refresh(&root, "cinema", CINEMA, &CINEMA_LAYOUT);
+    let oled = refresh(&root, "oled-black", OLED_BLACK, &OLED_BLACK_LAYOUT);
+    amber && classic && netflix && youtube && cinema && oled
 }
 
 pub(crate) fn for_skin(id: &str) -> Layout {
     if id.eq_ignore_ascii_case("vlc") {
         *VLC.read()
-    } else if matches!(id, "default" | "amber-dark") {
+    } else if id.eq_ignore_ascii_case("netflix") {
+        *NETFLIX_LAYOUT.read()
+    } else if id.eq_ignore_ascii_case("youtube") {
+        *YOUTUBE_LAYOUT.read()
+    } else if id.eq_ignore_ascii_case("cinema") {
+        *CINEMA_LAYOUT.read()
+    } else if id.eq_ignore_ascii_case("oled-black") {
+        *OLED_BLACK_LAYOUT.read()
+    } else if id.eq_ignore_ascii_case("default") || id.eq_ignore_ascii_case("amber-dark") {
         *AMBER.read()
     } else {
         LEGACY
@@ -687,7 +711,31 @@ mod tests {
             }
         );
         assert_eq!(for_skin("VLC"), resolve(CLASSIC).unwrap());
-        assert_eq!(for_skin("netflix"), LEGACY);
+        assert_eq!(
+            for_skin("netflix"),
+            Layout {
+                tile_radius: 6,
+                artwork_radius: 6,
+                square_radius: 6,
+                ..LEGACY
+            }
+        );
+        assert_eq!(for_skin("Netflix"), for_skin("netflix"));
+        assert_eq!(
+            for_skin("youtube"),
+            Layout {
+                tile_radius: 10,
+                artwork_radius: 10,
+                square_radius: 10,
+                ..LEGACY
+            }
+        );
+        assert_eq!(for_skin("YouTube"), for_skin("youtube"));
+        assert_eq!(for_skin("cinema"), LEGACY);
+        assert_eq!(for_skin("Cinema"), for_skin("cinema"));
+        assert_eq!(for_skin("oled-black"), LEGACY);
+        assert_eq!(for_skin("OLED-BLACK"), for_skin("oled-black"));
+        assert_eq!(for_skin("unknown-skin"), LEGACY);
     }
 
     #[test]

@@ -6,6 +6,10 @@ In the directory containing Valor's `config.toml`, create one of these files.
 
 - `skin-overrides/default/global.json` for Default or Custom (`amber-dark`)
 - `skin-overrides/vlc/global.json` for VLC Classic
+- `skin-overrides/netflix/global.json` for Netflix
+- `skin-overrides/youtube/global.json` for YouTube Player
+- `skin-overrides/cinema/global.json` for Cinema
+- `skin-overrides/oled-black/global.json` for OLED Black
 
 Save only the fields you want to change. Switch to another application
 and return to Valor's main window to reload, or restart Valor. Delete the
@@ -18,8 +22,10 @@ bundled layout. Overrides contain data only and cannot load code.
 
 ## Bundled defaults
 
-Edit `default/global.json` for Default (also called `amber-dark`) or
-`vlc/global.json` for VLC Classic. Both inherit `base/global.json`.
+Edit `default/global.json` for Default (also called `amber-dark`),
+`vlc/global.json` for VLC Classic, `netflix/global.json` for Netflix,
+`youtube/global.json` for YouTube Player, `cinema/global.json` for Cinema,
+or `oled-black/global.json` for OLED Black. All inherit `base/global.json`.
 Rebuild Valor after editing. Existing JSON manifests and imported bundles
 still supply their own colors, icons and player options.
 
