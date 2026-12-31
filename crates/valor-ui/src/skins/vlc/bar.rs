@@ -20,7 +20,7 @@ pub(super) const ALL_CUSTOM_CONTROLS: &[(&str, &str, &str, f32)] = &[
     ("pip", "Picture in Picture", "pip", 24.),
     ("hdr", "HDR", "hdr", 24.),
     ("zoom", "Zoom", "zoom", 24.),
-    ("right_sidebar", "Right Sidebar", "sidebar-right", 32.),
+    ("queue", "Queue", "lists", 24.),
     ("quit", "Quit Valor", "quit", 28.),
     ("settings", "Settings", "settings", 28.),
     ("go_home", "Go Home", "home", 28.),
@@ -44,7 +44,7 @@ pub(super) const ALL_CUSTOM_CONTROLS: &[(&str, &str, &str, f32)] = &[
     ("subtitles", "Subtitles", "subtitles", 24.),
     ("playback_settings", "Player Settings", "playback-settings", 24.),
     ("fullscreen", "Fullscreen", "fullscreen", 24.),
-    ("sidebar", "Left Sidebar", "sidebar", 24.),
+    ("sidebar", "Left Sidebar", "sidebar-left", 24.),
     ("volume", "Volume Slider", "volume-high", 24.),
     ("video", "Video Tracks", "video", 24.),
     ("seek", "Seek Bar", "progress", 24.),
@@ -62,7 +62,7 @@ pub(super) fn default_custom_controls() -> Vec<String> {
         "audio",
         "subtitles",
         "playback_settings",
-        "right_sidebar",
+        "queue",
         "fullscreen",
     ]
     .into_iter()
@@ -71,6 +71,7 @@ pub(super) fn default_custom_controls() -> Vec<String> {
 }
 
 pub(super) fn custom_control_meta(id: &str) -> (&'static str, &'static str) {
+    let id = if id == "right_sidebar" { "queue" } else { id };
     ALL_CUSTOM_CONTROLS
         .iter()
         .find(|item| item.0 == id)
@@ -433,7 +434,8 @@ pub(super) fn icon_menu_item(
     use super::components::{menu_entry, OptionRight};
     let shortcut = if cfg!(target_os="macos") { hint.replace("Ctrl + ", "⌘") } else { hint.to_owned() };
     let right = if hint.is_empty() { OptionRight::None } else { OptionRight::Text(&shortcut) };
-    let clicked = menu_entry(ui, label, Some(icon.svg_name()), right, false).clicked();
+    let svg = icon.two_tone_svg_name().unwrap_or_else(|| icon.svg_name());
+    let clicked = menu_entry(ui, label, Some(svg), right, false).clicked();
     if clicked {
         ui.close();
     }
@@ -449,7 +451,8 @@ fn icon_submenu(
     add_contents: impl FnOnce(&mut Ui),
 ) {
     use super::components::{menu_entry, OptionRight};
-    let resp = menu_entry(ui, label, Some(icon.svg_name()), OptionRight::Icon("chevron-right"), false);
+    let svg = icon.two_tone_svg_name().unwrap_or_else(|| icon.svg_name());
+    let resp = menu_entry(ui, label, Some(svg), OptionRight::Icon("chevron-right"), false);
     egui::containers::menu::SubMenu::new()
         .show(ui, &resp, |ui| {
             menu_style(ui);
@@ -884,7 +887,9 @@ pub(super) fn controls(
         icons::draw_svg_icon(
             ui.painter(),
             pt,
-            if wide { 24. } else { 18. },
+            (if wide { 24. } else { 18. }) * if main {
+                crate::skin_layout::for_skin("vlc").player.play_icon_scale
+            } else { 1. },
             if main {
                 pal.on_accent
             } else if active {
@@ -1489,6 +1494,7 @@ fn render_unified_control(
         _ => {}
     }
 
+    let id = if id == "right_sidebar" { "queue" } else { id };
     let is_play = id == "play";
     let (label, base_icon) = custom_control_meta(id);
     let active = match id {
@@ -1496,7 +1502,7 @@ fn render_unified_control(
         "shuffle" => c.snapshot().shuffle,
         "repeat" => c.snapshot().repeat != valor_player::queue::RepeatMode::Off,
         "record" => c.ui_state().vlc_recording,
-        "right_sidebar" => s.playlist_open,
+        "queue" => s.playlist_open,
         "sidebar" => s.sidebar_open,
         "pip_inside" => c.ui_state().mini_player,
         "hdr" => c.ui_state().hdr_tm_enabled,
@@ -1513,7 +1519,7 @@ fn render_unified_control(
         "mute" => "Mute",
         "fullscreen" if c.fullscreen => "Exit fullscreen",
         "fullscreen" => "Fullscreen",
-        "right_sidebar" => "Queue & Chapters",
+        "queue" => "Queue & Chapters",
         _ => label,
     };
 
@@ -1546,20 +1552,22 @@ fn render_unified_control(
     let icon_name: std::borrow::Cow<'_, str> = match id {
         "play" if c.playing => "pause".into(),
         "play" => "play".into(),
-        "mute" if c.muted || c.volume <= 0.5 => "volume-muted".into(),
+        "mute" if c.muted || c.volume <= 0.5 => "volume-none".into(),
         "mute" if c.volume < 55. => "volume-low".into(),
         "mute" => "volume-high".into(),
         "fullscreen" if c.fullscreen => "fullscreen-active".into(),
         "audio" if active => "audio-active".into(),
         "subtitles" if active => "subtitles-active".into(),
         "playback_settings" if active => "playback-settings-active".into(),
-        "right_sidebar" if active => "sidebar-right-active".into(),
+        "queue" if active => "lists-active".into(),
         _ => base_icon.into(),
     };
     icons::draw_svg_icon(
         ui.painter(),
         btn_rect.center(),
-        if wide { 22. } else { 18. },
+        (if wide { 20. } else { 18. }) * if is_play {
+            crate::skin_layout::for_skin("vlc").player.play_icon_scale
+        } else { 1. },
         if is_play {
             pal.on_accent
         } else if active {
@@ -1636,7 +1644,7 @@ fn render_unified_control(
                 st.view_zoom = if st.view_zoom.abs() < 0.01 { 0.25 } else { 0. };
                 menus::view(c);
             }
-            "right_sidebar" => {
+            "queue" => {
                 s.right_panel_tab = 0;
                 s.playlist_open = !s.playlist_open;
                 if s.playlist_open {

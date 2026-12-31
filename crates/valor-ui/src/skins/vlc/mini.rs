@@ -2,6 +2,14 @@ use super::{fonts::inter_regular, icons::draw_svg_icon, tokens::VlcThemeTokens};
 use egui::*;
 use valor_player::PlayerSnapshot;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddOption {
+    File,
+    Library,
+    Remote,
+    SavePlaylist,
+}
+
 #[derive(Default)]
 pub struct Actions {
     pub close: bool,
@@ -14,6 +22,7 @@ pub struct Actions {
     pub seek: Option<f64>,
     pub clear: bool,
     pub add: bool,
+    pub add_option: Option<AddOption>,
     pub sort: bool,
     pub reorder: Option<(usize, usize)>,
 }
@@ -188,7 +197,64 @@ pub fn controls(
         );
         a.sort = button("sort", pos2(card.right() - 108., y), 24., tk.fg_a1);
         a.clear = button("remove", pos2(card.right() - 68., y), 24., tk.fg_a1);
-        a.add = button("add", pos2(card.right() - 28., y), 24., tk.fg_a1);
+        let add_r = Rect::from_center_size(pos2(card.right() - 28., y), Vec2::splat(30.));
+        let add_resp = ui
+            .interact(add_r, ui.scope_id().with("add"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        draw_svg_icon(
+            &p,
+            add_r.center(),
+            24.,
+            if add_resp.hovered() { tk.accent_main } else { tk.fg_a1 },
+            "add",
+        );
+        a.add = add_resp.clicked();
+        let appearance = if tk.fg_1.r() < 128 { "light" } else { "dark" };
+        let pal = super::tokens::VlcPalette::resolve(ui.ctx(), appearance, tk.accent_main);
+        Popup::menu(&add_resp)
+            .frame(super::bar::menu_frame(&pal))
+            .show(|ui| {
+                super::bar::menu_style(ui);
+                ui.set_width(204.);
+                if super::bar::icon_menu_item(
+                    ui,
+                    "Add File…",
+                    super::icons::VlcIcon::File,
+                    pal.icon_default,
+                    "",
+                ) {
+                    a.add_option = Some(AddOption::File);
+                }
+                if super::bar::icon_menu_item(
+                    ui,
+                    "Add from Library",
+                    super::icons::VlcIcon::Folder,
+                    pal.icon_default,
+                    "",
+                ) {
+                    a.add_option = Some(AddOption::Library);
+                }
+                if super::bar::icon_menu_item(
+                    ui,
+                    "Add from Remote Media…",
+                    super::icons::VlcIcon::Network,
+                    pal.icon_default,
+                    "",
+                ) {
+                    a.add_option = Some(AddOption::Remote);
+                }
+                if !s.queue.is_empty()
+                    && super::bar::icon_menu_item(
+                        ui,
+                        "Save as Playlist…",
+                        super::icons::VlcIcon::Playlist,
+                        pal.accent,
+                        "",
+                    )
+                {
+                    a.add_option = Some(AddOption::SavePlaylist);
+                }
+            });
         let list = Rect::from_min_max(
             pos2(card.left() + 16., y + 25.),
             v.right_top() - vec2(8., 12.),

@@ -223,7 +223,8 @@ pub enum SortField {
     Name,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum GalleryLayout {
     River,
     Square,
@@ -721,7 +722,7 @@ pub struct ShellState {
     pub sync_room_join_code: String,
     pub media_telemetry: std::collections::HashMap<String, valor_core::models::MediaTelemetry>,
     pub tmdb_recommendations: Vec<TmdbRecommendation>,
-    pub gallery_layout: GalleryLayout,
+    pub gallery_layout: Option<GalleryLayout>,
     pub tile_size: TileSize,
     pub group_by_date: bool,
     pub filter_choice: FilterChoice,
@@ -926,6 +927,12 @@ impl Default for ShellState {
 }
 
 impl ShellState {
+    pub fn effective_gallery_layout(&self) -> GalleryLayout {
+        self.gallery_layout.unwrap_or_else(|| {
+            crate::skin_layout::for_skin(&self.settings.skin_id).views.gallery
+        })
+    }
+
     pub fn integration_configured(&self, id: &str) -> bool {
         let s = &self.settings;
         match id {
@@ -1124,7 +1131,7 @@ impl ShellState {
             media_telemetry: std::collections::HashMap::new(),
             tmdb_recommendations: Vec::new(),
             sort_choice: SortChoice::default(),
-            gallery_layout: GalleryLayout::River,
+            gallery_layout: None,
             tile_size: TileSize::Medium,
             group_by_date: true,
             filter_choice: FilterChoice::default(),

@@ -29,7 +29,6 @@ pub fn local_clip(item: &MediaItem, state: &ShellState) -> bool {
             == MediaCategory::OtherMedia
 }
 
-const GAP: f32 = 8.0;
 
 const PC_GAP: f32 = 16.;
 fn pc_grid(width: f32) -> (usize, f32, f32) {
@@ -43,12 +42,15 @@ fn pc_grid(width: f32) -> (usize, f32, f32) {
 
 // Choose the row break closest to the preferred height. The final row
 // stays left-aligned instead of stretching a lone clip across the page.
-fn row(aspects: &[f32], width: f32, target: f32) -> (usize, f32) {
+fn row(aspects: &[f32], width: f32, target: f32, gap: f32) -> (usize, f32) {
     let mut sum = 0.;
     let mut height = target;
     for (i, &a) in aspects.iter().enumerate() {
         sum += a;
-        let next = (width - GAP * i as f32) / sum;
+        let next = (width - gap * i as f32) / sum;
+        if next <= 0. {
+            return (i, height);
+        }
         if next <= target {
             if i > 0 && height - target < target - next {
                 return (i, height);
@@ -74,6 +76,7 @@ pub(crate) fn show(
     scope: &str,
 ) {
     let width = width.max(1.);
+    let gap = crate::skin_layout::for_skin(&state.settings.skin_id).tile_gap;
     let cache = state.video_metadata.clone();
     let aspects: Vec<f32> = {
         let data = cache.read();
@@ -95,7 +98,7 @@ pub(crate) fn show(
     };
     let mut start = 0;
     while start < items.len() {
-        let (count, h) = row(&aspects[start..], width, target);
+        let (count, h) = row(&aspects[start..], width, target, gap);
         let end = start + count;
         let cards = &items[start..end];
         let resume_line = positions.is_some_and(|p| {
@@ -104,12 +107,12 @@ pub(crate) fn show(
                 .any(|m| p.contains_key(&m.fingerprint) && !local_clip(m, state))
         });
         let card_h = h + if resume_line { 62. } else { 46. };
-        let (_, r) = ui.allocate_space(vec2(width, card_h + GAP));
+        let (_, r) = ui.allocate_space(vec2(width, card_h + gap));
         if ui.is_rect_visible(r) {
             let mut x = r.left();
             for (item, &a) in cards.iter().zip(&aspects[start..end]) {
                 let rect = Rect::from_min_size(egui::pos2(x, r.top()), vec2(a * h, card_h));
-                x = rect.right() + GAP;
+                x = rect.right() + gap;
                 video(
                     ui, rect, h, item, state, tokens, textures, action, positions, scope,
                 );
@@ -121,13 +124,14 @@ pub(crate) fn show(
 
 #[test]
 fn mixed_rows_fit_and_last_row_stays_compact() {
+    let gap = crate::skin_layout::for_skin("default").tile_gap;
     let ratios = [0.5625, 1.7778, 1., 0.5625, 2.35, 1.7778, 0.5625];
     for width in [120., 320., 640., 1180.] {
         let mut rest = &ratios[..];
         while !rest.is_empty() {
-            let (n, h) = row(rest, width, 160.);
+            let (n, h) = row(rest, width, 160., gap);
             assert!(n > 0 && h > 0.);
-            let used = rest[..n].iter().sum::<f32>() * h + GAP * (n - 1) as f32;
+            let used = rest[..n].iter().sum::<f32>() * h + gap * (n - 1) as f32;
             assert!(used <= width + 0.01);
             if n < rest.len() {
                 assert!((width - used).abs() < 0.01);
@@ -135,7 +139,7 @@ fn mixed_rows_fit_and_last_row_stays_compact() {
             rest = &rest[n..];
         }
     }
-    assert_eq!(row(&[0.5625], 1180., 160.), (1, 160.));
+    assert_eq!(row(&[0.5625], 1180., 160., gap), (1, 160.));
 }
 
 pub(crate) fn paint_thumbnail(ui: &Ui, tex: &egui::TextureHandle, rect: Rect, turn: i8) {

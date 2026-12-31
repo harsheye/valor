@@ -999,6 +999,16 @@ impl ValorShellApp {
         Self::with_player(PlayerService::spawn(None))
     }
 
+    fn refresh_skin_layouts(state: &mut ShellState) {
+        if !valor_ui::reload_skin_layouts() {
+            state.notices.push((
+                "error",
+                "Could not load a skin override. Check global.json. The previous layout is still active.".into(),
+                std::time::Instant::now(),
+            ));
+        }
+    }
+
     fn with_player(player: PlayerService) -> Self {
         let db_path = directories::ProjectDirs::from("com", "valor", "Valor")
             .map(|dirs| dirs.data_dir().join("valor.db"))
@@ -1049,6 +1059,7 @@ impl ValorShellApp {
         let (lan_scan_tx, lan_scan_rx) = mpsc::channel();
         let (remote_name_tx, remote_name_rx) = mpsc::channel();
         let mut state = ShellState::new();
+        Self::refresh_skin_layouts(&mut state);
         #[cfg(target_os = "macos")]
         valor_player::service::install_proxy_auth(|endpoint, proxy| {
             use security_framework::passwords::get_generic_password;
@@ -4049,6 +4060,7 @@ impl eframe::App for ValorShellApp {
         let is_focused = ctx.input(|i| i.viewport().focused.unwrap_or(true)
             && !i.viewport().minimized.unwrap_or(false));
         if is_focused && !self.was_focused {
+            Self::refresh_skin_layouts(&mut self.state);
             ctx.request_repaint();
         }
         if self.is_fullscreen && !self.was_focused && is_focused && !detached::enabled(&ctx, &self.state.settings) {
@@ -8680,7 +8692,47 @@ impl ValorShellApp {
                         }
                     }
                     if a.clear{let _=self.player.send(PlayerCommand::ClearQueue{token});}
-                    if a.add{if let Some(paths)=rfd::FileDialog::new().pick_files(){let _=self.player.send(PlayerCommand::Enqueue{token,paths});}}
+                    if let Some(opt) = a.add_option {
+                        match opt {
+                            mini::AddOption::File => {
+                                if let Some(paths) = rfd::FileDialog::new().pick_files() {
+                                    let _ = self.player.send(PlayerCommand::Enqueue { token, paths });
+                                }
+                            }
+                            mini::AddOption::Library => {
+                                self.state.selected_nav = NavItem::Library;
+                                self.state.selected_folder = None;
+                                self.state.leave_settings();
+                                if pip {
+                                    self.exit_pip(ctx);
+                                }
+                                ctx.request_repaint();
+                            }
+                            mini::AddOption::Remote => {
+                                self.state.leave_settings();
+                                if pip {
+                                    self.exit_pip(ctx);
+                                }
+                                self.player_ui.mini_player = false;
+                                self.file_dialog = Some((FileDialogKind::Stream, String::new()));
+                                ctx.request_repaint();
+                            }
+                            mini::AddOption::SavePlaylist => {
+                                let paths: Vec<String> = snapshot
+                                    .queue
+                                    .iter()
+                                    .map(|e| e.path.display().to_string())
+                                    .collect();
+                                if !paths.is_empty() {
+                                    self.create_playlist(
+                                        format!("Queue ({})", paths.len()),
+                                        paths,
+                                    );
+                                    self.player_ui.vlc_library.revision = None;
+                                }
+                            }
+                        }
+                    }
                     if a.sort{
                         let mut order:Vec<_>=(0..snapshot.queue.len()).collect();
                         let mut sorted=order.clone();
@@ -8854,6 +8906,7 @@ impl ValorShellApp {
             self.leave_video(ctx, &snapshot);
         } else if expand {
             self.player_ui.mini_player = false;
+            self.state.leave_settings();
             ctx.request_repaint();
         } else if toggle_play && snapshot.state == PlaybackState::Finished {
             if let Err(error)=self.player.send(PlayerCommand::JumpToQueue{token:snapshot.token,index:snapshot.queue_index}) {

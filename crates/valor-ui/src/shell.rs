@@ -332,12 +332,12 @@ impl<'a> ShellRenderer<'a> {
         crate::cnx_theme::install_cnx_fonts(ui.ctx());
         crate::ui_kit::install_palette(ui.ctx(), self.tokens);
         let rect = ui.max_rect();
-        let titlebar =
-            Rect::from_min_size(rect.min, vec2(rect.width(), dimensions::TITLEBAR_HEIGHT));
+        let height = crate::skin_layout::for_skin(&state.settings.skin_id).bar_height;
+        let titlebar = Rect::from_min_size(rect.min, vec2(rect.width(), height));
         let action = self.render_titlebar(ui, titlebar, state, None, None);
         ui.painter().hline(
             rect.x_range(),
-            rect.min.y + dimensions::TITLEBAR_HEIGHT,
+            titlebar.bottom(),
             Stroke::new(1.0, self.tokens.divider),
         );
         action
@@ -457,6 +457,7 @@ impl<'a> ShellRenderer<'a> {
         }
 
         let vlc = state.settings.skin_id.eq_ignore_ascii_case("vlc");
+        let metrics = crate::skin_layout::for_skin(&state.settings.skin_id);
         let is_netflix_theme = state.settings.skin_id.eq_ignore_ascii_case("netflix");
         if is_netflix_theme {
             crate::netflix_library::details::capture(ui.ctx(), state);
@@ -468,7 +469,7 @@ impl<'a> ShellRenderer<'a> {
         }
         let titlebar_rect = Rect::from_min_size(
             available_rect.min,
-            vec2(available_rect.width(), if is_netflix_theme { 0.0 } else { dimensions::TITLEBAR_HEIGHT }),
+            vec2(available_rect.width(), if is_netflix_theme { 0.0 } else { metrics.bar_height }),
         );
         state.ensure_library_models(items, positions);
         if state.selected_nav == NavItem::Library
@@ -603,8 +604,7 @@ impl<'a> ShellRenderer<'a> {
         let bottom_bar_h = if is_narrow_shell { 56.0 } else { 0.0 };
         let body_bottom = available_rect.max.y - bottom_bar_h;
 
-        let body_top = available_rect.min.y
-            + if vlc { vlc::HEADER } else if is_netflix_theme { 0.0 } else { dimensions::TITLEBAR_HEIGHT };
+        let body_top = titlebar_rect.bottom();
         let body_rect = Rect::from_min_max(
             Pos2::new(available_rect.min.x, body_top),
             Pos2::new(available_rect.max.x, body_bottom),
@@ -729,7 +729,7 @@ impl<'a> ShellRenderer<'a> {
         let collapsed_w = if is_netflix_theme {
             NETFLIX_RAIL_WIDTH
         } else {
-            dimensions::NAV_WIDTH_COLLAPSED
+            metrics.rail_width
         };
         let nav_w = egui::lerp(collapsed_w..=expanded_w, width_t);
         let content_rect = if vlc || is_narrow_shell {
@@ -1518,8 +1518,9 @@ impl<'a> ShellRenderer<'a> {
             }
         };
 
+        let style = crate::skin_layout::for_skin(&state.settings.skin_id);
         ui.painter()
-            .rect_filled(rect, CornerRadius::ZERO, self.tokens.chrome_bg);
+            .rect_filled(rect, CornerRadius::ZERO, style.bar_bg.unwrap_or(self.tokens.chrome_bg));
         ui.painter().hline(
             rect.min.x..=rect.max.x,
             rect.max.y - 0.5,
@@ -2304,8 +2305,9 @@ impl<'a> ShellRenderer<'a> {
         if rect.width() >= dimensions::NAV_WIDTH_MIN {
             return self.render_expanded_sidebar(ui, rect, state, ShellAction::None, 1.);
         }
-        if state.selected_nav != NavItem::Music {
-            ui.painter().rect_filled(rect, CornerRadius::ZERO, self.tokens.chrome_bg);
+        let background = crate::skin_layout::for_skin(&state.settings.skin_id).sidebar_bg;
+        if background.is_some() || state.selected_nav != NavItem::Music {
+            ui.painter().rect_filled(rect, CornerRadius::ZERO, background.unwrap_or(self.tokens.chrome_bg));
         }
         ui.painter().vline(
             rect.max.x - 0.5,
@@ -2469,6 +2471,9 @@ impl<'a> ShellRenderer<'a> {
     /// Trakt-style expanded sidebar: used when the hamburger is toggled on.
     /// Group sub-items are indented under their header.
     fn render_expanded_sidebar(&self, ui:&mut Ui, rect:Rect, state:&mut ShellState, action:ShellAction, spread:f32)->ShellAction {
+        if let Some(fill) = crate::skin_layout::for_skin(&state.settings.skin_id).sidebar_bg {
+            ui.painter().rect_filled(rect, CornerRadius::ZERO, fill);
+        }
         let required = 670. + 36. * state.settings.media_servers.len() as f32;
         let mut viewport = rect;
         let pinned = if state.settings.skin_id.eq_ignore_ascii_case("netflix") { 58. } else { 0. };
@@ -4391,8 +4396,8 @@ impl<'a> ShellRenderer<'a> {
             TileSize::Medium => 300.0,
             TileSize::Large => 380.0,
         };
-        let gap = 16.0;
-        let square = state.gallery_layout == GalleryLayout::Square;
+        let gap = crate::skin_layout::for_skin(&state.settings.skin_id).square_gap;
+        let square = state.effective_gallery_layout() == GalleryLayout::Square;
         let width = (right - left).max(200.0);
         if !square {
             let area = Rect::from_min_max(Pos2::new(left, top), Pos2::new(right, ui.max_rect().bottom()));
@@ -4504,46 +4509,55 @@ impl<'a> ShellRenderer<'a> {
         entries: &[HistoryEntry],
         _action: &mut ShellAction,
     ) {
-        let width = (right - left).max(120.0);
+        let avail = (right - left).max(120.0);
+        let width = avail.min(760.0);
+        let col_left = left + ((avail - width) * 0.5).max(0.0);
         for entry in entries.iter() {
-            let row = Rect::from_min_size(Pos2::new(left, y), vec2(width, 50.0));
+            let row = Rect::from_min_size(Pos2::new(col_left, y), vec2(width, 58.0));
             let response = ui.allocate_rect(row, Sense::click());
-            if response.hovered() {
-                ui.painter().rect_filled(
-                    row,
-                    CornerRadius::same(radii::PANELS),
-                    self.tokens.hover_fill,
-                );
-            }
+            let fill = if response.hovered() {
+                self.tokens.hover_fill
+            } else {
+                self.tokens.window_bg
+            };
             ui.painter()
-                .rect_filled(row, CornerRadius::ZERO, self.tokens.window_bg);
+                .rect_filled(row, CornerRadius::same(8), fill);
             ui.painter().rect_stroke(
                 row,
-                CornerRadius::ZERO,
+                CornerRadius::same(8),
                 Stroke::new(1.0, self.tokens.divider),
                 StrokeKind::Inside,
             );
             ui.painter().text(
-                row.min + vec2(12.0, 9.0),
+                row.min + vec2(16.0, 11.0),
                 Align2::LEFT_TOP,
                 &entry.current_item_title,
                 FontId::proportional(typography::BODY),
                 self.tokens.text_primary,
             );
             let date = entry.last_played_at.format("%b %d, %Y · %H:%M").to_string();
-            let progress = format!(
-                "{}  ·  {:.0}%",
-                date,
-                entry.progress_ratio.clamp(0.0, 1.0) * 100.0
-            );
+            let ratio = entry.progress_ratio.clamp(0.0, 1.0);
+            let progress = format!("{}  ·  {:.0}%", date, ratio * 100.0);
             ui.painter().text(
-                row.min + vec2(12.0, 29.0),
+                row.min + vec2(16.0, 32.0),
                 Align2::LEFT_TOP,
                 progress,
                 FontId::proportional(typography::SECONDARY),
                 self.tokens.text_secondary,
             );
-            y += 58.0;
+            let bar = Rect::from_min_max(
+                Pos2::new(row.left() + 16.0, row.bottom() - 6.0),
+                Pos2::new(row.right() - 16.0, row.bottom() - 3.0),
+            );
+            ui.painter().rect_filled(bar, CornerRadius::same(2), self.tokens.divider);
+            if ratio > 0.0 {
+                let fill_bar = Rect::from_min_max(
+                    bar.min,
+                    Pos2::new(bar.left() + bar.width() * ratio as f32, bar.max.y),
+                );
+                ui.painter().rect_filled(fill_bar, CornerRadius::same(2), self.tokens.accent);
+            }
+            y += 66.0;
             if y > ui.max_rect().bottom() - 20.0 {
                 break;
             }
@@ -4816,7 +4830,7 @@ impl<'a> ShellRenderer<'a> {
         if !just_opened
             && ui.input(|i| i.pointer.any_click())
             && !popup.contains_pointer()
-            && ui.input(|i| i.pointer.latest_pos().is_none_or(|p| p.y >= dimensions::TITLEBAR_HEIGHT))
+            && ui.input(|i| i.pointer.latest_pos().is_none_or(|p| p.y >= crate::skin_layout::for_skin(&state.settings.skin_id).bar_height))
         {
             state.close_popup();
         }
@@ -4840,7 +4854,7 @@ impl<'a> ShellRenderer<'a> {
                 layout::PAGE_PAD_X_NARROW
             };
             let top_bar_y = ui.max_rect().min.y
-                + dimensions::TITLEBAR_HEIGHT
+                + crate::skin_layout::for_skin(&state.settings.skin_id).bar_height
                 + layout::PAGE_PAD_TOP
                 + layout::TOOLBAR_BTN_H;
             let right_x = ui.max_rect().max.x - page_pad_x;
@@ -5748,8 +5762,8 @@ impl<'a> ShellRenderer<'a> {
                             }
                         } else {
                             match index {
-                                0 => state.gallery_layout == GalleryLayout::River,
-                                1 => state.gallery_layout == GalleryLayout::Square,
+                                0 => state.effective_gallery_layout() == GalleryLayout::River,
+                                1 => state.effective_gallery_layout() == GalleryLayout::Square,
                                 2 => state.tile_size == TileSize::Small,
                                 3 => state.tile_size == TileSize::Medium,
                                 _ => state.tile_size == TileSize::Large,
@@ -5806,8 +5820,8 @@ impl<'a> ShellRenderer<'a> {
                                 };
                             } else {
                                 match index {
-                                    0 => state.gallery_layout = GalleryLayout::River,
-                                    1 => state.gallery_layout = GalleryLayout::Square,
+                                    0 => state.gallery_layout = Some(GalleryLayout::River),
+                                    1 => state.gallery_layout = Some(GalleryLayout::Square),
                                     2 => state.tile_size = TileSize::Small,
                                     3 => state.tile_size = TileSize::Medium,
                                     _ => state.tile_size = TileSize::Large,
@@ -6119,7 +6133,7 @@ impl<'a> ShellRenderer<'a> {
 
         if ui.input(|i| i.pointer.any_click())
             && !area_resp.response.contains_pointer()
-            && ui.input(|i| i.pointer.latest_pos().is_none_or(|p| p.y >= dimensions::TITLEBAR_HEIGHT))
+            && ui.input(|i| i.pointer.latest_pos().is_none_or(|p| p.y >= crate::skin_layout::for_skin(&state.settings.skin_id).bar_height))
         {
             state.theme_modal_open = false;
         }

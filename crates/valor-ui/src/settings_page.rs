@@ -532,7 +532,7 @@ pub fn render(
             });
     });
     if shortcuts_open {
-        render_shortcuts_dialog(ui, mt, &mut shortcuts_open);
+        render_shortcuts_dialog(ui, mt, &state.settings.skin_id, &mut shortcuts_open);
     }
     if let Some(kind) = integration_dialog {
         render_integration_dialog(
@@ -4075,10 +4075,8 @@ fn render_general_tab(
                 // Published notes: docs/releases/v1.3.0.md and the v1.3.0 package tag.
                 let mut close = false;
                 let bounds = ui.ctx().content_rect();
-                let modal = egui::Modal::new(Id::unique("valor_whats_new_modal"))
-                    .backdrop_color(Color32::from_black_alpha(192))
-                    .frame(Frame::new().fill(tokens.content_surface).corner_radius(14).inner_margin(22)
-                        .stroke(Stroke::new(1., tokens.divider_strong)))
+                let modal = crate::skin_layout::for_skin(&state.settings.skin_id).modals
+                    .release_notes(tokens.content_surface, tokens.divider_strong)
                     .show(ui.ctx(), |ui| {
                         ui.set_width((bounds.width()-80.).clamp(240.,620.));
                         ui.horizontal(|ui| {
@@ -4499,15 +4497,8 @@ fn render_integration_dialog(
     let screen = ui.ctx().content_rect();
     let modal_w = 460.0_f32.min(screen.width() - 32.0);
 
-    let modal = egui::Modal::new(Id::unique("settings_int_modal"))
-        .backdrop_color(Color32::from_black_alpha(175))
-        .frame(
-            Frame::new()
-                .fill(tokens.card_fill)
-                .stroke(Stroke::new(1., tokens.card_border))
-                .corner_radius(14)
-                .inner_margin(22),
-        )
+    let modal = crate::skin_layout::for_skin(&state.settings.skin_id).modals
+        .dialog(Id::unique("settings_int_modal"), tokens)
         .show(ui.ctx(), |ui| {
             egui::ScrollArea::vertical()
                 .max_height((screen.height() - 88.).max(100.))
@@ -4909,15 +4900,8 @@ fn render_confirmation_dialog(
     };
 
     let modal_w = 440.0_f32.min(screen.width() - 32.0);
-    let modal = egui::Modal::new(Id::unique("settings_confirm_modal"))
-        .backdrop_color(Color32::from_black_alpha(175))
-        .frame(
-            Frame::new()
-                .fill(tokens.card_fill)
-                .stroke(Stroke::new(1., tokens.card_border))
-                .corner_radius(14)
-                .inner_margin(22),
-        )
+    let modal = crate::skin_layout::for_skin(&state.settings.skin_id).modals
+        .dialog(Id::unique("settings_confirm_modal"), tokens)
         .show(ui.ctx(), |ui| {
             egui::ScrollArea::vertical()
                 .max_height((screen.height() - 88.).max(100.))
@@ -4972,19 +4956,12 @@ fn render_confirmation_dialog(
     out
 }
 
-fn render_shortcuts_dialog(ui: &mut Ui, tokens: &ShellTokens, shortcuts_open: &mut bool) {
+fn render_shortcuts_dialog(ui: &mut Ui, tokens: &ShellTokens, skin_id: &str, shortcuts_open: &mut bool) {
     let screen = ui.ctx().content_rect();
     let modal_w = 680.0_f32.min(screen.width() - 32.0);
 
-    let modal = egui::Modal::new(Id::unique("cnx_shortcuts_modal"))
-        .backdrop_color(Color32::from_black_alpha(175))
-        .frame(
-            Frame::new()
-                .fill(tokens.card_fill)
-                .stroke(Stroke::new(1., tokens.card_border))
-                .corner_radius(14)
-                .inner_margin(22),
-        )
+    let modal = crate::skin_layout::for_skin(skin_id).modals
+        .dialog(Id::unique("cnx_shortcuts_modal"), tokens)
         .show(ui.ctx(), |ui| {
             egui::ScrollArea::vertical()
                 .max_height((screen.height() - 88.).max(100.))
@@ -5489,6 +5466,7 @@ mod tests {
         let tokens = ShellTokens::from_skin_id("netflix");
         let icons = IconRegistry::new();
         let mut state = ShellState::new();
+        state.settings.skin_id = "netflix".into();
         state.settings_reduce_motion = true;
         state.open_settings();
         let frame = |state: &mut ShellState, events| {

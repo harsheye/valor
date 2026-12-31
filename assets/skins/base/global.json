@@ -2,10 +2,64 @@
   "tokens": {
     "spacing.tile": 8,
     "spacing.square": 16,
+    "spacing.library": 16,
+    "spacing.page": 20,
+    "spacing.page_wide": 28,
+    "scale.play_icon": 1,
+    "shape.notice": 14,
+    "type.notice": 13.5,
     "size.rail": 56,
-    "size.bar": 42
+    "size.bar": 42,
+    "shape.tile_radius": 4,
+    "type.tile_title": 13,
+    "border.tile": 1,
+    "color.chrome": "palette",
+    "color.title": "palette",
+    "color.focus": "palette",
+    "shape.modal_radius": 14,
+    "border.modal": 1,
+    "color.modal": "palette",
+    "color.modal_border": "palette"
   },
-  "tiles": { "gap": "@spacing.tile", "square_gap": "@spacing.square" },
-  "sidebar": { "collapsed_width": "@size.rail" },
-  "action_bar": { "height": "@size.bar" }
+  "views": {
+    "gallery": "river",
+    "classic_home": ["continue_watching", "music", "folders"],
+    "classic_shelves": "square"
+  },
+  "tiles": {
+    "gap": "@spacing.tile",
+    "square_gap": "@spacing.square",
+    "radius": "@shape.tile_radius",
+    "title_size": "@type.tile_title",
+    "border_width": "@border.tile",
+    "title_color": "@color.title",
+    "focus_color": "@color.focus"
+  },
+  "sidebar": { "collapsed_width": "@size.rail", "background": "@color.chrome" },
+  "player": {
+    "play_icon_scale": "@scale.play_icon",
+    "notice_top": 74,
+    "notice_radius": "@shape.notice",
+    "notice_text_size": "@type.notice",
+    "notice_background": "palette",
+    "notice_text": "palette"
+  },
+  "media": {
+    "inset": "@spacing.page",
+    "wide_inset": "@spacing.page_wide",
+    "grid_gap": "@spacing.library",
+    "series_poster_gap": 18,
+    "episode_gap": 14,
+    "poster_min_width": 152
+  },
+  "action_bar": { "height": "@size.bar", "background": "@color.chrome" },
+  "modals": {
+    "radius": "@shape.modal_radius",
+    "notes_radius": "@shape.modal_radius",
+    "background": "@color.modal",
+    "border_color": "@color.modal_border",
+    "border_width": "@border.modal",
+    "backdrop_alpha": 175,
+    "notes_backdrop_alpha": 192
+  }
 }

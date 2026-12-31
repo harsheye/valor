@@ -1182,19 +1182,45 @@ pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut V
             });
             let token = c.snapshot().token;
             all.save_effects(&mut effects, &mut picture);
-            if effects != c.ui_state().audio_effects {
+            let dragging = ctx.input(|i| i.pointer.primary_down());
+            let send_id = Id::unique("vlc_prefs_audio_fx_last_send");
+            let pending_id = Id::unique("vlc_prefs_audio_fx_pending");
+            let changed_fx = effects != c.ui_state().audio_effects;
+            if changed_fx {
                 c.ui_state_mut().audio_effects = effects.clone();
-                c.raw_command(Cmd::SetAudioEffects { token, effects });
+                ctx.data_mut(|d| d.insert_temp(pending_id, true));
+            }
+            if ctx.data(|d| d.get_temp::<bool>(pending_id)).unwrap_or(false) {
+                let now = ctx.input(|i| i.time);
+                let last = ctx.data(|d| d.get_temp::<f64>(send_id)).unwrap_or(-1.0);
+                if !dragging || now - last >= 0.12 {
+                    ctx.data_mut(|d| {
+                        d.insert_temp(send_id, now);
+                        d.insert_temp(pending_id, false);
+                    });
+                    c.raw_command(Cmd::SetAudioEffects { token, effects });
+                } else {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(120));
+                }
             }
             if picture.enabled {
-                let st = c.ui_state_mut();
-                st.picture_enabled = true;
-                st.picture_lighting = picture.lighting;
-                st.picture_shadows = picture.shadows;
-                st.picture_contrast = picture.contrast;
-                st.picture_hue = picture.hue;
-                st.picture_vibrance = picture.vibrance;
-                c.raw_command(c.ui_state().picture_controls_command(c.snapshot(), true));
+                let st = c.ui_state();
+                let pic_changed = !st.picture_enabled
+                    || st.picture_lighting != picture.lighting
+                    || st.picture_shadows != picture.shadows
+                    || st.picture_contrast != picture.contrast
+                    || st.picture_hue != picture.hue
+                    || st.picture_vibrance != picture.vibrance;
+                if pic_changed {
+                    let st = c.ui_state_mut();
+                    st.picture_enabled = true;
+                    st.picture_lighting = picture.lighting;
+                    st.picture_shadows = picture.shadows;
+                    st.picture_contrast = picture.contrast;
+                    st.picture_hue = picture.hue;
+                    st.picture_vibrance = picture.vibrance;
+                    c.raw_command(c.ui_state().picture_controls_command(c.snapshot(), true));
+                }
             }
             if crop != all.video.crop_idx {
                 let crop = all.video.ratio(true);

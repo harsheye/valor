@@ -869,19 +869,20 @@ pub fn poll_skip_transition(state: &mut PlayerUiState, seeking: bool) {
     }
 }
 
-pub(crate) const NOTICE_TOP: f32 = 74.;
-
-pub(crate) fn player_notice(ui: &mut Ui, text: &str, accent: Color32) {
+pub(crate) fn player_notice(
+    ui: &mut Ui, text: &str, accent: Color32, style: crate::skin_layout::PlayerStyle,
+) {
     egui::Frame::new()
-        .fill(Color32::from_rgba_unmultiplied(19, 20, 26, 242))
+        .fill(style.notice_background.unwrap_or_else(|| Color32::from_rgba_unmultiplied(19, 20, 26, 242)))
         .stroke(Stroke::new(1., Color32::from_white_alpha(34)))
-        .corner_radius(14)
+        .corner_radius(style.notice_radius)
         .inner_margin(egui::Margin::symmetric(14, 9))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 let (mark, _) = ui.allocate_exact_size(Vec2::splat(8.), Sense::hover());
                 ui.painter().circle_filled(mark.center(), 3.5, accent);
-                ui.label(RichText::new(text).size(13.5).strong().color(Color32::WHITE));
+                ui.label(RichText::new(text).size(style.notice_text_size).strong()
+                    .color(style.notice_text.unwrap_or(Color32::WHITE)));
             });
         });
 }
@@ -1039,11 +1040,12 @@ pub fn show_with_artwork<'a>(
     state.playback_notice.take_if(|(_, expires)| now >= *expires);
     if let Some((message, expires)) = &state.playback_notice {
         ui.ctx().request_repaint_after(*expires - now);
+        let style = crate::skin_layout::for_skin(&state.player_skin).player;
         egui::Area::new(ui.scope_id().with("playback_notice"))
             .order(egui::Order::Tooltip)
-            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, NOTICE_TOP))
+            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, style.notice_offset(ui.ctx().content_rect().height())))
             .interactable(false)
-            .show(ui.ctx(), |ui| player_notice(ui, message, tokens.accent));
+            .show(ui.ctx(), |ui| player_notice(ui, message, tokens.accent, style));
     }
     let requested_skin = state.player_skin.clone();
     let mut controller = crate::player_controller::PlayerController::new(
@@ -1158,11 +1160,12 @@ pub fn show(
 
     if let Some((ref msg, ts)) = state.skip_toast {
         if ts.elapsed().as_secs_f32() < 2.6 {
+            let style = crate::skin_layout::for_skin(&state.player_skin).player;
             egui::Area::new(ui.scope_id().with("skip_toast"))
                 .order(egui::Order::Foreground)
-                .anchor(Align2::CENTER_TOP, Vec2::new(0.0, NOTICE_TOP))
+                .anchor(Align2::CENTER_TOP, Vec2::new(0.0, style.notice_offset(ui.ctx().content_rect().height())))
                 .interactable(false)
-                .show(ui.ctx(), |ui| player_notice(ui, msg, tokens.accent));
+                .show(ui.ctx(), |ui| player_notice(ui, msg, tokens.accent, style));
         } else {
             state.skip_toast = None;
         }

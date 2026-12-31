@@ -170,7 +170,7 @@ pub fn icon_wrapper(
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
-/// `setting category` component (`design/screens/setting-category.txt`: 188×40, r2, pad 4, gap 8).
+/// `setting category` component (`design/screens/setting-category.txt`: compact 188×34, r4, pad 8, gap 8).
 ///
 /// Uses `icon_active` when `selected == true` (`selected=yes`) and `icon` when `false` (`selected=no`).
 pub fn setting_category(
@@ -182,23 +182,23 @@ pub fn setting_category(
     label: &str,
     selected: bool,
 ) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, 40.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 34.0), Sense::click());
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         if selected {
-            p.rect_filled(rect, CornerRadius::same(2), tk.bg_a1);
+            p.rect_filled(rect, CornerRadius::same(4), tk.bg_a1);
         } else if resp.hovered() {
-            p.rect_filled(rect, CornerRadius::same(2), tk.bg_a2);
+            p.rect_filled(rect, CornerRadius::same(4), tk.bg_a2);
         }
         let icon_name = if selected { icon_active } else { icon };
         let fg = if selected { tk.fg_1 } else { tk.fg_a2 };
-        let icon_center = pos2(rect.left() + 4.0 + 16.0, rect.center().y);
-        draw_svg_icon(p, icon_center, 32.0, if selected { tk.accent_main } else { tk.fg_a2 }, icon_name);
+        let icon_center = pos2(rect.left() + 10.0 + 10.0, rect.center().y);
+        draw_svg_icon(p, icon_center, 20.0, if selected { tk.accent_main } else { tk.fg_a2 }, icon_name);
         p.text(
-            pos2(rect.left() + 44.0, rect.center().y),
+            pos2(rect.left() + 38.0, rect.center().y),
             Align2::LEFT_CENTER,
             label,
-            fonts::inter_regular(14.0),
+            fonts::inter_regular(13.5),
             fg,
         );
     }

@@ -1361,7 +1361,7 @@ fn vlc_transport_and_feedback() {
     };
     let mut last = run(&snap, Pos2::ZERO, None);
     let gain = ctx.read_response(Id::unique("vlc_gain")).unwrap().rect;
-    let control = "right_sidebar";
+    let control = "queue";
     let index = bar::default_custom_controls().iter().position(|id| id == control).unwrap();
     let lists = ctx.read_response(Id::unique(("vlc_ubar", index, control))).unwrap().rect;
     for pos in [gain.right_center() - Vec2::new(2., 0.), lists.center()] {
@@ -1459,7 +1459,7 @@ fn vlc_settings_and_playlist_send_player_commands() {
         let mut commands = Vec::new();
         let mut opened = None;
         let mut targets = std::collections::HashMap::new();
-        let control = if settings { "playback_settings" } else { "right_sidebar" };
+        let control = if settings { "playback_settings" } else { "queue" };
         let index = bar::default_custom_controls().iter().position(|id| id == control).unwrap();
         let mut warmup = ctx.run_ui(
             egui::RawInput {

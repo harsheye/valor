@@ -329,9 +329,25 @@ fn video_filters(ui: &mut Ui, t: &Theme, c: &mut PlayerController<'_>, o: &mut O
                 false
             }
         };
+        let dragging = ui.ctx().input(|i| i.pointer.primary_down());
+        let send_id = id.with("vlc_quick_vfx_last_send");
+        let pending_id = id.with("vlc_quick_vfx_pending");
         if changed {
             c.ui_state_mut().video_effects = fx.clone();
-            c.raw_command(Cmd::SetVideoEffects { token, effects: fx });
+            ui.ctx().data_mut(|d| d.insert_temp(pending_id, true));
+        }
+        if ui.ctx().data(|d| d.get_temp::<bool>(pending_id)).unwrap_or(false) {
+            let now = ui.ctx().input(|i| i.time);
+            let last = ui.ctx().data(|d| d.get_temp::<f64>(send_id)).unwrap_or(-1.0);
+            if !dragging || now - last >= 0.12 {
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(send_id, now);
+                    d.insert_temp(pending_id, false);
+                });
+                c.raw_command(Cmd::SetVideoEffects { token, effects: fx });
+            } else {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(120));
+            }
         }
         ui.add_space(20.);
     }
@@ -585,9 +601,25 @@ fn audio_filters(ui: &mut Ui, t: &Theme, c: &mut PlayerController<'_>, o: &mut O
         }
         ui.add_space(20.);
     }
+    let dragging = ui.ctx().input(|i| i.pointer.primary_down());
+    let send_id = id.with("vlc_quick_afx_last_send");
+    let pending_id = id.with("vlc_quick_afx_pending");
     if changed {
         c.ui_state_mut().audio_effects = fx.clone();
-        c.raw_command(Cmd::SetAudioEffects { token, effects: fx });
+        ui.ctx().data_mut(|d| d.insert_temp(pending_id, true));
+    }
+    if ui.ctx().data(|d| d.get_temp::<bool>(pending_id)).unwrap_or(false) {
+        let now = ui.ctx().input(|i| i.time);
+        let last = ui.ctx().data(|d| d.get_temp::<f64>(send_id)).unwrap_or(-1.0);
+        if !dragging || now - last >= 0.12 {
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(send_id, now);
+                d.insert_temp(pending_id, false);
+            });
+            c.raw_command(Cmd::SetAudioEffects { token, effects: fx });
+        } else {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(120));
+        }
     }
     let pitch = o.pitch.get_or_insert(4.);
     let r = row(ui, t, "Adjust Pitch", 37.);

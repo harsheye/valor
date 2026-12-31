@@ -828,7 +828,10 @@ pub(crate) fn render_unified_media_card(
     }
 
     let explorer = scope_salt == "this_pc";
-    let tile_radius = CornerRadius::same(4);
+    let style = crate::skin_layout::for_skin(&state.settings.skin_id);
+    let tile_radius = CornerRadius::same(style.tile_radius);
+    let title_font = FontId::proportional(if explorer { 14. } else { style.title_size });
+    let focus = style.focus_color.unwrap_or(tokens.accent);
     let details = state.tmdb_library_details.get(card.fingerprint).filter(|_| !gallery || card.is_remote);
     if let Some(info) = details.filter(|_|!netflix) {
         let cast = info.cast.iter().map(|p| p.name.as_str()).take(6).collect::<Vec<_>>().join(", ");
@@ -878,15 +881,15 @@ pub(crate) fn render_unified_media_card(
     if !loading {
         if let Some(p) = card.progress {
             if p > 0.0 {
-                crate::ui_kit::tile_progress(ui.painter(), thumb_rect, 4, p, if netflix { NETFLIX_RED } else { tokens.accent });
+                crate::ui_kit::tile_progress(ui.painter(), thumb_rect, style.tile_radius, p, if netflix { NETFLIX_RED } else { tokens.accent });
             }
         }
         ui.painter().rect_stroke(
             thumb_rect,
             tile_radius,
             Stroke::new(
-                1.0,
-                if response.hovered() { tokens.accent } else { tokens.divider },
+                style.border_width,
+                if response.hovered() || response.has_focus() { focus } else { tokens.divider },
             ),
             StrokeKind::Inside,
         );
@@ -1033,15 +1036,15 @@ pub(crate) fn render_unified_media_card(
     let disp_title = crate::ui_helpers::truncate_text_exact(
         ui.painter(),
         card.title,
-        FontId::proportional(if explorer { 14. } else { 13. }),
+        title_font.clone(),
         title_max_w,
     );
     ui.painter().text(
         egui::pos2(card_rect.min.x, title_y + 9.0),
         Align2::LEFT_CENTER,
         disp_title,
-        FontId::proportional(if explorer { 14. } else { 13. }),
-        if response.hovered() { tokens.accent } else { tokens.text_primary },
+        title_font,
+        if response.hovered() { focus } else { style.title_color.unwrap_or(tokens.text_primary) },
     );
 
     media_menu(&d_resp, card.file_path, card.fingerprint, &mut state.selected_media_info,
@@ -1633,12 +1636,9 @@ fn render_movie_grid(
         return;
     }
     let netflix = state.settings.skin_id.eq_ignore_ascii_case("netflix");
-    let gap = 16.0;
     let tiles = state.series_tiles;
-    let min_w = if tiles { 152. } else if netflix { 210. } else { 190. };
-    let columns = (((grid_w + gap) / (min_w + gap)).floor() as usize).max(1);
-    let max_w = if tiles { if netflix { 225. } else { 240. } } else if netflix { 380. } else { 400. };
-    let card_w = ((grid_w - (columns - 1) as f32 * gap) / columns as f32).min(max_w);
+    let media = crate::skin_layout::for_skin(&state.settings.skin_id).media;
+    let (columns, card_w, gap) = media.grid(grid_w, tiles, false, netflix);
     let poster_h = (card_w * if tiles { 1.5 } else { 0.5625 }).round();
     let row_h = poster_h + if netflix { 50. } else { 74. };
     let rows = movies.len().div_ceil(columns);
@@ -1888,11 +1888,8 @@ fn render_series_grid(
     let netflix = state.settings.skin_id.eq_ignore_ascii_case("netflix");
     let tiles = state.series_tiles;
     let grid_w = (ui.available_width() - right_pad).max(1.);
-    let gap = if tiles { 18. } else { 16. };
-    let min_w = if tiles { 152. } else if netflix { 210. } else { 206. };
-    let columns = (((grid_w + gap) / (min_w + gap)).floor() as usize).max(1);
-    let max_w = if tiles { if netflix { 225. } else { 240. } } else if netflix { 380. } else { 400. };
-    let card_w = ((grid_w + gap) / columns as f32 - gap).min(max_w);
+    let media = crate::skin_layout::for_skin(&state.settings.skin_id).media;
+    let (columns, card_w, gap) = media.grid(grid_w, tiles, true, netflix);
     let card_h = (card_w * if tiles { 1.5 } else { 9. / 16. }).round();
     let rows = series.len().div_ceil(columns);
     let total_rows = if rows > 0 { rows + 1 } else { 0 };
@@ -2210,11 +2207,7 @@ pub fn render_library(
     textures: &mut LruTextureCache,
 ) -> ShellAction {
     let available = outer_ui.max_rect();
-    let pad_x = if available.width() >= 1100.0 {
-        28.0
-    } else {
-        20.0
-    };
+    let pad_x = crate::skin_layout::for_skin(&state.settings.skin_id).media.page_inset(available.width());
     let page_rect = Rect::from_min_max(
         egui::pos2(available.left()+pad_x,available.top()+if state.settings.skin_id.eq_ignore_ascii_case("netflix"){16.}else{10.}),
         egui::pos2(available.right(), available.bottom()),
@@ -3622,7 +3615,7 @@ fn render_series_detail_page(
                 .unwrap_or(0);
             let max_ep = tmdb_season_cnt.max(local_max_ep);
             if tiles {
-                let gap = 14.0_f32;
+                let gap = crate::skin_layout::for_skin(&state.settings.skin_id).media.episode_gap;
                 let avail_w = ui.available_width().max(220.0);
                 let target_w = 248.0_f32;
                 let cols = (((avail_w + gap) / (target_w + gap)).round() as usize).clamp(1, 8);
@@ -4038,6 +4031,7 @@ mod series_detail_tests {
         let ctx = egui::Context::default();
         crate::cnx_theme::install_cnx_fonts(&ctx);
         let mut state = crate::shell_state::ShellState::new();
+        state.settings.skin_id = "amber-dark".into();
         state.library_tab = crate::view_models::LibraryTab::Movies;
         let tokens = crate::shell_tokens::ShellTokens::from_accent_and_mode("orchid", "dark", false);
         let mut textures = crate::texture_cache::LruTextureCache::new();

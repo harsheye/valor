@@ -11,12 +11,14 @@ use valor_core::models::PlaybackPosition;
 use crate::skins::vlc::{
     fonts, icons::draw_svg_icon,
 };
-pub(super) const HEADER: f32 = 40.;
+fn metrics() -> crate::skin_layout::Layout {
+    crate::skin_layout::for_skin("vlc")
+}
 const ACCENT: Color32 = crate::skins::vlc::tokens::raw::DARK_ACCENT_MAIN;
 type Positions = HashMap<String, PlaybackPosition>;
 
-fn inset(_: f32) -> f32 {
-    20.
+fn inset(width: f32) -> f32 {
+    metrics().media.page_inset(width)
 }
 fn bold(_: &Ui, size: f32) -> FontId {
     fonts::inter_semibold(size)
@@ -100,7 +102,7 @@ pub(crate) fn action_button(ui: &mut Ui, r: Rect, label: &str, primary: bool) ->
     resp.clicked()
 }
 pub(super) fn header(ui: &mut Ui, screen: Rect, state: &mut ShellState, action: &mut ShellAction) {
-    let bar = Rect::from_min_size(screen.min, vec2(screen.width(), HEADER));
+    let bar = Rect::from_min_size(screen.min, vec2(screen.width(), metrics().bar_height));
     let drag = ui.interact(
         bar.shrink(7.),
         Id::unique("vlc_drag"),
@@ -118,7 +120,7 @@ pub(super) fn header(ui: &mut Ui, screen: Rect, state: &mut ShellState, action: 
 fn navigation(ui: &mut Ui, bar: Rect, state: &mut ShellState, action: &mut ShellAction, mac: bool) {
     let pal = shell_palette(ui, state);
     let tk = pal.tokens;
-    ui.painter().rect_filled(bar, 0, tk.bg_a3_transparent);
+    ui.painter().rect_filled(bar, 0, metrics().bar_bg.unwrap_or(tk.bg_a3_transparent));
     let x = bar.left() + if mac { 99. } else { 25. };
     let y = bar.center().y;
     let home = ui.interact(Rect::from_center_size(pos2(x,y), vec2(32.,32.)),
@@ -151,38 +153,14 @@ fn navigation(ui: &mut Ui, bar: Rect, state: &mut ShellState, action: &mut Shell
     }
     let left = x + 104.;
     let right = bar.right() - if mac { 96. } else { 254. };
-    if state.selected_nav == NavItem::Library && owns_page(ui, state)
-        && !state.in_settings() && state.library_tab != LibraryTab::Playlists && right - left >= 96. {
-        let labels = right - left >= 312.;
-        let width = if labels { 104. } else { 32. };
-        let start = (bar.center().x - width * 1.5).clamp(left, right - width * 3.);
-        for (i, (tab, label, icon)) in [
-            (LibraryTab::Videos, "Videos", "videos"),
-            (LibraryTab::Movies, "Movies", "video"),
-            (LibraryTab::Series, "Series", "tv"),
-        ].into_iter().enumerate() {
-            let rect = Rect::from_center_size(pos2(start + width * (i as f32 + 0.5), y), vec2(width, 32.));
-            let hit = ui.interact(rect, Id::unique(("vlc_tab", label)), Sense::click())
-                .on_hover_cursor(CursorIcon::PointingHand);
-            let color = if tab == state.library_tab || hit.hovered() || hit.has_focus() { tk.accent_main } else { tk.fg_a2 };
-            draw_svg_icon(ui.painter(), if labels { rect.left_center() + vec2(16., 0.) } else { rect.center() }, 20., color, icon);
-            if labels {
-                ui.painter().text(rect.left_center() + vec2(32., 0.), Align2::LEFT_CENTER, label, fonts::inter_regular(14.), color);
-            }
-            if hit.clicked() {
-                state.library_tab = tab;
-                state.library_tab_user_picked = true;
-            }
-            if !labels { hit.on_hover_text(label); }
-        }
-    } else if bar.center().x > left + 24. && bar.center().x < right - 24. {
-    ui.painter().text(
-        bar.center(),
-        Align2::CENTER_CENTER,
-        "Valor",
-        fonts::inter_regular(14.),
-        tk.fg_a2,
-    );
+    if bar.center().x > left + 24. && bar.center().x < right - 24. {
+        ui.painter().text(
+            bar.center(),
+            Align2::CENTER_CENTER,
+            "Valor",
+            fonts::inter_regular(14.),
+            tk.fg_a2,
+        );
     }
     for (name, cx) in [
         ("more", x + 80.),
@@ -272,13 +250,13 @@ pub(super) fn rail(
     let pal = shell_palette(ui, state);
     let tk = pal.tokens;
     let collapsed = rail_collapsed(ui, state, body.width());
-    let w = if collapsed { 60. } else { 216. };
+    let w = if collapsed { metrics().rail_width } else { 216. };
     let panel = Rect::from_min_size(body.min, vec2(w, body.height()));
-    ui.painter().rect_filled(panel, 0, tk.bg_a5);
+    ui.painter().rect_filled(panel, 0, metrics().sidebar_bg.unwrap_or(tk.bg_a5));
     // Keep the separator inside the rail so the adjacent pane cannot cover it.
     ui.painter().vline(panel.right() - 0.5, panel.y_range(), Stroke::new(1., tk.divider_bright));
     let mut child = ui.new_child(
-        UiBuilder::new().max_rect(panel.shrink2(vec2(if w > 60. { 10. } else { 4. }, 12.))),
+        UiBuilder::new().max_rect(panel.shrink2(vec2(if collapsed { 4. } else { 10. }, 12.))),
     );
     egui::ScrollArea::vertical()
         .id_salt("vlc_library_rail")
@@ -339,7 +317,7 @@ pub(super) fn rail(
                     if on { selected } else { icon },
                 );
                 let resp = if collapsed { resp.on_hover_text(label) } else { resp };
-                if w > 60. {
+                if !collapsed {
                     ui.painter().text(
                         r.left_center() + vec2(38., 0.),
                         Align2::LEFT_CENTER,
@@ -348,13 +326,79 @@ pub(super) fn rail(
                         if on { tk.fg_2 } else { tk.fg_a2 },
                     );
                 }
+                let music_exp_id = Id::unique("vlc_music_nav_expanded");
+                let music_expanded = ui
+                    .data(|d| d.get_temp::<bool>(music_exp_id))
+                    .unwrap_or(state.selected_nav == NavItem::Music);
+                if nav == NavItem::Music && !collapsed {
+                    let chev_r = Rect::from_center_size(r.right_center() - vec2(14., 0.), vec2(20., 20.));
+                    draw_svg_icon(
+                        ui.painter(),
+                        chev_r.center(),
+                        14.,
+                        if on { pal.accent } else { tk.fg_a3 },
+                        if music_expanded { "chevron-down" } else { "chevron-right" },
+                    );
+                }
                 if resp.clicked() {
                     if label == "Add item" {
                         *action = ShellAction::OpenFilePicker;
                         continue;
                     }
+                    if nav == NavItem::Music && !collapsed {
+                        let next_exp = if state.selected_nav == NavItem::Music {
+                            !music_expanded
+                        } else {
+                            true
+                        };
+                        ui.data_mut(|d| d.insert_temp(music_exp_id, next_exp));
+                    }
                     select_page(ui.ctx(), state, nav, tab);
                     *action = ShellAction::SelectNav(nav);
+                }
+                if nav == NavItem::Music && !collapsed && music_expanded {
+                    for (sub_idx, (sub_label, sub_icon)) in [
+                        ("Tracks", "music"),
+                        ("Favourites", "favorite"),
+                        ("Queue", "lists"),
+                        ("Playlists", "playlist"),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let sub_on = state.selected_nav == NavItem::Music
+                            && state.selected_folder.is_none()
+                            && state.music_tab == sub_idx;
+                        let (sr, sresp) = ui.allocate_exact_size(
+                            vec2(ui.available_width(), 32.),
+                            Sense::click(),
+                        );
+                        let sresp = sresp.on_hover_cursor(CursorIcon::PointingHand);
+                        let pill = Rect::from_min_max(sr.min + vec2(16., 1.), sr.max - vec2(2., 1.));
+                        if sub_on || sresp.hovered() {
+                            ui.painter().rect_filled(pill, 4, tk.bg_a1);
+                        }
+                        draw_svg_icon(
+                            ui.painter(),
+                            pill.left_center() + vec2(14., 0.),
+                            16.,
+                            if sub_on { pal.accent } else { tk.fg_a3 },
+                            sub_icon,
+                        );
+                        ui.painter().text(
+                            pill.left_center() + vec2(32., 0.),
+                            Align2::LEFT_CENTER,
+                            sub_label,
+                            fonts::inter_regular(13.),
+                            if sub_on { tk.fg_1 } else { tk.fg_a2 },
+                        );
+                        if sresp.clicked() {
+                            state.selected_nav = NavItem::Music;
+                            state.selected_folder = None;
+                            state.music_tab = sub_idx;
+                            *action = ShellAction::SelectNav(NavItem::Music);
+                        }
+                    }
                 }
             }
         });
@@ -462,7 +506,7 @@ pub(super) fn page(
             }
             return;
         }
-        let count = column_count(w, pad, 4);
+        let count = column_count(w, pad, 4, metrics().tile_gap);
         if !cards.is_empty() {
             shelf_heading(ui, w, pad, "Continue Watching");
             cards.sort_by_key(|card| !card.in_progress());
@@ -478,8 +522,9 @@ pub(super) fn page(
                 &mut action,
             );
         }
-        let n = column_count(w, pad, 6);
-        let side = (w - 2. * pad + 16.) / n as f32 - 16.;
+        let gap = metrics().square_gap;
+        let n = column_count(w, pad, 6, gap);
+        let side = ((w - 2. * pad + gap) / n as f32 - gap).max(1.);
         for audio in [true, false] {
             let len = if audio {
                 s.music_search.len()
@@ -502,14 +547,14 @@ pub(super) fn page(
             let (line, _) = ui.allocate_exact_size(vec2(w, side + 60.), Sense::hover());
             for i in 0..n.min(len) {
                 let r = Rect::from_min_size(
-                    line.min + vec2(pad + i as f32 * (side + 16.), 0.),
+                    line.min + vec2(pad + i as f32 * (side + gap), 0.),
                     egui::Vec2::splat(side),
                 );
                 let h = ui
                     .interact(r, ui.scope_id().with((audio, i)), Sense::click())
                     .on_hover_cursor(CursorIcon::PointingHand);
                 ui.painter()
-                    .rect_filled(r, 6, if h.hovered() { tk.bg_a1 } else { tk.bg_a4 });
+                    .rect_filled(r, metrics().square_radius, if h.hovered() { tk.bg_a1 } else { tk.bg_a4 });
                 draw_svg_icon(
                     ui.painter(),
                     r.center(),
@@ -695,12 +740,12 @@ impl<'a> Card<'a> {
         }
     }
 }
-fn column_count(w: f32, pad: f32, max_cols: usize) -> usize {
-    let available = (w - 2. * pad + 17.).max(1.);
+fn column_count(w: f32, pad: f32, max_cols: usize, gap: f32) -> usize {
+    let available = (w - 2. * pad + gap).max(1.);
     let target = (available / 216.).floor() as usize;
     // Wide windows gain columns instead of stretching a fixed number of cards.
     let max_width = if max_cols >= 6 { 216. } else { 320. };
-    target.clamp(1, max_cols).max((available / (max_width + 16.)).ceil() as usize)
+    target.clamp(1, max_cols).max((available / (max_width + gap)).ceil() as usize)
 }
 fn shelf_heading(ui: &mut Ui, width: f32, pad: f32, title: &str) {
     let (rect, _) = ui.allocate_exact_size(vec2(width, 47.), Sense::hover());
@@ -726,8 +771,10 @@ fn grid(
     action: &mut ShellAction,
 ) {
     let videos = s.selected_nav == NavItem::Library && s.library_tab == LibraryTab::Videos;
-    let cols = column_count(w, pad, max_cols);
-    let width = (w - 2. * pad + 17.) / cols as f32 - 17.;
+    let style = metrics();
+    let gap = style.tile_gap;
+    let cols = column_count(w, pad, max_cols, gap);
+    let width = ((w - 2. * pad + gap) / cols as f32 - gap).max(1.);
     let height = width * 9. / 16.;
     for chunk in cards.chunks(cols) {
         let (row, _) = ui.allocate_exact_size(
@@ -739,7 +786,7 @@ fn grid(
         }
         for (index, &card) in chunk.iter().enumerate() {
             let r = Rect::from_min_size(
-                row.min + vec2(pad + index as f32 * (width + 17.), 0.),
+                row.min + vec2(pad + index as f32 * (width + gap), 0.),
                 vec2(width, height),
             );
             let resp = ui
@@ -765,16 +812,16 @@ fn grid(
                 card.art(ui, s, cache)
             };
             if let Some(tex) = art.as_ref() {
-                crate::design_tokens::paint_cover_image(ui, tex, r, CornerRadius::same(9));
+                crate::design_tokens::paint_cover_image(ui, tex, r, CornerRadius::same(style.artwork_radius));
             } else {
                 let tk = shell_palette(ui, s).tokens;
-                ui.painter().rect_filled(r, 8, tk.bg_a4);
+                ui.painter().rect_filled(r, style.tile_radius, tk.bg_a4);
                 draw_svg_icon(ui.painter(), r.center(), 32., tk.fg_a3, "play");
             }
             if !videos && (resp.hovered() || resp.has_focus()) {
-                let accent = shell_palette(ui, s).accent;
+                let accent = style.focus_color.unwrap_or_else(|| shell_palette(ui, s).accent);
                 ui.painter()
-                    .rect_stroke(r, 8, Stroke::new(2., accent), StrokeKind::Outside);
+                    .rect_stroke(r, style.tile_radius, Stroke::new(style.border_width, accent), StrokeKind::Outside);
             }
             if resp.clicked() {
                 crate::motion::origin(ui.ctx(), r, art.as_ref());
@@ -836,9 +883,9 @@ fn grid(
                 r.left_bottom() + vec2(0., 28.),
                 width,
                 card.title(),
-                15.,
+                style.title_size,
                 true,
-                crate::skins::vlc::palette(ui).text_primary,
+                style.title_color.unwrap_or_else(|| crate::skins::vlc::palette(ui).text_primary),
             );
             text(
                 ui,
@@ -853,36 +900,38 @@ fn grid(
     }
 }
 fn view_toggle_icons(ui: &mut Ui, right_x: f32, cy: f32, is_grid: bool) -> Option<bool> {
-    let mut picked = None;
-    for (idx, grid_mode) in [(0, true), (1, false)] {
-        let cx = right_x - 14. - (1 - idx) as f32 * 30.;
-        let r = Rect::from_center_size(pos2(cx, cy), vec2(30., 30.));
-        let resp = ui
-            .interact(r, ui.next_auto_id().with(("vlc_view", idx)), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text(if grid_mode { "Grid view" } else { "List view" });
-        ui.skip_ahead_auto_ids(1);
-        let active = is_grid == grid_mode;
-        if active { ui.painter().rect_filled(r, 5, crate::skins::vlc::palette(ui).tokens.bg_accent_bright); }
-        let col = if active {
-            crate::skins::vlc::palette(ui).accent
-        } else if resp.hovered() || resp.has_focus() {
-            crate::skins::vlc::palette(ui).accent
+    let r = Rect::from_center_size(pos2(right_x - 16., cy), vec2(32., 32.));
+    let resp = ui
+        .interact(r, ui.next_auto_id().with("vlc_view_toggle"), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(if is_grid {
+            "Switch to list view"
         } else {
-            crate::skins::vlc::palette(ui).text_secondary
-        };
-        draw_svg_icon(
-            ui.painter(),
-            r.center(),
-            20.,
-            col,
-            if grid_mode { "grid" } else { "list" },
-        );
-        if resp.clicked() {
-            picked = Some(grid_mode);
-        }
-    }
-    picked
+            "Switch to tile view"
+        });
+    ui.skip_ahead_auto_ids(1);
+    let pal = crate::skins::vlc::palette(ui);
+    ui.painter().rect_filled(
+        r,
+        6,
+        if resp.hovered() {
+            pal.tokens.bg_a1
+        } else {
+            pal.tokens.bg_accent_bright
+        },
+    );
+    draw_svg_icon(
+        ui.painter(),
+        r.center(),
+        18.,
+        if resp.hovered() || is_grid {
+            pal.accent
+        } else {
+            pal.text_primary
+        },
+        if is_grid { "grid" } else { "list" },
+    );
+    resp.clicked().then_some(!is_grid)
 }
 
 fn videos_page(
@@ -927,12 +976,12 @@ fn videos_page(
         };
     }
 
-    let sort_r = Rect::from_center_size(pos2(hdr.right() - pad - 78., cy), vec2(32., 32.));
+    let sort_r = Rect::from_center_size(pos2(hdr.right() - pad - 52., cy), vec2(32., 32.));
     let sort_resp = ui.interact(sort_r, Id::unique("vlc_videos_sort_btn"), Sense::click());
     draw_svg_icon(
         ui.painter(),
         sort_r.center(),
-        24.,
+        20.,
         crate::skins::vlc::palette(ui).text_primary,
         if sort_mode == 0 {
             "sort"
@@ -952,7 +1001,7 @@ fn videos_page(
             }
         });
 
-    let play_all_r = Rect::from_min_size(pos2(sort_r.left() - 128., cy - 19.), vec2(114., 38.));
+    let play_all_r = Rect::from_min_size(pos2(sort_r.left() - 124., cy - 17.), vec2(110., 34.));
     if action_button(ui, play_all_r, "▶  Play all", true) {
         let paths: Vec<PathBuf> = movies
             .iter()
@@ -960,6 +1009,46 @@ fn videos_page(
             .collect();
         if !paths.is_empty() {
             *action = ShellAction::PlayFolder(paths);
+        }
+    }
+
+    // Segmented Videos | Movies | Series tabs on the RIGHT side (left of Play all).
+    let tk_tabs = crate::skins::vlc::palette(ui).tokens;
+    let tab_w = 72.;
+    let seg_w = tab_w * 3. + 6.;
+    if play_all_r.left() - (hdr.left() + pad + 140.) >= seg_w + 12. {
+        let seg_r = Rect::from_min_size(pos2(play_all_r.left() - seg_w - 14., cy - 17.), vec2(seg_w, 34.));
+        ui.painter().rect_filled(seg_r, 8, tk_tabs.bg_a2);
+        ui.painter().rect_stroke(seg_r, 8, Stroke::new(1., tk_tabs.divider_dim), StrokeKind::Inside);
+        for (i, (tab, label)) in [
+            (LibraryTab::Videos, "Videos"),
+            (LibraryTab::Movies, "Movies"),
+            (LibraryTab::Series, "Series"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let tr = Rect::from_min_size(seg_r.min + vec2(3. + i as f32 * tab_w, 3.), vec2(tab_w, 28.));
+            let active_tab = s.library_tab == tab;
+            let hit = ui
+                .interact(tr, Id::unique(("vlc_right_tab", label)), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            if active_tab {
+                ui.painter().rect_filled(tr, 6, tk_tabs.accent_main);
+            } else if hit.hovered() {
+                ui.painter().rect_filled(tr, 6, tk_tabs.bg_a1);
+            }
+            ui.painter().text(
+                tr.center(),
+                Align2::CENTER_CENTER,
+                label,
+                fonts::inter_medium(12.5),
+                if active_tab { Color32::WHITE } else { tk_tabs.fg_a2 },
+            );
+            if hit.clicked() {
+                s.library_tab = tab;
+                s.library_tab_user_picked = true;
+            }
         }
     }
 
@@ -1457,13 +1546,19 @@ fn network_or_folders(
 #[test]
 fn vlc_tiles_stay_bounded_on_wide_displays() {
     for w in [640., 1064., 1920., 3440., 5120.] {
-        for (limit, cap) in [(4, 320.), (5, 320.), (6, 216.)] {
-            let cols = column_count(w, 20., limit);
-            let width = (w - 40. + 16.) / cols as f32 - 16.;
+        for (limit, cap, gap) in [
+            (4, 320., metrics().tile_gap),
+            (5, 320., metrics().tile_gap),
+            (6, 216., metrics().square_gap),
+            (6, 216., 0.),
+            (6, 216., 32.),
+        ] {
+            let cols = column_count(w, 20., limit, gap);
+            let width = (w - 40. + gap) / cols as f32 - gap;
             assert!(width > 0. && width <= cap);
         }
     }
-    assert_eq!(column_count(1064., 20., 4), 4);
+    assert_eq!(column_count(1064., 20., 4, metrics().tile_gap), 4);
 }
 
 #[test]
@@ -1489,13 +1584,13 @@ fn vlc_settings_retains_rail_and_home_in_light_mode() {
             let pal = shell_palette(ui, &state);
             assert!(!pal.is_dark && pal.tokens.fg_1.r() < pal.surface.r());
             let mut action = ShellAction::None;
-            let body = Rect::from_min_max(pos2(0.,HEADER), screen.max);
+            let body = Rect::from_min_max(pos2(0.,metrics().bar_height), screen.max);
             let content = rail(ui, body, &mut state, &mut action);
             assert_eq!(content.left(),216.);
             assert_eq!(content.height(),body.height());
             let mut pane = ui.new_child(UiBuilder::new().max_rect(content));
             crate::settings_page::render(&mut pane, &mut state, &tokens, &icons);
-            navigation(ui, Rect::from_min_size(Pos2::ZERO, vec2(1280.,HEADER)), &mut state, &mut action, true);
+            navigation(ui, Rect::from_min_size(Pos2::ZERO, vec2(1280.,metrics().bar_height)), &mut state, &mut action, true);
         });
         out.textures_delta.clear();
         if press == Some(true) {
@@ -1539,7 +1634,7 @@ fn vlc_actions_stay_clear_of_platform_controls() {
                 |ui| {
                     navigation(
                         ui,
-                        Rect::from_min_size(Pos2::ZERO, vec2(width, HEADER)),
+                        Rect::from_min_size(Pos2::ZERO, vec2(width, metrics().bar_height)),
                         &mut state,
                         &mut ShellAction::None,
                         mac,
