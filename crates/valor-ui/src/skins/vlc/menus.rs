@@ -754,8 +754,8 @@ pub(super) fn menu(
     }
 }
 
-fn media_information(ui: &mut Ui, c: &mut PlayerController<'_>, pal: &VlcPalette) {
-    use crate::media_stats::{can_download, fmt_bytes, stats_buffer_ahead, transfer_labels};
+fn media_information(ui: &mut Ui, c: &mut PlayerController<'_>, pal: &VlcPalette) -> bool {
+    use crate::media_stats::{can_download, fmt_bytes, buffer_times, transfer_labels};
     let snap = c.snapshot();
     let player = c.ui_state();
     let meta = player.stats_meta.as_ref();
@@ -774,11 +774,33 @@ fn media_information(ui: &mut Ui, c: &mut PlayerController<'_>, pal: &VlcPalette
             });
         });
     };
-    ui.label(RichText::new(if remote { "Stream Stats" } else { "Media information" }).font(fonts::inter_medium(20.)).color(pal.text_primary));
-    ui.separator();
     let mut download = false;
+    let mut close = false;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(if remote { "Stream Stats" } else { "Media information" }).font(fonts::inter_medium(20.)).color(pal.text_primary));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let mut action = |icon: &str, label: &str| {
+                let (_, rect) = ui.allocate_space(vec2(30., 32.));
+                let resp = ui.interact(rect, Id::unique(("vlc_stats_action", label)), Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand).on_hover_text(label);
+                if resp.hovered() || resp.has_focus() { ui.painter().rect_filled(rect, 4, pal.hover); }
+                icons::draw_svg_icon(ui.painter(), rect.center(), 20., pal.text_primary, icon);
+                resp.clicked()
+            };
+            close = action("close", "Close");
+            let url = meta.filter(|m| m.url.is_remote && !m.original_url.is_empty()).map(|m| m.original_url.as_str())
+                .or_else(|| snap.path.as_deref().filter(|p| valor_player::is_network_source(p)).and_then(|p| p.to_str()));
+            let copy = url.is_some() && action("link", "Copy original URL");
+            if can_download(snap) || player.downloading {
+                let label = if !player.downloading { "Download" } else if player.download_is_resumable { "Pause download" } else { "Cancel download" };
+                download = action(if player.downloading { "stop" } else { "download" }, label);
+            }
+            if let Some(url) = url.filter(|_| copy) { ui.ctx().copy_text(url.to_owned()); }
+        });
+    });
+    ui.separator();
     egui::ScrollArea::vertical().id_salt(("vlc_media_info",snap.token))
-        .max_height((ui.ctx().content_rect().height() - 184.).clamp(80., 580.))
+        .max_height((ui.ctx().content_rect().height() - 112.).clamp(80., 580.))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 6.;
@@ -805,24 +827,13 @@ fn media_information(ui: &mut Ui, c: &mut PlayerController<'_>, pal: &VlcPalette
                         row(ui, "Media average", &format!("{}/s", fmt_bytes(stats.media_bytes_per_second)));
                     }
                     row(ui, "Contiguous cache", &if stats.ready_bytes == 0 { "0 B".into() } else { fmt_bytes(stats.ready_bytes) });
-                    row(ui, "Cache hits", &stats.cache_hits.to_string());
                     row(ui, "Range retries", &stats.retries.to_string());
                     if stats.cooldown_secs > 0 { row(ui, "Retry wait", &format!("{}s", stats.cooldown_secs)); }
                 }
-                let ahead = stats_buffer_ahead(snap);
-                row(ui, "Buffer ahead", &if snap.remote_starving && ahead == 0. { "Starving".into() } else { format!("{ahead:.1}s") });
-                ui.horizontal_wrapped(|ui| {
-                    if can_download(snap) || player.downloading {
-                        let name = if !player.downloading { "Download" } else if player.download_is_resumable { "Pause download" } else { "Cancel download" };
-                        download = components::button(ui, &pal.tokens, 180., Some(if player.downloading { "stop" } else { "download" }), name, false).clicked();
-                    }
-                    if let Some(m) = meta.filter(|m| m.url.is_remote && !m.original_url.is_empty()) {
-                        if components::button(ui, &pal.tokens, 112., None, "Copy URL", false)
-                            .on_hover_text("Copy original link, including any access token").clicked() {
-                            ui.ctx().copy_text(m.original_url.clone());
-                        }
-                    }
-                });
+                let (ahead, total, back) = buffer_times(snap);
+                row(ui, "Playhead buffer", &if snap.remote_starving && ahead == 0. { "Starving".into() } else { format!("{ahead:.1}s") });
+                row(ui, "Total buffer", &format!("{total:.1}s"));
+                row(ui, "Back buffer", &format!("{back:.1}s"));
                 if !player.download_message.is_empty() { ui.label(&player.download_message); }
             }
             ui.add_space(6.);
@@ -846,6 +857,7 @@ fn media_information(ui: &mut Ui, c: &mut PlayerController<'_>, pal: &VlcPalette
             if snap.tracks.is_empty() && snap.video_width == 0 { ui.label("Track details unavailable"); }
         });
     if download { c.action_mut().download_clicked = true; }
+    close
 }
 
 pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut VlcState) {
@@ -916,7 +928,7 @@ pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut V
         egui::Frame::new()
             .fill(pal.panel)
             .stroke(Stroke::new(1., pal.border))
-            .inner_margin(20)
+            .inner_margin(if dialog == Dialog::Info { egui::Margin { left: 16, right: 4, top: 8, bottom: 8 } } else { egui::Margin::same(20) })
             .corner_radius(12)
     });
     let modal = if dialog == Dialog::Info {
@@ -1567,7 +1579,7 @@ pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut V
                     ui.label(RichText::new("Playback powered by mpv").color(pal.text_secondary));
                 });
             }
-            Dialog::Info => media_information(ui, c, &pal),
+            Dialog::Info => { close = media_information(ui, c, &pal); return; }
             Dialog::Messages => {
                 ui.heading("Playback status");
                 ui.label(format!(

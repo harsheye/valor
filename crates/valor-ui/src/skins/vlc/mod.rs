@@ -1131,13 +1131,11 @@ fn vlc_remote_download_opens_and_dispatches() {
                 for text in ["Decoder drops", "2.5 Mb/s"] {
                     assert_eq!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == text)), !busy, "{text}");
                 }
-                for expected in ["Stream Stats", "Network & buffer", "Download speed", "Buffer ahead"] {
+                for expected in ["Stream Stats", "Network & buffer", "Download speed", "Playhead buffer", "Total buffer", "Back buffer"] {
                     assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == expected)), "Missing {expected}");
                 }
-                pos = out.shapes.iter().find_map(|shape| match &shape.shape {
-                    egui::Shape::Text(t) if t.galley.text() == label => Some(t.pos + t.galley.size() / 2.),
-                    _ => None,
-                }).expect("missing shared download control");
+                pos = ctx.read_response(Id::unique(("vlc_stats_action", label)))
+                    .expect("missing header download control").rect.center();
             }
         }
         assert!(clicked, "{label} did not dispatch");

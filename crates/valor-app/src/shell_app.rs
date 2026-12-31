@@ -5843,6 +5843,8 @@ impl eframe::App for ValorShellApp {
                 "cinema".to_string()
             } else if self.state.settings.skin_id.eq_ignore_ascii_case("vlc") {
                 "vlc".to_string()
+            } else if self.state.settings.skin_id.eq_ignore_ascii_case("tissuepaper") {
+                "tissuepaper".to_string()
             } else {
                 "default".to_string()
             };
@@ -6707,14 +6709,15 @@ impl eframe::App for ValorShellApp {
                     os_is_light,
                 )
             };
-            if !self.state.settings.skin_id.eq_ignore_ascii_case("netflix")
+            let fixed_palette = matches!(self.state.settings.skin_id.as_str(), "netflix" | "oled-black" | "tissuepaper");
+            if !fixed_palette
                 && self.state.settings.theme_background.is_ascii()
             {
                 if let Some(base) = valor_ui::skin::parse_hex_color(&self.state.settings.theme_background) {
                     tt.apply_background(base);
                 }
             }
-            if !self.state.settings.skin_id.eq_ignore_ascii_case("netflix")
+            if !fixed_palette
                 && !self.state.settings.accent_color.trim().is_empty()
             {
                 tt.apply_accent_hex(&self.state.settings.accent_color);

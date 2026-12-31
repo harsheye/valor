@@ -64,11 +64,33 @@ pub(crate) fn transfer_labels(snapshot: &PlayerSnapshot) -> (String, String) {
     (format!("{prefix}{}", format(stats.bytes)), format!("{}/s", format(stats.bytes_per_second)))
 }
 
+#[cfg(test)]
 pub(crate) fn stats_buffer_ahead(snapshot: &valor_player::PlayerSnapshot) -> f64 {
+    buffer_times(snapshot).0
+}
+
+pub(crate) fn buffer_times(snapshot: &PlayerSnapshot) -> (f64, f64, f64) {
+    let mut ranges: Vec<_> = snapshot.ram_ranges.iter().chain(&snapshot.disk_ranges)
+        .copied().filter(|(a,b)| a.is_finite() && b.is_finite() && b > a).collect();
+    ranges.sort_unstable_by(|a,b| a.0.total_cmp(&b.0));
+    let mut total = 0.;
+    let mut end = 0_f64;
+    let mut run_start = 0.;
+    let mut back = 0.;
+    for (start, stop) in ranges {
+        if start > end { run_start = start; }
+        total += (stop - start.max(end)).max(0.);
+        end = end.max(stop);
+        if run_start <= snapshot.position_secs && snapshot.position_secs <= end {
+            back = snapshot.position_secs - run_start;
+        }
+    }
+    let ahead =
     snapshot.ram_ranges.iter()
         .filter(|(s, e)| *s <= snapshot.position_secs && *e >= snapshot.position_secs)
         .map(|(_, e)| (e - snapshot.position_secs).max(0.0))
-        .fold(0.0_f64, f64::max)
+        .fold(0.0_f64, f64::max);
+    (ahead, total, back)
 }
 
 pub(crate) fn can_download(snapshot: &PlayerSnapshot) -> bool {

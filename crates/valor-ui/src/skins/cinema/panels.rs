@@ -1415,6 +1415,7 @@ pub fn render_audio_subtitles_panel(
     panel_rect
 }
 
+#[cfg(test)]
 use crate::media_stats::stats_buffer_ahead;
 
 #[test]
@@ -1427,6 +1428,8 @@ fn stats_buffer_ahead_stops_at_packet_gaps() {
         ..Default::default()
     };
     assert!((stats_buffer_ahead(&snapshot) - 29.1).abs() < 0.001);
+    assert_eq!(crate::media_stats::buffer_times(&snapshot).1, 325.);
+    assert_eq!(crate::media_stats::buffer_times(&snapshot).2, 5.);
     snapshot.position_secs = 130.0;
     snapshot.ram_ranges.push((130.5, 140.0));
     assert_eq!(stats_buffer_ahead(&snapshot), 0.0);
@@ -1526,6 +1529,14 @@ pub fn render_stats_panel(
             }
 
             let mut body_top = panel_rect.top() + pad_top + tk.px(54.0);
+            if let Some(url) = meta.filter(|m| m.url.is_remote && !m.original_url.is_empty()).map(|m| m.original_url.as_str())
+                .or_else(|| snapshot.path.as_deref().filter(|p| valor_player::is_network_source(p)).and_then(|p| p.to_str())) {
+                let offset = if can_save || download.downloading { 100. } else { 50. };
+                let rect = close_rect.translate(egui::vec2(-tk.px(offset), 0.));
+                let resp = accessible_button(ui, rect, Id::unique("cinema_stats_copy"), "Copy URL", tk).on_hover_text("Copy original URL");
+                crate::skins::vlc::icons::draw_svg_icon(ui.painter(), rect.center(), tk.px(25.), if resp.hovered() { fg } else { fg2 }, "link");
+                if resp.clicked() { ui.ctx().copy_text(url.to_owned()); }
+            }
             if can_save || download.downloading {
                 let rect = close_rect.translate(egui::vec2(-tk.px(50.), 0.));
                 let busy = download.downloading;
@@ -1553,27 +1564,17 @@ pub fn render_stats_panel(
             }
             let body_rect = Rect::from_min_max(
                 Pos2::new(panel_rect.left() + pad_x, body_top),
-                Pos2::new(panel_rect.right() - pad_x + tk.px(10.0), panel_rect.bottom() - tk.px(18.0)),
+                Pos2::new(panel_rect.right() - tk.px(4.), panel_rect.bottom() - tk.px(8.)),
             );
             let mut body_ui = ui.new_child(egui::UiBuilder::new().max_rect(body_rect));
             body_ui.set_clip_rect(body_rect);
             apply_dark_scrollbar_style(&mut body_ui, tk);
 
-            let content_est_h = tk.px(760.0);
-            panel_wheel_scroll(
-                &mut body_ui,
-                Id::unique("cinema_stats_wheel"),
-                body_rect,
-                content_est_h,
-                body_rect.height(),
-                || {
-                    ScrollArea::vertical()
+            ScrollArea::vertical()
                         .id_salt("cinema_stats_scroll")
                         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
                         .auto_shrink([false, false])
-                        .max_height(body_rect.height())
-                },
-                |ui| {
+                        .max_height(body_rect.height()).show(&mut body_ui, |ui| {
                     let row_w = (body_rect.width() - tk.px(18.0)).max(160.0);
                     let row_h = tk.px(38.0);
                     let font = FontId::proportional(tk.px(21.0));
@@ -1721,13 +1722,12 @@ pub fn render_stats_panel(
                         }
                         kv(ui, "Contiguous cache", if stats.ready_bytes == 0 { "0 B".into() }
                             else { crate::media_stats::fmt_bytes(stats.ready_bytes) }, None);
-                        kv(ui, "Cache hits", stats.cache_hits.to_string(), None);
                         kv(ui, "Range retries", stats.retries.to_string(), None);
                     }
-                    let buffered_ahead = stats_buffer_ahead(snapshot);
+                    let (buffered_ahead, total, back) = crate::media_stats::buffer_times(snapshot);
                     kv(
                         ui,
-                        "Buffer ahead",
+                        "Playhead buffer",
                         if buffered_ahead > 0.0 {
                             format!("{buffered_ahead:.1}s")
                         } else if snapshot.remote_starving {
@@ -1737,6 +1737,8 @@ pub fn render_stats_panel(
                         },
                         snapshot.remote_starving.then_some(Color32::from_rgb(255, 130, 120)),
                     );
+                    kv(ui, "Total buffer", format!("{total:.1}s"), None);
+                    kv(ui, "Back buffer", format!("{back:.1}s"), None);
                     kv(ui, "Playback speed", format!("{:.2}×", snapshot.speed), None);
                     kv(
                         ui,

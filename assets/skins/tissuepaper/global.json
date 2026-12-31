@@ -1,13 +1,1 @@
-{
-  "tokens": {
-    "spacing.tile": 17,
-    "size.rail": 60,
-    "size.bar": 40,
-    "shape.tile_radius": 8,
-    "type.tile_title": 15,
-    "border.tile": 2
-  },
-  "tiles": { "artwork_radius": 9, "square_radius": 6 },
-  "media": { "wide_inset": "@spacing.page" },
-  "modals": { "notes_radius": 10 }
-}
+{}
