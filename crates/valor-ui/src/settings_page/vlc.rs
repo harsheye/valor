@@ -3335,6 +3335,7 @@ fn player_options(ui: &mut Ui, tk: &crate::skins::vlc::tokens::VlcThemeTokens, c
     let skip = local.controls.skip_short.clone();
     local.playback.seek_precisely = s.vlc_precise_seek;
     local.seed_input(s.vlc_input);
+    local.controls.seed_remote(s.vlc_remote);
     local.seed_source(s.vlc_source);
     use crate::skins::vlc::settings_pages::{encoder_index, apply_encoder};
     local.performance.seed_codecs(&s.decoding_mode, encoder_index(&s.cast));
@@ -3364,6 +3365,7 @@ fn player_options(ui: &mut Ui, tk: &crate::skins::vlc::tokens::VlcThemeTokens, c
     }
     local.save_effects(&mut s.player_audio_effects, &mut s.player_picture);
     local.save_input(&mut s.vlc_input);
+    if category == "playback" { local.controls.save_remote(&mut s.vlc_remote); }
     local.save_source(&mut s.vlc_source);
     if category == "picture" {
         local.performance.save_decoder(&mut s.decoding_mode);

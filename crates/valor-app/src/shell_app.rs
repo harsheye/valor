@@ -19,6 +19,7 @@ mod updates;
 mod episode_mapping;
 mod music;
 mod track_popup;
+mod remote;
 #[cfg(target_os = "macos")]
 mod audio_focus;
 
@@ -253,6 +254,7 @@ pub struct ValorShellApp {
     capture: capture::Capture,
     tray_retry_at: Option<std::time::Instant>,
     window_minimized: bool,
+    remote: remote::Remote,
     #[cfg(target_os = "macos")]
     audio_focus: audio_focus::Monitor,
     focused_playback: Option<u64>,
@@ -1124,6 +1126,7 @@ impl ValorShellApp {
             capture: capture::Capture::default(),
             tray_retry_at: None,
             window_minimized: false,
+            remote: Default::default(),
             #[cfg(target_os = "macos")]
             audio_focus: Default::default(),
             focused_playback: None,
@@ -3660,6 +3663,25 @@ impl eframe::App for ValorShellApp {
         #[cfg(target_os = "macos")]
         mac_window::opacity(_frame, &self.state.settings, self.is_pip);
         self.handle_window_events(ctx);
+        if let Some(key) = self.remote.poll(self.state.settings.vlc_remote, ctx) {
+            let (token, state) = {
+                let snapshot = self.player.snapshot();
+                let snap = snapshot.read();
+                (snap.token, snap.state.clone())
+            };
+            if matches!(state, PlaybackState::Playing | PlaybackState::Paused) {
+                let command = match key {
+                    2 => PlayerCommand::Next { token },
+                    3 => PlayerCommand::Prev { token },
+                    _ => PlayerCommand::Toggle { token },
+                };
+                if let Err(error) = self.player.send(command) {
+                    tracing::warn!(token, key, %error, "Remote transport command failed");
+                }
+            } else if self.music.has_queue() {
+                self.music.transport_key(key);
+            }
+        }
         #[cfg(target_os = "macos")]
         self.check_other_audio(ctx);
         self.music.set_mixer_role((self.state.settings.skin_id == "vlc")

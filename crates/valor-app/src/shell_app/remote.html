@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Valor Remote</title>
+<style>
+/* VLC dark palette, matching skins/vlc/tokens.rs */
+body{margin:0;background:#151515;color:#eaeaea;font:16px/1.5 Inter,system-ui,sans-serif}
+main{max-width:26rem;margin:12vh auto;padding:20px}
+h1{font-size:28px;margin:0 0 20px}
+label,p{color:#c6c6c6}
+input,button{box-sizing:border-box;width:100%;border:1px solid #373737;border-radius:6px;background:#222;color:inherit;font:inherit;padding:12px;margin:8px 0}
+button{font-weight:600;cursor:pointer}
+.primary{background:#fc9729;color:#161616}
+button:hover{filter:brightness(1.12)}
+:focus-visible{outline:2px solid #fc9729;outline-offset:3px}
+button:disabled{opacity:.55;cursor:wait}
+.row{display:flex;gap:12px}
+</style>
+<main>
+<h1>Valor Remote</h1>
+<form id="pair">
+<label for="code">Pairing token</label>
+<input id="code" type="password" autocomplete="off" required pattern="[a-fA-F0-9]{32}" maxlength="32" aria-describedby="message">
+<button class="primary">Connect</button>
+</form>
+<section id="controls" hidden>
+<button class="primary" data-action="toggle">Play / Pause</button>
+<div class="row"><button data-action="previous">Previous</button><button data-action="next">Next</button></div>
+<button id="disconnect">Disconnect</button>
+</section>
+<p role="status" id="message">Check the certificate fingerprint in Valor before entering the token.</p>
+</main>
+<script>
+const form=document.querySelector('#pair'), input=document.querySelector('#code'),
+controls=document.querySelector('#controls'), message=document.querySelector('#message');
+let token='';
+function reset(text){
+  token=''; input.value=''; controls.hidden=true; form.hidden=false; message.textContent=text;
+}
+async function send(action){
+  const buttons=document.querySelectorAll('button');
+  buttons.forEach(b=>b.disabled=true);
+  message.textContent=action==='pair'?'Connecting…':'Sending…';
+  const abort=new AbortController(), timeout=setTimeout(()=>abort.abort(),5000);
+  try{
+    const res=await fetch('/'+action,{method:'POST',headers:{Authorization:'Bearer '+token},
+      credentials:'omit',redirect:'error',signal:abort.signal});
+    if(res.status===401){reset('Token rejected. Check the current token in Valor.');return}
+    if(res.status!==204) throw Error();
+    form.hidden=true; controls.hidden=false;
+    message.textContent=action==='pair'?'Connected to Valor.':'Command sent.';
+  }catch{message.textContent='Could not reach Valor. Check the remote and try again.'}
+  finally{clearTimeout(timeout);buttons.forEach(b=>b.disabled=false)}
+}
+form.onsubmit=e=>{e.preventDefault();token=input.value.toLowerCase();input.value='';send('pair')};
+controls.querySelectorAll('[data-action]').forEach(b=>b.onclick=()=>send(b.dataset.action));
+document.querySelector('#disconnect').onclick=()=>reset('Disconnected.');
+window.addEventListener('pagehide',()=>reset('Enter the current pairing token.'));
+</script></html>

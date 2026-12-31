@@ -71,6 +71,7 @@ pub struct Preferences {
     pub waveform_seekbar: bool,
     pub precise_seek: bool,
     pub input: valor_core::settings::VlcInput,
+    pub remote: valor_core::settings::WebRemote,
     pub window: valor_core::settings::VlcWindow,
     pub media_open: valor_core::settings::MediaOpenSettings,
     pub collect_stats: bool,
@@ -147,6 +148,7 @@ impl Preferences {
             waveform_seekbar: s.vlc_waveform_seekbar,
             precise_seek: s.vlc_precise_seek,
             input: s.vlc_input.validated(),
+            remote: s.vlc_remote,
             window: s.vlc_window,
             media_open: s.vlc_open,
             collect_stats: s.vlc_collect_stats,
@@ -170,6 +172,7 @@ impl Preferences {
     pub fn apply(&self, s: &mut Settings) {
         s.vlc_precise_seek = self.precise_seek;
         s.vlc_input = self.input.validated();
+        s.vlc_remote = self.remote;
         s.vlc_window = self.window;
         s.vlc_open = self.media_open;
         s.vlc_collect_stats = self.collect_stats;

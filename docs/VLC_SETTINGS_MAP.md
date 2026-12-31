@@ -4,7 +4,7 @@ This inventory covers the 182 added rows rendered through `setting_row_spec`. Ex
 
 The [search index](../crates/valor-ui/src/skins/vlc/catalog.rs) links each added label to a global category and, where rendered, a player page. The VLC column lists related options inspected in [VideoLAN’s core configuration](https://github.com/videolan/vlc/blob/master/src/libvlc-module.c) and [image adjustment filter](https://github.com/videolan/vlc/blob/master/modules/video_filter/adjust.c). These are reference points. Units and available modes differ in libmpv. A dash means no verified upstream match. For example, time-shift granularity controls chunk size and cannot directly limit total storage.
 
-**161 rows have bindings in this change.** Pending means no playback or persistence binding established here for this row, even if a similar function exists elsewhere. File indicates the player modal only. Global indicates defaults. Short skip is shared. No raw VLC command line, remote service, plugin or credential is enabled by this mapping.
+**163 rows have bindings in this change.** Pending means no playback or persistence binding established here for this row, even if a similar function exists elsewhere. File indicates the player modal only. Global indicates defaults. Short skip is shared. The HTTPS remote is off by default.
 
 ## How changes reach playback
 
@@ -79,8 +79,8 @@ The [search index](../crates/valor-ui/src/skins/vlc/catalog.rs) links each added
 | Scroll wheel | `hotkeys-y-wheel-mode` | Global and file · volume or short seek over video |
 | Horizontal scroll | `hotkeys-x-wheel-mode` | Global and file · short seek or volume over video |
 | Reverse scroll direction | — | Global and file · video and timeline wheel direction |
-| Web remote control | — | Pending |
-| Port | `http-port` | Pending |
+| Web remote control | — | Global, HTTPS playback controls on one private IPv4 subnet. Check the certificate SHA-256 fingerprint against Valor before entering the session token. Turn off to revoke all clients. |
+| Port | `http-port` | Global, 1024–65535, default 8080. Change while the remote is off. |
 
 ## [render_playback_content](../crates/valor-ui/src/skins/vlc/settings_pages.rs)
 

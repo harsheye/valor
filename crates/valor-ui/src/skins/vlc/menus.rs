@@ -1038,6 +1038,7 @@ pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut V
             all.seed_effects(&effects, &picture);
             all.playback.seek_precisely = st.vlc_preferences.precise_seek;
             all.seed_input(st.vlc_preferences.input);
+            all.controls.seed_remote(st.vlc_preferences.remote);
             all.seed_source(st.vlc_preferences.source);
             all.performance.seed_codecs(&st.vlc_preferences.decoder, st.vlc_preferences.cast_encoder);
             all.seed_capture(&st.vlc_preferences.capture);
@@ -1218,6 +1219,9 @@ pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut V
                 all.subtitles.save_style(&mut prefs.sub_style, &mut prefs.sub_backdrop);
             }
             all.save_input(&mut prefs.input);
+            if active == settings::SettingsPage::Controls {
+                all.controls.save_remote(&mut prefs.remote);
+            }
             all.save_source(&mut prefs.source);
             if active == settings::SettingsPage::Performance {
                 all.performance.save_decoder(&mut prefs.decoder);

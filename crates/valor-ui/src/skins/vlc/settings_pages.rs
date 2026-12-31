@@ -715,6 +715,7 @@ pub struct ControlsState {
     pub reverse_scroll: bool,
     pub web_remote: bool,
     pub remote_port: String,
+    remote_source: Option<u16>,
     pub dup_scroll_wheel_idx: usize,
     pub dup_horiz_scroll_idx: usize,
     pub dup_reverse_scroll: bool,
@@ -736,12 +737,75 @@ impl Default for ControlsState {
             reverse_scroll: false,
             web_remote: false,
             remote_port: "8080".into(),
+            remote_source: None,
             dup_scroll_wheel_idx: 0,
             dup_horiz_scroll_idx: 0,
             dup_reverse_scroll: false,
             advanced_open: false,
         }
     }
+}
+
+#[derive(Clone)]
+pub enum RemoteStatus {
+    Ready { host: String, token: String, fingerprint: String },
+    Error(&'static str),
+}
+
+impl RemoteStatus {
+    pub fn publish(self, ctx: &egui::Context) {
+        ctx.data_mut(|d| d.insert_temp(Id::unique("valor_remote_status"), self));
+    }
+    pub fn clear(ctx: &egui::Context) {
+        ctx.data_mut(|d| d.remove::<Self>(Id::unique("valor_remote_status")));
+    }
+}
+
+impl ControlsState {
+    pub(crate) fn seed_remote(&mut self, saved: valor_core::settings::WebRemote) {
+        self.web_remote = saved.enabled;
+        if self.remote_source != Some(saved.port) || saved.enabled {
+            self.remote_port = saved.port.to_string();
+            self.remote_source = Some(saved.port);
+        }
+    }
+
+    fn port(&self) -> Option<u16> {
+        let value = self.remote_port.trim();
+        if value.len() > 5 || !value.bytes().all(|c| c.is_ascii_digit()) { return None; }
+        value.parse().ok().filter(|v| *v >= 1024)
+    }
+
+    pub(crate) fn save_remote(&mut self, saved: &mut valor_core::settings::WebRemote) {
+        if let Some(port) = self.port() {
+            saved.port = port;
+            self.remote_source = Some(port);
+        }
+        saved.enabled = self.web_remote && self.port().is_some();
+    }
+}
+
+#[test]
+fn vlc_remote_settings_roundtrip() {
+    use valor_core::settings::Settings;
+    let mut saved: Settings = serde_json::from_str("{}").unwrap();
+    let mut editor = ControlsState::default();
+    editor.seed_remote(saved.vlc_remote);
+    assert!(!editor.web_remote);
+    for bad in ["", "80", "+8080", "65536", "abcd"] {
+        editor.remote_port = bad.into();
+        editor.web_remote = true;
+        editor.save_remote(&mut saved.vlc_remote);
+        assert!(!saved.vlc_remote.enabled);
+        assert_eq!(saved.vlc_remote.port, 8080);
+    }
+    editor.remote_port = "8443".into();
+    let mut prefs = super::data::Preferences::read(&saved);
+    editor.save_remote(&mut prefs.remote);
+    prefs.apply(&mut saved);
+    let restored: Settings = serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+    assert!(restored.vlc_remote.enabled);
+    assert_eq!(restored.vlc_remote.port, 8443);
 }
 
 pub fn render_controls_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut ControlsState) -> bool {
@@ -789,12 +853,35 @@ pub fn render_controls_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut Contro
 
     ui.add_space(20.0);
     section_header(ui, tk, "Remotes");
-    setting_row_spec(ui, tk, 32.0, "Web remote control", None, |ui| {
-        toggle(ui, tk, &mut st.web_remote);
+    setting_row_spec(ui, tk, 32.0, "Web remote control", Some("Allow paired devices on this network. Turn off to revoke access."), |ui| {
+        ui.add_enabled_ui(st.web_remote || st.port().is_some(), |ui| {
+            toggle(ui, tk, &mut st.web_remote);
+        });
     });
-    setting_row_spec(ui, tk, 36.0, "Port", None, |ui| {
-        text_input(ui, tk, 310.0, 36.0, &mut st.remote_port, "8080", true);
+    let hint = if st.web_remote { "Turn off the remote to change ports." } else { "Enter a port from 1024 to 65535." };
+    setting_row_spec(ui, tk, 36.0, "Port", Some(hint), |ui| {
+        ui.add_enabled_ui(!st.web_remote, |ui| {
+            let r = text_input(ui, tk, 310.0, 36.0, &mut st.remote_port, "8080", true);
+            if st.port().is_none() {
+                ui.painter().rect_stroke(r.rect, 2., egui::Stroke::new(1., tk.accent_main), egui::StrokeKind::Inside);
+            }
+        });
     });
+    if st.web_remote {
+        match ui.data(|d| d.get_temp::<RemoteStatus>(Id::unique("valor_remote_status"))) {
+            None => { ui.label("Starting HTTPS remote…"); }
+            Some(RemoteStatus::Error(message)) => { ui.colored_label(tk.accent_main, message); }
+            Some(RemoteStatus::Ready { host, token, fingerprint }) => {
+                ui.label(format!("Open https://{host} on your device."));
+                ui.label("Verify the self-signed certificate’s SHA-256 fingerprint before pairing.");
+                ui.add(egui::Label::new(egui::RichText::new(fingerprint).monospace()).wrap());
+                let reveal = small_action_button_w(ui, 180., "Hold to show token", tk.bg_a4, tk.fg_1, tk.bg_a2);
+                if reveal.is_pointer_button_down_on() {
+                    ui.add(egui::Label::new(egui::RichText::new(token).monospace()).wrap());
+                }
+            }
+        }
+    }
     ui.add_space(20.0);
     false
 }

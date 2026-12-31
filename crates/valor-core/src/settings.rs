@@ -890,6 +890,17 @@ pub struct MediaOpenSettings {
     pub enqueue: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WebRemote {
+    pub enabled: bool,
+    pub port: u16,
+}
+
+impl Default for WebRemote {
+    fn default() -> Self { Self { enabled: false, port: 8080 } }
+}
+
 impl Default for MediaOpenSettings {
     fn default() -> Self {
         Self { use_library: true, single_window: true, apply_from_fm: true, current_only: false, show_hidden: false, enqueue: false }
@@ -1042,6 +1053,7 @@ pub struct Settings {
     pub vlc_window: VlcWindow,
     pub vlc_open: MediaOpenSettings,
     pub vlc_collect_stats: bool,
+    pub vlc_remote: WebRemote,
     pub vlc_log: DiagnosticSettings,
     pub vlc_sub_style: VlcSubtitleStyle,
     pub vlc_output: VlcOutput,
@@ -1235,6 +1247,7 @@ impl Default for Settings {
             vlc_window: VlcWindow::default(),
             vlc_open: Default::default(),
             vlc_collect_stats: true,
+            vlc_remote: WebRemote::default(),
             vlc_log: Default::default(),
             vlc_sub_style: VlcSubtitleStyle::default(),
             vlc_sub_delay: 0.,
