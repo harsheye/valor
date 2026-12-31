@@ -75,3 +75,71 @@ Invalid references, unknown component fields and out-of-range values log
 an error and fall back to the base layout. Other skins retain their existing
 dimensions. The reference tests in `crates/valor-ui/src/skin_layout.rs`
 record the shipped sizes. Update their expectations for intentional changes.
+
+## Create & share a custom skin bundle
+
+Contributors can package a theme as a `.valorskin` (or `.zip`) archive with no
+extra tools required — click **Export theme** beside **Import theme** in
+**Settings → Appearance** to generate a valid starting bundle from the active
+skin.
+
+### Bundle layout
+
+```text
+my-theme.valorskin (ZIP archive)
+├── skin.json     # Theme manifest: id, name, author, version, colors, shell_layout, player_layout
+├── global.json   # Layout tokens & component overrides (inherits assets/skins/base/global.json)
+└── README.md     # This reference guide (included automatically on export)
+```
+
+### Minimal `skin.json` example
+
+```json
+{
+  "id": "my-theme",
+  "name": "My Theme",
+  "author": "Your Name",
+  "version": "1.0.0",
+  "description": "Short summary of your theme.",
+  "colors": {
+    "window_bg": "#101012",
+    "chrome_bg": "#16161A",
+    "nav_surface": "#16161A",
+    "content_surface": "#1C1C22",
+    "card_fill": "#222229",
+    "field_fill": "#141418",
+    "accent": "#F59E0B",
+    "accent_hover": "#FBBF24",
+    "text_primary": "#FFFFFF",
+    "text_secondary": "#B4B4BE",
+    "text_tertiary": "#7A7A86",
+    "divider": "#2C2C35",
+    "player_bar_bg": "#101012E0",
+    "scrubber_fill": "#F59E0B",
+    "scrubber_track": "#FFFFFF44",
+    "scrubber_knob": "#F59E0B"
+  },
+  "shell_layout": {
+    "nav_position": "left_sidebar",
+    "card_corner_radius": 8
+  },
+  "player_layout": {
+    "style": "default",
+    "controls_position": "bottom"
+  }
+}
+```
+
+### Testing & sharing your bundle
+
+1. Export the closest built-in theme via **Settings → Appearance → Export theme**.
+2. Unzip the `.valorskin` file, edit `skin.json` (colors/metadata) and `global.json` (spacing/radii/typography).
+3. Test layout changes live by copying `global.json` into `skin-overrides/<id>/global.json` and refocusing Valor.
+4. Re-zip with `skin.json` at the archive root (no outer wrapper folder), rename to `.valorskin`, and test loading it via **Settings → Appearance → Import theme**.
+
+### Security & contribution rules
+
+- **Data only**: skin bundles contain JSON (and static assets only) — never executable code or scripts.
+- **Safe paths**: archive entries must be clean relative paths (no `..`, leading `/`, or backslashes).
+- **Size limit**: runtime `global.json` overrides must be regular files of at most 64 KiB.
+- **Built-in skin PRs**: add `assets/skins/<id>/global.json`, register the sheet in `crates/valor-ui/src/skin_layout.rs`, and run `cargo test --locked --release -p valor-ui --lib -- skin_layout skin_bundle`.

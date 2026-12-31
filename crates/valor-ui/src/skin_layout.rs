@@ -619,6 +619,42 @@ pub(crate) fn for_skin(id: &str) -> Layout {
     }
 }
 
+/// Returns the effective `global.json` sheet text for export (local override if present,
+/// otherwise the bundled sheet for built-in skins, or `base/global.json`).
+pub(crate) fn global_sheet_json(id: &str) -> String {
+    let key = if id.eq_ignore_ascii_case("vlc") {
+        Some(("vlc", CLASSIC))
+    } else if id.eq_ignore_ascii_case("netflix") {
+        Some(("netflix", NETFLIX))
+    } else if id.eq_ignore_ascii_case("youtube") {
+        Some(("youtube", YOUTUBE))
+    } else if id.eq_ignore_ascii_case("cinema") {
+        Some(("cinema", CINEMA))
+    } else if id.eq_ignore_ascii_case("oled-black") {
+        Some(("oled-black", OLED_BLACK))
+    } else if id.eq_ignore_ascii_case("default") || id.eq_ignore_ascii_case("amber-dark") {
+        Some(("default", DEFAULT))
+    } else {
+        None
+    };
+    if let Some((folder, builtin)) = key {
+        if let Some(dirs) = directories::ProjectDirs::from("com", "valor", "Valor") {
+            let path = dirs.config_dir().join("skin-overrides").join(folder).join("global.json");
+            if let Ok(meta) = fs::symlink_metadata(&path) {
+                if meta.is_file() && meta.len() <= MAX_BYTES {
+                    if let Ok(raw) = fs::read_to_string(&path) {
+                        if read_override(&path, builtin).is_ok() {
+                            return raw;
+                        }
+                    }
+                }
+            }
+        }
+        return builtin.to_string();
+    }
+    BASE.to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -308,6 +308,18 @@ fn appearance_with_icons(
         {
             action = Some(ShellAction::LoadSkinPicker);
         }
+        if outline_icon_button(
+            ui,
+            tokens,
+            icons,
+            Some("settings.download"),
+            "Export theme",
+            132.0,
+        )
+        .clicked()
+        {
+            action = Some(ShellAction::ExportSkinPicker);
+        }
     });
 
     if let Some(file) = std::path::Path::new(&settings.custom_skin_path).file_name() {

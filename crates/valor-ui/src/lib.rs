@@ -37,6 +37,7 @@ pub mod title_art;
 pub mod shell_state;
 pub mod shell_tokens;
 pub mod skin;
+pub mod skin_bundle;
 mod skin_layout;
 pub use skin_layout::reload_skin_layouts;
 pub mod skins;

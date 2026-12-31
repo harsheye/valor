@@ -7538,6 +7538,39 @@ impl ValorShellApp {
                     }
                 }
             }
+            ShellAction::ExportSkinPicker => {
+                let default_name = format!(
+                    "{}.valorskin",
+                    self.state
+                        .settings
+                        .skin_id
+                        .strip_prefix("custom:")
+                        .unwrap_or(&self.state.settings.skin_id)
+                );
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_file_name(&default_name)
+                    .add_filter("Valor Skin Bundle", &["valorskin", "zip"])
+                    .save_file()
+                {
+                    match valor_ui::skin_bundle::export_skin_bundle(
+                        &self.state.settings.skin_id,
+                        &self.state.settings.custom_skin_path,
+                        &path,
+                    ) {
+                        Ok(()) => {
+                            self.state.skin_load_error = None;
+                            self.state.notify(
+                                "Theme exported",
+                                &path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string()),
+                            );
+                        }
+                        Err(err) => {
+                            tracing::error!(skin = %self.state.settings.skin_id, %err, "Skin export failed");
+                            self.state.skin_load_error = Some(err);
+                        }
+                    }
+                }
+            }
             ShellAction::ResetSkin => {
                 self.state.skin_load_error = None;
                 self.state.settings.skin_id = "amber-dark".to_string();

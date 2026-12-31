@@ -102,6 +102,7 @@ pub enum ShellAction {
     StreamDialog,
     ToggleQuitAtEndOfPlaylist,
     LoadSkinPicker,
+    ExportSkinPicker,
     ResetSkin,
     StartTraktDeviceAuth,
     PollTraktDeviceToken,
