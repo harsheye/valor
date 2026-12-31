@@ -1,0 +1,11 @@
+{
+  "tokens": {
+    "spacing.tile": 8,
+    "spacing.square": 16,
+    "size.rail": 56,
+    "size.bar": 42
+  },
+  "tiles": { "gap": "@spacing.tile", "square_gap": "@spacing.square" },
+  "sidebar": { "collapsed_width": "@size.rail" },
+  "action_bar": { "height": "@size.bar" }
+}
