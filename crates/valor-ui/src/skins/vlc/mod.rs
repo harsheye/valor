@@ -14,6 +14,7 @@ pub(crate) mod shortcuts;
 pub(crate) mod catalog;
 pub mod settings;
 pub mod settings_pages;
+pub mod languages;
 mod slider_bar;
 pub mod tokens;
 

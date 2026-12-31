@@ -4,7 +4,13 @@ This inventory covers the 182 added rows rendered through `setting_row_spec`. Ex
 
 The [search index](../crates/valor-ui/src/skins/vlc/catalog.rs) links each added label to a global category and, where rendered, a player page. The VLC column lists related options inspected in [VideoLAN’s core configuration](https://github.com/videolan/vlc/blob/master/src/libvlc-module.c) and [image adjustment filter](https://github.com/videolan/vlc/blob/master/modules/video_filter/adjust.c). These are reference points. Units and available modes differ in libmpv. A dash means no verified upstream match. For example, time-shift granularity controls chunk size and cannot directly limit total storage.
 
-**172 rows have bindings in this change.** Certificate verification is fixed on and additional command line options are skipped. Pending means no playback or persistence binding established here for this row, even if a similar function exists elsewhere. File indicates the player modal only. Global indicates defaults. Short skip is shared. The HTTPS remote is off by default.
+**175 rows have bindings in this change.** Certificate verification is fixed on and additional command line options are skipped. Pending means no playback or persistence binding established here for this row, even if a similar function exists elsewhere. File indicates the player modal only. Global indicates defaults. Short skip is shared. The HTTPS remote is off by default.
+
+## VLC settings language packs
+
+English and Spanish cover the catalog row labels and search. Other interface text remains in English. To install a trusted translation, open the configuration folder, create a `languages` subfolder and place a file such as `fr.json` containing `{"Brightness":"Luminosité"}` there. Use the English catalog labels as keys. Rescan under Performance, then select the language under General. Remove the file and rescan to unload it. Startup discovery is opt-in under Integrations.
+
+Only local JSON dictionaries are supported. Scripts and native code are never loaded. Use 2–32 ASCII letters or hyphens for the filename stem, up to 64 KiB per file and 16 external packs. Missing labels fall back to English.
 
 ## Last.fm setup on macOS
 
@@ -25,7 +31,7 @@ The [search index](../crates/valor-ui/src/skins/vlc/catalog.rs) links each added
 
 | Control | Related VLC option | Valor binding |
 | --- | --- | --- |
-| Interface language | — | Pending |
+| Interface language | — | Global and player VLC settings labels and search |
 | Developer mode | — | Add playback token, state and decoder to the player status overlay. |
 | Save a log | — | Opt-in local diagnostics, capped at 5 MiB per file. Records timestamps, severity, module, line and numeric playback IDs only. |
 | Log file | — | Use a new absolute .log, .txt or .html file, or default to the config folder. Existing names receive a numeric suffix. |
@@ -217,7 +223,7 @@ The [search index](../crates/valor-ui/src/skins/vlc/catalog.rs) links each added
 | Drop frames when the system can't keep up | `drop-late-frames` | framedrop vo or no |
 | Give VLC real-time priority | `rt-priority` | Pending |
 | Process priority | `high-priority` | Unix, next VLC skin launch. Default inherits priority. Nice values 1–19 can only lower scheduling priority. |
-| Rescan plugins | `plugins-scan` | Pending |
+| Rescan plugins | `plugins-scan` | Reload local language packs |
 | Encoder | `encoder` | Global, shares the cast video encoder for future transcodes |
 | Decoder | `codec` | Global, shares the playback hardware decoding mode |
 | Clock synchronisation | `clock-synchro` | Audio master by default, smoothed audio timing when enabled, independent system video clock when disabled. |
@@ -240,7 +246,7 @@ The [search index](../crates/valor-ui/src/skins/vlc/catalog.rs) links each added
 
 | Control | Related VLC option | Valor binding |
 | --- | --- | --- |
-| Load add-ons on startup | — | Pending |
+| Load add-ons on startup | — | Opt-in language pack discovery |
 
 ## [startup](../crates/valor-ui/src/skins/vlc/settings_pages.rs)
 

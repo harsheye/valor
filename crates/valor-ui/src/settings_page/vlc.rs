@@ -372,7 +372,7 @@ pub(super) fn render(
                             let btn = ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new(format!("{title} · {term}"))
+                                        RichText::new(format!("{title} · {}", crate::skins::vlc::languages::label(term)))
                                             .size(11.5)
                                             .color(pal.text_label),
                                     )
@@ -515,7 +515,7 @@ pub(super) fn render(
                 });
                 if !state.settings_search.trim().is_empty() {
                     for (idx, term) in search_matches(&state.settings_search).into_iter().take(4) {
-                        if ui.button(format!("{} · {term}", SETTINGS_CATEGORIES[idx].title)).clicked()
+                        if ui.button(format!("{} · {}", SETTINGS_CATEGORIES[idx].title, crate::skins::vlc::languages::label(term))).clicked()
                             || enter
                         {
                             state.settings_section = idx;
@@ -3355,6 +3355,8 @@ fn player_options(ui: &mut Ui, tk: &crate::skins::vlc::tokens::VlcThemeTokens, c
     local.recording.seed_cast(s.vlc_cast);
     local.privacy.exclude_pattern.clone_from(&s.vlc_history_exclusions);
     global.collect_stats = s.vlc_collect_stats;
+    global.language.clone_from(&s.vlc_language);
+    local.extensions.load_on_startup = s.vlc_load_addons;
     global.log.clone_from(&s.vlc_log);
     local.subtitles.delay_secs = s.vlc_sub_delay;
     local.subtitles.seed_style(s.vlc_sub_style, &s.subtitle_backdrop);
@@ -3377,7 +3379,9 @@ fn player_options(ui: &mut Ui, tk: &crate::skins::vlc::tokens::VlcThemeTokens, c
     local.save_capture(&mut s.vlc_capture);
     if category == "library" { s.vlc_open = local.library.open; }
     if category == "casting" { local.recording.save_cast(&mut s.vlc_cast); }
+    if category == "integrations" { s.vlc_load_addons = local.extensions.load_on_startup; }
     if category == "general" {
+        s.vlc_language.clone_from(&global.language);
         s.vlc_collect_stats = global.collect_stats;
         s.vlc_log.clone_from(&global.log);
         s.vlc_history_exclusions.clone_from(&local.privacy.exclude_pattern);

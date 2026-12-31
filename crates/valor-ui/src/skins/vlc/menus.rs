@@ -990,6 +990,8 @@ pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut V
                 ctx.data_mut(|d| d.insert_temp(synced_id, true));
             }
             global.collect_stats = c.ui_state().vlc_preferences.collect_stats;
+            global.language.clone_from(&c.ui_state().vlc_preferences.interface_language);
+            all.extensions.load_on_startup = c.ui_state().vlc_preferences.load_addons;
             global.log.clone_from(&c.ui_state().vlc_preferences.log);
             let query = global.search.trim().to_lowercase();
             // Header band (matching SettingsDialog.qml bgB2 header)
@@ -1147,7 +1149,7 @@ pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut V
                                                 ui.label(RichText::new("No matching settings.").color(tk.fg_a3));
                                             }
                                             for (p, label) in rows {
-                                                if components::button(ui, &tk, ui.available_width().min(360.), Some(p.icon()), label, false).clicked() {
+                                                if components::button(ui, &tk, ui.available_width().min(360.), Some(p.icon()), &super::languages::label(label), false).clicked() {
                                                     active = p;
                                                     super::catalog::jump(ui, label);
                                                     global.search.clear();
@@ -1251,6 +1253,8 @@ pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut V
             all.recording.save_cast(&mut prefs.cast_output);
             prefs.history_exclusions.clone_from(&all.privacy.exclude_pattern);
             prefs.collect_stats = global.collect_stats;
+            prefs.interface_language.clone_from(&global.language);
+            prefs.load_addons = all.extensions.load_on_startup;
             prefs.log.clone_from(&global.log);
             if all.controls.reset_shortcuts { prefs.shortcuts.clear(); }
             if skip != all.controls.skip_short {

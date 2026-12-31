@@ -1047,6 +1047,9 @@ impl ValorShellApp {
         let (lan_scan_tx, lan_scan_rx) = mpsc::channel();
         let (remote_name_tx, remote_name_rx) = mpsc::channel();
         let mut state = ShellState::new();
+        if state.settings.vlc_load_addons {
+            valor_ui::skins::vlc::languages::rescan();
+        }
         state.history_ui.bookmarks = db.history_bookmarks().unwrap_or_default();
         if let Ok(Some(raw)) = db.get_kv("library-filter") {
             state.saved_filter = serde_json::from_str(&raw).unwrap_or_default();
@@ -3759,6 +3762,7 @@ impl eframe::App for ValorShellApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        valor_ui::skins::vlc::languages::select(&self.state.settings.vlc_language);
         valor_ui::icons::Icon::set_theme(ui.ctx(), &self.state.settings.skin_id);
         if self.quit_requested { return; }
         self.track_popup.show(ui.ctx(), &self.state.settings);

@@ -75,6 +75,8 @@ pub struct Preferences {
     pub window: valor_core::settings::VlcWindow,
     pub media_open: valor_core::settings::MediaOpenSettings,
     pub collect_stats: bool,
+    pub interface_language: String,
+    pub load_addons: bool,
     pub cast_output: valor_core::settings::CastOutput,
     pub log: valor_core::settings::DiagnosticSettings,
     pub source: valor_core::settings::PlaybackSource,
@@ -153,6 +155,8 @@ impl Preferences {
             window: s.vlc_window,
             media_open: s.vlc_open,
             collect_stats: s.vlc_collect_stats,
+            interface_language: s.vlc_language.clone(),
+            load_addons: s.vlc_load_addons,
             cast_output: s.vlc_cast,
             log: s.vlc_log.clone(),
             source: s.vlc_source.validated(),
@@ -178,6 +182,8 @@ impl Preferences {
         s.vlc_window = self.window;
         s.vlc_open = self.media_open;
         s.vlc_collect_stats = self.collect_stats;
+        s.vlc_language.clone_from(&self.interface_language);
+        s.vlc_load_addons = self.load_addons;
         s.vlc_cast = self.cast_output;
         s.vlc_log.clone_from(&self.log);
         s.vlc_source = self.source.validated();

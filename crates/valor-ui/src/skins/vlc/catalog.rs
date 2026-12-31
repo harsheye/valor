@@ -188,7 +188,7 @@ pub(crate) const ROWS: &[(usize, Option<SettingsPage>, &str, &str)] = &[
 ];
 
 pub(crate) fn matches(query: &str, title: &str, label: &str, key: &str) -> bool {
-    let text = format!("{title} {label} {key}").to_lowercase();
+    let text = format!("{title} {label} {key} {}", super::languages::label(label)).to_lowercase();
     query.split_whitespace().all(|word| text.contains(word))
 }
 

@@ -131,7 +131,7 @@ impl SettingsPage {
 #[derive(Debug, Clone)]
 pub struct GlobalSettingsState {
     pub search: String,
-    pub language_idx: usize,
+    pub language: String,
     pub theme_idx: usize,
     pub accent_idx: usize,
     pub show_confirm_dialogs: bool,
@@ -146,7 +146,7 @@ impl Default for GlobalSettingsState {
     fn default() -> Self {
         Self {
             search: String::new(),
-            language_idx: 0,
+            language: "English".into(),
             theme_idx: 0,
             accent_idx: 0,
             show_confirm_dialogs: false,
@@ -271,7 +271,8 @@ pub(crate) fn setting_row_spec(
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(),height + if stacked {28.} else {0.}),Sense::hover());
     let inner_y_center = if stacked { rect.top()+14. } else { rect.center().y };
     let p = ui.painter();
-    let galley = crate::ui_kit::layout_single_line_ellipsis(ui.ctx(),label,FontId::proportional(13.),tk.fg_a1,(rect.width()-if stacked {30.} else {350.}).max(1.));
+    let translated = super::languages::label(label);
+    let galley = crate::ui_kit::layout_single_line_ellipsis(ui.ctx(),&translated,FontId::proportional(13.),tk.fg_a1,(rect.width()-if stacked {30.} else {350.}).max(1.));
     let label_w = galley.size().x;
     p.galley(
         pos2(rect.left(), inner_y_center - galley.size().y * 0.5),
@@ -340,7 +341,8 @@ fn vlc_reset_requests_confirmation_once() {
 pub fn render_global_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut GlobalSettingsState) -> bool {
     let mut changed = false;
 
-    const LANGUAGES: &[DropdownItem<'static>] = &[DropdownItem::text("English")];
+    let languages = super::languages::names();
+    let items: Vec<_> = languages.iter().map(|name| DropdownItem::text(name)).collect();
     const LOG_DETAILS: &[DropdownItem<'static>] = &[
         DropdownItem::text("Errors only"),
         DropdownItem::text("Warnings and errors"),
@@ -358,9 +360,13 @@ pub fn render_global_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut GlobalSe
     ];
 
     section_header(ui, tk, "Language");
-    setting_row_spec(ui, tk, 36.0, "Interface language", None, |ui| {
-        changed |=
-            compact_dropdown(ui, tk, Id::unique("gs_lang"), 310.0, LANGUAGES, &mut st.language_idx);
+    setting_row_spec(ui, tk, 36.0, "Interface language", Some("Changes VLC settings labels. Missing translations use English."), |ui| {
+        let mut index = languages.iter().position(|s| s == &st.language).unwrap_or(0);
+        if compact_dropdown(ui, tk, Id::unique("gs_lang"), 310.0, &items, &mut index) {
+            st.language.clone_from(&languages[index]);
+            super::languages::select(&st.language);
+            changed = true;
+        }
     });
     ui.add_space(20.);
     section_header(ui, tk, "Diagnostics");

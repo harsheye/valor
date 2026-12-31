@@ -2210,9 +2210,13 @@ pub fn render_performance_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut Per
             compact_dropdown(ui, tk, Id::unique("pf_priority"), 310., &items, &mut st.process_prio);
         });
     });
-    setting_row_spec(ui, tk, 32.0, "Rescan plugins", None, |ui| {
-        small_action_button(ui, "Rescan", tk.bg_a4, tk.fg_a2, tk.bg_a2);
+    setting_row_spec(ui, tk, 32.0, "Rescan plugins", Some("Reload local JSON language packs from the languages folder in Valor’s configuration directory."), |ui| {
+        if small_action_button(ui, "Rescan", tk.bg_a4, tk.fg_a2, tk.bg_a2).clicked() {
+            super::languages::rescan();
+        }
     });
+    let status = super::languages::status();
+    if !status.is_empty() { ui.label(status); }
 
     ui.add_space(20.0);
     {
@@ -2364,7 +2368,7 @@ impl Default for ExtensionsState {
     fn default() -> Self {
         Self {
             search: String::new(),
-            load_on_startup: true,
+            load_on_startup: false,
             advanced_open: false,
         }
     }
@@ -2374,14 +2378,16 @@ pub fn render_extensions_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut Exte
     section_header(ui, tk, "Add-ons");
     text_input(ui, tk, ui.available_width(), 36.0, &mut st.search, "Search", true);
     ui.add_space(12.0);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing = vec2(10.0, 0.0);
-        small_action_button_w(ui, 185.0, "Find more extensions", tk.bg_a4, tk.fg_a2, tk.bg_a2);
-        small_action_button(ui, "Add", tk.bg_a4, tk.fg_a2, tk.bg_a2);
-        small_action_button(ui, "Remove", tk.bg_a4, tk.fg_a2, tk.bg_a2);
-    });
+    let query = st.search.trim().to_lowercase();
+    let packs = super::languages::names().into_iter().skip(2)
+        .filter(|name| name.to_lowercase().contains(&query)).collect::<Vec<_>>();
+    if packs.is_empty() {
+        ui.label(if query.is_empty() { "No external language packs loaded." } else { "No matching packs." });
+    }
+    for pack in packs { ui.label(pack); }
+    ui.label("Add or remove trusted JSON files in the languages configuration folder, then rescan in Performance.");
     ui.add_space(20.0);
-    setting_row_spec(ui, tk, 32.0, "Load add-ons on startup", None, |ui| {
+    setting_row_spec(ui, tk, 32.0, "Load add-ons on startup", Some("Load local language packs on the next launch. Scripts and native plugins are never executed."), |ui| {
         toggle(ui, tk, &mut st.load_on_startup);
     });
     ui.add_space(20.0);
