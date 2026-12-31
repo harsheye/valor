@@ -1,0 +1,24 @@
+{
+  "manifest_version": 3,
+  "name": "Valor Download Handoff",
+  "version": "1.0.0",
+  "description": "Send browser-authorized video downloads directly to Valor for streaming playback.",
+  "permissions": [
+    "downloads",
+    "webRequest",
+    "cookies",
+    "nativeMessaging",
+    "storage"
+  ],
+  "host_permissions": [
+    "https://gofile.io/*",
+    "https://*.gofile.io/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Valor Handoff"
+  }
+}
