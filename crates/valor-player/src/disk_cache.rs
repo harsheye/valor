@@ -1791,7 +1791,7 @@ pub(crate) fn media_agent() -> ureq::Agent {
         .into()
 }
 
-fn direct_runtime() -> Option<&'static tokio::runtime::Runtime> {
+pub(crate) fn direct_runtime() -> Option<&'static tokio::runtime::Runtime> {
     static RT: std::sync::OnceLock<Option<tokio::runtime::Runtime>> = std::sync::OnceLock::new();
     RT.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()

@@ -845,10 +845,10 @@ impl Default for PlaybackSource {
 }
 
 impl PlaybackSource {
-    /// Only an HTTP authority is allowed. Never persist userinfo or URL parameters.
+    /// HTTP(S) authorities only. Never persist userinfo or URL parameters.
     pub fn valid_proxy(value: &str) -> bool {
         if value.is_empty() { return true; }
-        let Some(authority) = value.strip_prefix("http://") else { return false };
+        let Some(authority) = value.strip_prefix("http://").or_else(|| value.strip_prefix("https://")) else { return false };
         if value.len() > 280 || !authority.bytes().all(|b| b.is_ascii_alphanumeric()
             || b".-:[]".contains(&b)) {
             return false;

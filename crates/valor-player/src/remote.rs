@@ -39,6 +39,7 @@ pub(crate) struct Remote {
     estimated_bytes: f64,
     last_rate_sample: Option<Instant>,
     pub disk: Option<crate::disk_cache::Session>,
+    pub secure_proxy: Option<crate::service::secure_proxy::Session>,
     pub direct_config: Option<valor_core::settings::NetworkCache>,
     pub zip_buffer: Option<(valor_core::settings::NetworkCache, u32)>,
     pub zip_disk_ahead: f64,
@@ -82,6 +83,7 @@ impl Remote {
     }
 
     pub fn detach_disk(&mut self) {
+        self.secure_proxy = None;
         self.direct_config = None;
         if let Some(cache) = self.disk.take() {
             if let Some(stats) = cache.transfer() {

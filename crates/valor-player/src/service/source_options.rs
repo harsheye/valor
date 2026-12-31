@@ -111,7 +111,7 @@ pub(super) fn configure_proxy(mpv: &Mpv, path: &Path, zip: bool, endpoint: &str,
         return Err("Invalid HTTP proxy. Check Network settings.".into());
     }
     mpv.set_property("tls-verify", true)
-        .and_then(|_| mpv.set_property("http-proxy", if direct { endpoint } else { "" }))
+        .and_then(|_| mpv.set_property("http-proxy", if direct && endpoint.starts_with("http://") { endpoint } else { "" }))
         .map_err(|error| {
             tracing::error!(token, %error, "Could not configure secure stream transport");
             "Could not configure secure stream transport".to_owned()

@@ -1049,6 +1049,17 @@ impl ValorShellApp {
         let (lan_scan_tx, lan_scan_rx) = mpsc::channel();
         let (remote_name_tx, remote_name_rx) = mpsc::channel();
         let mut state = ShellState::new();
+        #[cfg(target_os = "macos")]
+        valor_player::service::install_proxy_auth(|endpoint, proxy| {
+            use security_framework::passwords::get_generic_password;
+            let bytes = zeroize::Zeroizing::new(get_generic_password("Valor HTTPS Proxy", endpoint)
+                .map_err(|error| tracing::warn!(code = error.code(), "HTTPS proxy Keychain lookup failed")).ok()?);
+            if bytes.len() > 4096 { return None; }
+            let value = std::str::from_utf8(&bytes).ok()?;
+            let (user, password) = value.split_once(':')?;
+            if user.is_empty() || password.is_empty() || value.chars().any(char::is_control) { return None; }
+            Some(proxy.basic_auth(user, password))
+        });
         valor_player::disk_cache::configure_media_tls(&state.settings);
         if state.settings.vlc_load_addons {
             valor_ui::skins::vlc::languages::rescan();

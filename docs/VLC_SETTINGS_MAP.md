@@ -4,7 +4,13 @@ This inventory covers the 182 added rows rendered through `setting_row_spec`. Ex
 
 The [search index](../crates/valor-ui/src/skins/vlc/catalog.rs) links each added label to a global category and, where rendered, a player page. The VLC column lists related options inspected in [VideoLAN’s core configuration](https://github.com/videolan/vlc/blob/master/src/libvlc-module.c) and [image adjustment filter](https://github.com/videolan/vlc/blob/master/modules/video_filter/adjust.c). These are reference points. Units and available modes differ in libmpv. A dash means no verified upstream match. For example, time-shift granularity controls chunk size and cannot directly limit total storage.
 
-**177 rows have bindings in this change.** Certificate verification is fixed on and additional command line options are skipped. Pending means no playback or persistence binding established here for this row, even if a similar function exists elsewhere. File indicates the player modal only. Global indicates defaults. Short skip is shared. The HTTPS remote is off by default.
+**178 rows have bindings in this change.** Certificate verification is fixed on and additional command line options are skipped. Pending means no playback or persistence binding established here for this row, even if a similar function exists elsewhere. File indicates the player modal only. Global indicates defaults. Short skip is shared. The HTTPS remote is off by default.
+
+## Authenticated HTTPS proxies on macOS
+
+In Keychain Access create a generic password named `Valor HTTPS Proxy`. Set its account to the exact proxy URL including port, such as `https://proxy.example:443`. Enter the username and password separated by a colon in the password field. Change or delete the item in Keychain Access. In Valor Network settings enter only the same proxy URL and press Enter.
+
+The next direct HTTPS media file uses Basic authentication inside a verified TLS connection to the proxy. The media server also needs a trusted certificate. Missing credentials, redirects and failed verification stop the request. Use a direct file URL, as the local relay does not proxy playlist segments. Restart playback after changing credentials.
 
 ## VLC settings language packs
 
@@ -209,7 +215,7 @@ Only local JSON dictionaries are supported. Scripts and native code are never lo
 | Network streams | `network-caching` | Direct stream read-ahead, preserving ZIP staging limits |
 | Live capture | `live-caching` | Capture read-ahead for device URLs |
 | HTTP proxy | `http-proxy` | Enter http://host:port without credentials and press Enter. Clear for defaults. Applies on the next direct HTTP(S) video open through libmpv. Proxied playback bypasses the disk downloader. ZIP, loopback and /api/valor/ sources are excluded. |
-| HTTP proxy password | `http-proxy-pwd` | Pending |
+| HTTP proxy password | `http-proxy-pwd` | macOS Keychain for HTTPS proxies only. See setup above. |
 | Verify certificates against the system trust store | — | Always on. Direct playback sets libmpv tls-verify with no certificate exceptions. |
 | Cipher preference | — | Global and player. Strict restricts new Valor media cache and archive clients to TLS 1.3 suites. Balanced uses rustls defaults. Existing clients, direct libmpv streams and external tools retain their policies. |
 

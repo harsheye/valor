@@ -1957,7 +1957,7 @@ fn vlc_proxy_editor_preserves_saved_endpoint() {
     editor.proxy_commit = true;
     editor.save_proxy(&mut s.vlc_http_proxy);
     for invalid in ["http://u:p@host:80", "http://host:0", "http://host:65536",
-        "http://host:80/path", "http://host:80?key", "https://host:80", "http://host:80\n"] {
+        "http://host:80/path", "http://host:80?key", "https://user:pass@host:443", "http://host:80\n"] {
         editor.http_proxy = invalid.into();
         editor.proxy_commit = true;
         editor.save_proxy(&mut s.vlc_http_proxy);
@@ -1967,6 +1967,10 @@ fn vlc_proxy_editor_preserves_saved_endpoint() {
     let mut reopened = NetworkState::default();
     reopened.seed_proxy(&restored.vlc_http_proxy);
     assert_eq!(reopened.http_proxy, "http://[::1]:8080");
+    reopened.http_proxy = "https://proxy.example:443".into();
+    reopened.proxy_commit = true;
+    reopened.save_proxy(&mut s.vlc_http_proxy);
+    assert_eq!(s.vlc_http_proxy, reopened.http_proxy);
     reopened.http_proxy.clear();
     reopened.proxy_commit = true;
     reopened.save_proxy(&mut s.vlc_http_proxy);
@@ -1995,16 +1999,18 @@ pub fn render_network_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut Network
 
     ui.add_space(20.0);
     section_header(ui, tk, "Proxy");
-    setting_row_spec(ui, tk, 36.0, "HTTP proxy", Some("Direct video streams only. Enter http://host:port without credentials and press Enter. Clear for defaults. Proxied streams bypass disk caching."), |ui| {
+    setting_row_spec(ui, tk, 36.0, "HTTP proxy", Some("Use http://host:port without authentication or https://host:port with macOS Keychain for direct HTTPS media files. Clear for defaults."), |ui| {
         let response = text_input(ui, tk, 310.0, 36.0, &mut st.http_proxy, "http://host:port", true);
         st.proxy_commit = response.lost_focus();
         if !valor_core::settings::PlaybackSource::valid_proxy(&st.http_proxy) {
             ui.painter().rect_stroke(response.rect, 2., egui::Stroke::new(1., tk.accent_main), egui::StrokeKind::Inside);
-            response.on_hover_text("Not saved. Enter http://host:port without credentials or clear the field.");
+            response.on_hover_text("Not saved. Enter an HTTP or HTTPS host and port without credentials.");
         }
     });
-    setting_row_spec(ui, tk, 36.0, "HTTP proxy password", Some("Authenticated proxies are unavailable."), |ui| {
-        ui.label(egui::RichText::new("Unavailable").color(tk.fg_a2));
+    setting_row_spec(ui, tk, 36.0, "HTTP proxy password", Some("Create a password in Keychain Access named Valor HTTPS Proxy. Use the exact HTTPS proxy URL as account and username:password as password. Edit or remove it there."), |ui| {
+        let label = if !cfg!(target_os = "macos") { "macOS only" }
+            else if st.http_proxy.starts_with("https://") { "Managed in Keychain Access" } else { "Requires an HTTPS proxy" };
+        ui.label(egui::RichText::new(label).color(tk.fg_a2));
     });
 
     ui.add_space(20.0);

@@ -113,6 +113,8 @@ pub struct RenderBridge {
 mod standby;
 mod playback_audio;
 mod source_options;
+pub(crate) mod secure_proxy;
+pub use secure_proxy::install_proxy_auth;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VideoPreferences {
@@ -4973,8 +4975,11 @@ fn load_path(
     *active_path = Some(path.clone());
     let is_remote = is_remote_stream_path(&path);
     remote.detach_disk();
-    let proxied = source_options::configure_proxy(mpv, &path, remote.zip_buffer.is_some(),
-        preferences.map_or("", |p| p.http_proxy.as_str()), token)?;
+    let endpoint = preferences.map_or("", |p| p.http_proxy.as_str());
+    let proxied = source_options::configure_proxy(mpv, &path, remote.zip_buffer.is_some(), endpoint, token)?;
+    if proxied && endpoint.starts_with("https://") {
+        remote.secure_proxy = Some(secure_proxy::Session::start(endpoint, &path.to_string_lossy(), token)?);
+    }
     if is_remote {
         if !proxied {
             remote.disk = crate::disk_cache::Session::start_at(
@@ -5010,6 +5015,7 @@ fn load_path(
     let _ = mpv.set_property("aid", "auto");
     let original = path.to_string_lossy();
     let source = remote.disk.as_ref().map_or(original.as_ref(), |cache| cache.url.as_str());
+    let source = remote.secure_proxy.as_ref().map_or(source, |proxy| proxy.url.as_str());
     let _ = mpv.set_property("start", "none");
     let start_applied = if remote.zip_buffer.is_some() && resume_secs > 0.0 {
         let _ = mpv.set_property("hr-seek", "no");
