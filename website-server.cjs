@@ -2,11 +2,11 @@ const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 const root = path.join(__dirname,'website');
-const types = {'.html':'text/html; charset=utf-8','.css':'text/css','.js':'text/javascript','.png':'image/png','.mp4':'video/mp4'};
+const types = {'.html':'text/html; charset=utf-8','.css':'text/css','.js':'text/javascript','.png':'image/png','.mp4':'video/mp4','.svg':'image/svg+xml'};
 const routes = new Map([['/','index.html'],['/index.html','index.html'],['/about','about/index.html'],['/about/','about/index.html'],['/about/index.html','about/index.html'],['/styles.css','styles.css'],['/app.js','app.js'],['/projects.css','projects.css'],['/projects.js','projects.js']]);
 http.createServer((req,res)=>{
  const url=req.url.split('?')[0];
- const file=routes.get(url)||(/^\/assets\/[\w-]+\.(png|mp4)$/.test(url)&&url.slice(1));
+ const file=routes.get(url)||(/^\/assets\/[\w-]+\.(png|mp4|svg)$/.test(url)&&url.slice(1));
  if(!file||!['GET','HEAD'].includes(req.method))return res.writeHead(404).end();
  const filename=path.join(root,file);
  fs.lstat(filename,(error,stat)=>{

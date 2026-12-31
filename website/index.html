@@ -1,112 +1,399 @@
 <!doctype html>
-<html lang="en"><head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Valor — Desktop and web media players</title>
-<meta name="description" content="Play local videos, connect a media server or stream from remote ZIP archives. Explore Valor Desktop v1.2.1 with video and ZIP previews, folder cards and watch history.">
-<meta property="og:image" content="https://valorplayer.site/assets/v120-home.png">
-<link rel="icon" href="/assets/valor.png"><link rel="stylesheet" href="/styles.css?v=v114">
-<script defer src="/app.js?v=v114"></script><script defer src="/projects.js?v=v114"></script>
-</head><body class="landing">
-<header class="mast wrap"><a class="brand" href="/"><img src="/assets/valor.png" alt="">Valor</a>
-<nav><a href="#demo">Demo</a><a href="#features">Features</a><a href="#download">Downloads</a><a href="/about">About</a></nav>
-<a class="web" href="https://player.streamiteasy.xyz">Open web player ↗</a></header>
-<main>
-<section id="hero"><div class="wrap"><div class="lead">
-<small><i></i> Valor Desktop　/　v1.2.1</small>
-<h1>Your library.<br>Your cinema<span>.</span></h1>
-<p>Bring local files, media servers and remote archives into one player. Valor adapts downloads to your connection and keeps the intro playing while the next scene buffers.</p>
-<div class="actions"><a class="primary" href="#download">Download v1.2.1 ↓</a><a class="watch" href="#demo" data-start="0"><b>▶</b> Watch demo <time>0:45</time></a></div>
-</div>
-<div class="preview"><div class="screen"><img src="/assets/v120-home.png" alt="Valor Home with Continue watching" fetchpriority="high"><img src="/assets/v120-archive.png" alt="Series ZIP preview with four episodes" aria-hidden="true"><img src="/assets/v120-settings.png" alt="Valor playback settings and search" aria-hidden="true"></div>
-<div class="themes"><span>Explore UI</span><button aria-pressed="true">Netflix UI</button><button aria-pressed="false">ZIP Picker</button><button aria-pressed="false">Theme Studio</button></div></div>
-</div></section>
-<section class="wrap tour" id="demo"><small><i></i> Desktop tour　/　45 seconds</small><h2>From library to playback.</h2>
-<div class="theatre"><video id="film" playsinline controls preload="metadata" aria-label="Valor Desktop feature showcase with music" poster="/assets/demo-v3-poster.png" src="/assets/valor-demo-v3.mp4"></video>
-<div class="chapters">
-<button data-start="3"><img src="/assets/ch-netflix.png" alt="" loading="lazy">Netflix pages<time>0:03</time></button>
-<button data-start="11"><img src="/assets/ch-zip.png" alt="" loading="lazy">ZIP episode picker<time>0:11</time></button>
-<button data-start="15"><img src="/assets/ch-engine.png" alt="" loading="lazy">15× parallel engine<time>0:15</time></button>
-<button data-start="19"><img src="/assets/ch-magnet.png" alt="" loading="lazy">Magnet streaming<time>0:19</time></button>
-<button data-start="23"><img src="/assets/ch-next.png" alt="" loading="lazy">Next Episode &amp; more<time>0:23</time></button>
-<a href="/assets/valor-demo-v3.mp4" download>Download the demo ↓</a></div></div>
-<details><summary>Read the walkthrough</summary><p>The 45-second showcase opens with Valor’s redesigned Netflix pages (gliding underline tabs, scrolling hero backdrops, ambient washes, and the side Resume pill), followed by local browsing and instant search.</p><p>Next it highlights the compact ZIP Episode Picker (shimmer skeleton morph, borderless TMDB poster, live search with spelling suggestions, green watched tiles, and persistent multi-link URLs), the 15-connection parallel range engine with a 5-minute warm cache and instant seek cancellation, magnet streaming, the Next Episode PiP end screen with star rating, Jellyfin/Plex servers, Theme Studio, HDR tone mapping, 10-band EQ, Cast &amp; SyncPlay, 4K DV Stream Stats, and the v1.1.4 release summary.</p></details>
-</section>
-<section id="features" class="wrap block"><small><i></i> Inside Valor v1.2.1</small><h2>What can you play?</h2>
-<article class="feature" id="library"><div class="sequence"><img loading="lazy" src="/assets/v114-hero-coastal.png" alt="Valor redesigned Netflix page with scrolling hero backdrop and side Resume pill"><img loading="lazy" src="/assets/v120-folders.png" alt="This Mac with local folder cards"><img loading="lazy" src="/assets/v120-history.png" alt="Watch history with activity by day"></div><div><small>Redesigned UI &amp; Local Files</small><h3>Find a film in seconds.</h3><p>Glide across underline tabs with scrolling hero backdrops, ambient color washes and a side Resume pill. Scan any drive to build your library — thumbnails and watch history stay on your device.</p><a href="#demo" data-start="3">Play this chapter →</a></div></article>
-<article class="feature" id="player"><div class="sequence"><img loading="lazy" src="/assets/v120-archive.png" alt="Series ZIP preview with four episodes"><img loading="lazy" src="/assets/v114-engine.png" alt="Valor 15-connection parallel HTTP byte-range lanes and 5-minute warm cache"></div><div><small>Remote Archives &amp; Engine</small><h3>Skip the extraction.</h3><p>Paste a ZIP link to find your episode with live search, spelling suggestions and green watched tiles. When you seek, Valor cancels outdated requests and gives the new scene priority.</p><a href="#demo" data-start="11">Play this chapter →</a></div></article>
-<article class="feature" id="peer"><div class="sequence"><img loading="lazy" src="/assets/v114-magnet.png" alt="Valor magnet streaming peer constellation"><img loading="lazy" src="/assets/v114-magnet-play.png" alt="Valor live magnet playback"><img loading="lazy" src="/assets/v114-next-ep.png" alt="Valor Netflix-style Next Episode end screen with credits PiP, circular 5s countdown and 5-star rating"></div><div><small>Magnets &amp; Next Episode</small><h3>Binge, uninterrupted.</h3><p>Stream straight from magnet links into live playback. When credits roll, Valor switches to a live PiP cutout with a circular 5-second countdown, instant standby episode swap, and 0–5 star ratings.</p><a href="#demo" data-start="19">Play this chapter →</a></div></article>
-<article class="feature" id="server"><div class="sequence"><img loading="lazy" src="/assets/v114-servers-api.png" alt="Valor Jellyfin and Plex connection flow"><img loading="lazy" src="/assets/v114-servers-grid.png" alt="Valor unified server library grid"><img loading="lazy" src="/assets/v114-integrations.png" alt="Valor TMDB, IntroDB and smart direct-link toast"></div><div><small>Valor Share &amp; Integrations</small><h3>Your servers, one player.</h3><p>Connect Jellyfin or Plex, share local folders across your home network with expiry controls, and let TMDB, IntroDB and direct-link auto-tagging keep metadata and skip timestamps ready.</p><a href="#demo" data-start="26">Play this chapter →</a></div></article>
-<div id="modules" class="platforms">
-<article><img loading="lazy" src="/assets/v114-hdr.png" alt="Valor HDR tone mapping split view" style="width:100%;border-radius:10px;margin-bottom:18px;border:1px solid #282931"><h3>HDR tone mapping</h3><p>Playing HDR footage on an SDR screen? Choose Reinhard, Hable or BT.2390 to adjust how highlights appear in real time.</p></article>
-<article><img loading="lazy" src="/assets/v114-eq.png" alt="Valor 10-band EQ with audio boost" style="width:100%;border-radius:10px;margin-bottom:18px;border:1px solid #282931"><h3>10-band EQ</h3><p>Adjust bass, mids and treble across ten bands with a built-in peak limiter and per-device audio output selection.</p></article>
-<article><img loading="lazy" src="/assets/v114-cast.png" alt="Valor Cast to a screen and SyncPlay" style="width:100%;border-radius:10px;margin-bottom:18px;border:1px solid #282931"><h3>Cast &amp; SyncPlay</h3><p>Send a film to Chromecast, Roku or AirPlay. For separate screens, join a SyncPlay room to keep playback in step.</p></article>
-</div>
-<article class="feature" id="whatsnew"><div class="sequence"><img loading="lazy" src="/assets/v120-stream.png" alt="Paste a link into Open a stream"><img loading="lazy" src="/assets/v120-archive.png" alt="Choose a starting episode from a series ZIP"></div><div><small>Release highlights · v1.2.1</small><h3>Full title previews on macOS.</h3><p>Preview remote videos and ZIPs in the Netflix theme. Valor checks the full name and year before selecting a match. Compare two downloaders on the same link in Playback settings.</p><a href="https://github.com/harsheye/valor/releases/tag/v1.2.1">Read release notes →</a></div></article>
-</section>
-<section class="wrap block" id="download"><small><i></i> Desktop downloads</small><h2>Choose your player.</h2>
-<div class="platforms">
-<article><h3>macOS</h3><p>Apple Silicon (v1.2.1)</p><a href="https://github.com/harsheye/valor/releases/download/v1.2.1/Valor.dmg">Download DMG ↓</a></article>
-<article><h3>Windows</h3><p>Native installer (x64, v1.2.0)</p><a href="https://github.com/harsheye/valor/releases/download/v1.2.0/Valor-Setup.exe">Installer ↓</a>　<a href="https://github.com/harsheye/valor/releases/download/v1.2.0/Valor-Windows-x64-Portable.zip">Portable ZIP ↓</a>　<a href="https://github.com/harsheye/valor/releases/download/v1.2.0/SHA256SUMS">SHA256SUMS ↗</a></article>
-<article><h3>Web</h3><p>Open files and HLS streams</p><a href="https://player.streamiteasy.xyz">Launch player ↗</a></article>
-</div>
-<p>Linux users can <a href="https://github.com/harsheye/valor/tree/rust#quick-start">build from source ↗</a></p>
-</section>
-<section class="wrap block" id="faq"><small><i></i> Support</small><h2>Common questions.</h2>
-<details><summary>Where is my library stored?</summary><p>Valor Desktop keeps library data, thumbnails and watch history on your device. External servers and peer connections use the network.</p></details>
-<details><summary>Which files can I play?</summary><p>Desktop uses libmpv and FFmpeg for MKV, MP4, MOV, AVI, WebM, FLAC and other formats. Browser playback depends on your device and codec support.</p></details>
-<details><summary>What do I need for a magnet link?</summary><p>Use a link to media you have permission to share. At least one available peer must have the data. Other peers can see your IP address when you connect.</p></details>
-<details><summary>How do I report a problem?</summary><p>Include your operating system, Valor version and steps to reproduce it in a <a href="https://github.com/harsheye/valor/issues">GitHub issue ↗</a>.</p></details>
-</section>
-<section class="wrap block git"><small><i></i> Open source</small><h2>Valor on GitHub.</h2>
-<div class="actions"><a href="https://github.com/harsheye/valor/tree/rust">Source ↗</a><a href="https://github.com/harsheye/valor/releases/tag/v1.2.1">Release notes ↗</a><a href="https://github.com/harsheye/valor/stargazers"><b data-metric="stargazers_count">12</b> stars</a><a href="https://github.com/harsheye/valor/forks"><b data-metric="forks_count">0</b> forks</a><a href="https://github.com/harsheye/valor/issues"><b data-metric="open_issues_count">1</b> open items</a></div>
-<p><a data-commit href="https://github.com/harsheye/valor/commits/rust/">Latest Rust commits ↗</a></p></section>
-</main>
-<footer class="footer-band">
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Valor v1.3.0 — Native Rust media player with dual skins &amp; VLC mode</title>
+  <meta name="description" content="Explore Valor Desktop v1.3.0: switch between Netflix Cinema and the rebuilt VLC skin, test Adaptive vs Conservative downloaders, stream ZIPs and magnets, and enjoy disc menus, PiP, and directional subtitle shadows.">
+  <meta property="og:title" content="Valor Desktop v1.3.0">
+  <meta property="og:description" content="Native Rust media player with dual skin system, VLC mode, adaptive downloader tester, and instant ZIP/magnet streaming.">
+  <meta property="og:image" content="https://valorplayer.site/assets/v130-vlc-fullscreen.png">
+  <link rel="icon" type="image/svg+xml" href="/assets/valor-icon.svg">
+  <link rel="shortcut icon" href="/assets/valor-icon.svg">
+  <link rel="apple-touch-icon" href="/assets/valor.png">
+  <link rel="stylesheet" href="/styles.css?v=130">
+  <script defer src="/app.js?v=130"></script>
+  <script defer src="/projects.js?v=130"></script>
+</head>
+<body class="landing">
+  <header class="mast">
+    <div class="wrap mast-inner">
+      <a class="brand" href="/">
+        <img src="/assets/valor-icon.svg" alt="" width="30" height="30">
+        <span>Valor</span>
+      </a>
+      <nav aria-label="Primary">
+        <a href="#skins">Skins</a>
+        <a href="#vlc">VLC Features</a>
+        <a href="#downloader">Downloader</a>
+        <a href="#gallery">Gallery</a>
+        <a href="#demo">Tour</a>
+        <a href="#download">Download</a>
+      </nav>
+      <a class="web-pill" href="https://player.streamiteasy.xyz" target="_blank" rel="noopener">Open web player ↗</a>
+    </div>
+  </header>
+
+  <main>
+    <!-- Hero -->
+    <section id="hero">
+      <div class="wrap hero-grid">
+        <div class="lead">
+          <small class="eyebrow"><i></i> Valor Desktop &nbsp;/&nbsp; v1.3.0 for macOS</small>
+          <h1>One engine.<br>Two cinema <span>skins.</span></h1>
+          <p>A native Rust media player powered by libmpv and libVLC. Switch live between the Netflix Cinema interface and the rebuilt VLC skin — complete with compact settings, disc menus, adaptive parallel downloading, and zero-extraction ZIP streaming.</p>
+          <div class="actions">
+            <a class="btn-primary" href="#download">Download v1.3.0 ↓</a>
+            <a class="btn-ghost" href="#gallery">Explore screenshots</a>
+          </div>
+          <div class="hero-meta">
+            <span><strong>Rust 2021</strong> + libmpv</span>
+            <span><strong>512 MiB</strong> RAM cache</span>
+            <span><strong>2 GiB</strong> disk cache</span>
+            <span><strong>MIT</strong> Open source</span>
+          </div>
+        </div>
+
+        <div class="hero-stage">
+          <div class="stage-frame">
+            <img src="/assets/v130-vlc-fullscreen.png" alt="Valor v1.3.0 VLC skin fullscreen playback view" class="is-active" data-caption="VLC Fullscreen · Unified controls, PiP &amp; Stream Stats" fetchpriority="high">
+            <img src="/assets/v130-vlc-compact.png" alt="Valor v1.3.0 VLC compact mode view" data-caption="VLC Compact · Windowed controls with instant queue">
+            <img src="/assets/v120-home.png" alt="Valor Netflix Cinema home screen with Continue watching" data-caption="Netflix Cinema · Ambient backdrops &amp; Continue watching">
+            <img src="/assets/v120-archive.png" alt="Series ZIP preview with episode picker" data-caption="ZIP Episode Picker · Live search &amp; watched badges">
+            <img src="/assets/v130-vlc-music.png" alt="Valor v1.3.0 music library view" data-caption="Music View · 10-band EQ, FLAC &amp; Last.fm scrobbling">
+          </div>
+          <div class="stage-bar">
+            <div class="stage-tabs" role="tablist" aria-label="Preview modes">
+              <button type="button" role="tab" aria-selected="true" data-stage="0">VLC Fullscreen</button>
+              <button type="button" role="tab" aria-selected="false" data-stage="1">Compact</button>
+              <button type="button" role="tab" aria-selected="false" data-stage="2">Netflix UI</button>
+              <button type="button" role="tab" aria-selected="false" data-stage="3">ZIP Picker</button>
+              <button type="button" role="tab" aria-selected="false" data-stage="4">Music</button>
+            </div>
+            <span class="stage-caption" id="stageCaption">VLC Fullscreen · Unified controls, PiP &amp; Stream Stats</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Skin System -->
+    <section id="skins" class="wrap section">
+      <div class="section-head">
+        <div>
+          <small class="eyebrow"><i></i> Dual Skin System</small>
+          <h2>Pick the workspace that fits your mood.</h2>
+        </div>
+        <p>Your library, watch history, subtitles, and per-file preferences stay synced whether you browse posters in Netflix Cinema or keep things ultra-dense in the rebuilt VLC skin.</p>
+      </div>
+
+      <div class="skin-switch" role="tablist" aria-label="Skin comparison">
+        <button type="button" role="tab" aria-selected="true" data-skin="vlc">
+          <strong>VLC Skin</strong>
+          <span>Compact menus, power-user controls, PiP &amp; per-file settings</span>
+        </button>
+        <button type="button" role="tab" aria-selected="false" data-skin="netflix">
+          <strong>Netflix Cinema</strong>
+          <span>Widescreen hero backdrops, ambient washes &amp; episode rails</span>
+        </button>
+      </div>
+
+      <div class="skin-panels">
+        <div class="skin-panel is-active" data-skin-panel="vlc">
+          <div class="skin-grid">
+            <figure class="shot" data-lightbox>
+              <img loading="lazy" src="/assets/v130-vlc-movies.png" alt="VLC skin movies view with clean grid">
+              <figcaption>Movies · Fast scan, filters &amp; unified top navigation</figcaption>
+            </figure>
+            <figure class="shot" data-lightbox>
+              <img loading="lazy" src="/assets/v130-vlc-series.png" alt="VLC skin series view">
+              <figcaption>Series · Season grouping &amp; instant episode resume</figcaption>
+            </figure>
+            <figure class="shot" data-lightbox>
+              <img loading="lazy" src="/assets/v130-vlc-settings.png" alt="VLC skin compact settings panel">
+              <figcaption>Compact Settings · Live search across every preference</figcaption>
+            </figure>
+            <figure class="shot" data-lightbox>
+              <img loading="lazy" src="/assets/v130-vlc-playlist.png" alt="VLC community playlist drawer">
+              <figcaption>Queue &amp; Playlist · Reorder tracks and episodes live</figcaption>
+            </figure>
+          </div>
+        </div>
+
+        <div class="skin-panel" data-skin-panel="netflix" hidden>
+          <div class="skin-grid">
+            <figure class="shot" data-lightbox>
+              <img loading="lazy" src="/assets/v114-hero-coastal.png" alt="Netflix skin scrolling hero backdrop">
+              <figcaption>Hero Backdrop · Gliding tabs &amp; ambient color wash</figcaption>
+            </figure>
+            <figure class="shot" data-lightbox>
+              <img loading="lazy" src="/assets/v120-folders.png" alt="Local folder browser cards">
+              <figcaption>Local Folders · Sizes, artwork &amp; one-click play</figcaption>
+            </figure>
+            <figure class="shot" data-lightbox>
+              <img loading="lazy" src="/assets/v120-history.png" alt="Watch history with daily activity">
+              <figcaption>Watch History · Daily heatmap &amp; missing-file snapshots</figcaption>
+            </figure>
+            <figure class="shot" data-lightbox>
+              <img loading="lazy" src="/assets/v114-next-ep.png" alt="Next episode PiP end screen">
+              <figcaption>Next Episode PiP · 5s countdown &amp; 5-star ratings</figcaption>
+            </figure>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- New VLC Features -->
+    <section id="vlc" class="wrap section">
+      <div class="section-head">
+        <div>
+          <small class="eyebrow"><i></i> What’s New in v1.3.0</small>
+          <h2>Built for power users, minus the clutter.</h2>
+        </div>
+        <p>Every preference in the rebuilt VLC skin is wired straight into Valor’s native engine — no dead toggles, no restarts required for day-to-day playback tweaks.</p>
+      </div>
+
+      <div class="feature-grid">
+        <article class="card">
+          <div class="card-tag">Playback</div>
+          <h3>Embedded libVLC disc menus</h3>
+          <p>Navigate signed DVD/disc menus directly inside Valor without juggling an external player window.</p>
+        </article>
+        <article class="card">
+          <div class="card-tag">Subtitles</div>
+          <h3>Directional subtitle shadows</h3>
+          <p>Sharp, legible captions over bright HDR highlights with directional drop-shadow rendering and track memory per series.</p>
+        </article>
+        <article class="card">
+          <div class="card-tag">Windowing</div>
+          <h3>PiP &amp; detached sessions</h3>
+          <p>Keep your library open while video plays in a detached VLC window or draggable corner mini-player sharing one session.</p>
+        </article>
+        <article class="card">
+          <div class="card-tag">Audio</div>
+          <h3>Smart output &amp; 10-band EQ</h3>
+          <p>Auto-pause on new macOS audio outputs, peak-limited 10-band EQ presets, and per-device output routing.</p>
+        </article>
+        <article class="card">
+          <div class="card-tag">Integration</div>
+          <h3>Last.fm &amp; Dock badges</h3>
+          <p>Opt-in Last.fm Web Auth scrobbling stored in macOS Keychain, plus live macOS Dock playback state badges.</p>
+        </article>
+        <article class="card">
+          <div class="card-tag">Remote &amp; i18n</div>
+          <h3>LAN HTTPS remote &amp; language packs</h3>
+          <p>Opt-in HTTPS playback remote restricted to your local network with session pairing, plus JSON language packs.</p>
+        </article>
+        <article class="card">
+          <div class="card-tag">Security</div>
+          <h3>Verified proxy &amp; TLS pools</h3>
+          <p>Authenticate direct HTTPS media through validated proxies with Keychain credentials and dedicated cipher preferences.</p>
+        </article>
+        <article class="card">
+          <div class="card-tag">Desktop</div>
+          <h3>Wallpaper mirror &amp; priority</h3>
+          <p>Mirror VLC frames behind macOS desktop icons on request and keep latency-critical scheduling active during playback.</p>
+        </article>
+      </div>
+    </section>
+
+    <!-- Adaptive Downloader & Caching -->
+    <section id="downloader" class="wrap section">
+      <div class="split-feature">
+        <div class="split-copy">
+          <small class="eyebrow"><i></i> Downloader &amp; Cache Engine</small>
+          <h2>Compare downloaders on your actual link.</h2>
+          <p>Open <strong>Settings → Playback → Downloader tester</strong> to benchmark <strong>Adaptive</strong> vs <strong>Conservative</strong> strategies on any live URL, then lock your preferred engine. On the web &amp; desktop collection backend, upgraded caching keeps seeks instant.</p>
+          <ul class="spec-list">
+            <li><strong>15× parallel lanes</strong> — Dynamic HTTP byte-range scheduling cancels stale requests immediately on seek.</li>
+            <li><strong>General DEFLATE ZIPs</strong> — Stream stored <em>and</em> standard compressed ZIP archives directly without extraction.</li>
+            <li><strong>512 MiB RAM + 2 GiB disk cache</strong> — 4 MiB pages with up to 24 MiB sequential read-ahead and low-disk memory fallback.</li>
+            <li><strong>Stream Stats overlay</strong> — Inspect codec, hardware decode, throughput, buffer ahead, and masked token expiry in real time.</li>
+          </ul>
+          <div class="actions">
+            <a class="btn-ghost" href="#demo" data-start="15">Watch engine chapter →</a>
+          </div>
+        </div>
+        <div class="split-media">
+          <figure class="shot" data-lightbox>
+            <img loading="lazy" src="/assets/v114-engine.png" alt="Valor 15-connection parallel HTTP byte-range engine">
+            <figcaption>15-connection parallel range engine &amp; warm cache lanes</figcaption>
+          </figure>
+          <div class="mini-shots">
+            <figure class="shot" data-lightbox>
+              <img loading="lazy" src="/assets/v130-vlc-network.png" alt="VLC network and stream settings">
+              <figcaption>Network sources &amp; proxy rules</figcaption>
+            </figure>
+            <figure class="shot" data-lightbox>
+              <img loading="lazy" src="/assets/v130-vlc-audio.png" alt="VLC audio equalizer and output panel">
+              <figcaption>Audio EQ &amp; output controls</figcaption>
+            </figure>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Interactive Screenshot Gallery -->
+    <section id="gallery" class="wrap section">
+      <div class="section-head">
+        <div>
+          <small class="eyebrow"><i></i> Screenshot Gallery</small>
+          <h2>Captured across Valor v1.3.0.</h2>
+        </div>
+        <div class="filter-pills" role="group" aria-label="Filter screenshots">
+          <button type="button" class="is-active" data-filter="all">All</button>
+          <button type="button" data-filter="vlc">VLC Skin</button>
+          <button type="button" data-filter="netflix">Netflix UI</button>
+          <button type="button" data-filter="tools">Player &amp; Tools</button>
+        </div>
+      </div>
+
+      <div class="gallery-grid" id="galleryGrid">
+        <figure class="shot" data-cat="vlc" data-lightbox><img loading="lazy" src="/assets/v130-vlc-fullscreen.png" alt="VLC Fullscreen"><figcaption>VLC · Fullscreen Player</figcaption></figure>
+        <figure class="shot" data-cat="vlc" data-lightbox><img loading="lazy" src="/assets/v130-vlc-compact.png" alt="VLC Compact Mode"><figcaption>VLC · Compact Mode</figcaption></figure>
+        <figure class="shot" data-cat="vlc" data-lightbox><img loading="lazy" src="/assets/v130-vlc-search.png" alt="VLC Search"><figcaption>VLC · Instant Search</figcaption></figure>
+        <figure class="shot" data-cat="vlc" data-lightbox><img loading="lazy" src="/assets/v130-vlc-actions.png" alt="VLC Quick Actions"><figcaption>VLC · Unified Actions Menu</figcaption></figure>
+        <figure class="shot" data-cat="vlc" data-lightbox><img loading="lazy" src="/assets/v130-vlc-settings.png" alt="VLC Settings"><figcaption>VLC · Compact Settings</figcaption></figure>
+        <figure class="shot" data-cat="vlc" data-lightbox><img loading="lazy" src="/assets/v130-vlc-music.png" alt="VLC Music"><figcaption>VLC · Music Library</figcaption></figure>
+        <figure class="shot" data-cat="netflix" data-lightbox><img loading="lazy" src="/assets/v120-home.png" alt="Netflix Home"><figcaption>Netflix · Home &amp; Resume</figcaption></figure>
+        <figure class="shot" data-cat="netflix" data-lightbox><img loading="lazy" src="/assets/v120-archive.png" alt="ZIP Episode Picker"><figcaption>Netflix · ZIP Picker</figcaption></figure>
+        <figure class="shot" data-cat="tools" data-lightbox><img loading="lazy" src="/assets/v114-hdr.png" alt="HDR Tone Mapping"><figcaption>HDR Tone Mapping</figcaption></figure>
+        <figure class="shot" data-cat="tools" data-lightbox><img loading="lazy" src="/assets/v114-eq.png" alt="10-Band EQ"><figcaption>10-Band Music EQ</figcaption></figure>
+        <figure class="shot" data-cat="tools" data-lightbox><img loading="lazy" src="/assets/v114-cast.png" alt="Cast and SyncPlay"><figcaption>Cast &amp; SyncPlay</figcaption></figure>
+        <figure class="shot" data-cat="tools" data-lightbox><img loading="lazy" src="/assets/v120-stream.png" alt="Open a stream dialog"><figcaption>Stream &amp; Magnet Dialog</figcaption></figure>
+      </div>
+    </section>
+
+    <!-- Video Tour -->
+    <section class="wrap section tour" id="demo">
+      <div class="section-head">
+        <div>
+          <small class="eyebrow"><i></i> Desktop Tour &nbsp;/&nbsp; 45 seconds</small>
+          <h2>From library to playback.</h2>
+        </div>
+      </div>
+      <div class="theatre">
+        <video id="film" playsinline controls preload="metadata" aria-label="Valor Desktop feature showcase" poster="/assets/demo-v3-poster.png" src="/assets/valor-demo-v3.mp4"></video>
+        <div class="chapters">
+          <button type="button" data-start="3"><img src="/assets/ch-netflix.png" alt="" loading="lazy"><span>Netflix pages</span><time>0:03</time></button>
+          <button type="button" data-start="11"><img src="/assets/ch-zip.png" alt="" loading="lazy"><span>ZIP episode picker</span><time>0:11</time></button>
+          <button type="button" data-start="15"><img src="/assets/ch-engine.png" alt="" loading="lazy"><span>15× parallel engine</span><time>0:15</time></button>
+          <button type="button" data-start="19"><img src="/assets/ch-magnet.png" alt="" loading="lazy"><span>Magnet streaming</span><time>0:19</time></button>
+          <button type="button" data-start="23"><img src="/assets/ch-next.png" alt="" loading="lazy"><span>Next Episode &amp; more</span><time>0:23</time></button>
+          <a class="dl-demo" href="/assets/valor-demo-v3.mp4" download>Download demo MP4 ↓</a>
+        </div>
+      </div>
+    </section>
+
+    <!-- Downloads -->
+    <section class="wrap section" id="download">
+      <div class="section-head">
+        <div>
+          <small class="eyebrow"><i></i> Downloads</small>
+          <h2>Choose your player.</h2>
+        </div>
+      </div>
+      <div class="platforms">
+        <article class="platform-card is-featured">
+          <div class="badge">Latest · v1.3.0</div>
+          <h3>macOS</h3>
+          <p>Apple Silicon native DMG with the rebuilt VLC skin, compact settings, disc menus &amp; directional subtitle shadows.</p>
+          <div class="platform-links">
+            <a class="btn-primary" href="https://raw.githubusercontent.com/harsheye/valor/v1.3.0/dist/macos/Valor.dmg">Download DMG ↓</a>
+            <a class="link-subtle" href="https://github.com/harsheye/valor/releases/tag/v1.3.0" target="_blank" rel="noopener">Release notes ↗</a>
+          </div>
+        </article>
+        <article class="platform-card">
+          <div class="badge badge-muted">v1.2.0</div>
+          <h3>Windows</h3>
+          <p>Native x64 installer and portable ZIP with libmpv, adaptive downloader &amp; ZIP/magnet playback.</p>
+          <div class="platform-links">
+            <a href="https://github.com/harsheye/valor/releases/download/v1.2.0/Valor-Setup.exe">Installer ↓</a>
+            <a href="https://github.com/harsheye/valor/releases/download/v1.2.0/Valor-Windows-x64-Portable.zip">Portable ZIP ↓</a>
+            <a href="https://github.com/harsheye/valor/releases/download/v1.2.0/SHA256SUMS">SHA256SUMS ↗</a>
+          </div>
+        </article>
+        <article class="platform-card">
+          <div class="badge badge-muted">Browser</div>
+          <h3>Valor Web</h3>
+          <p>Stream local files, HLS playlists, magnets, and stored or compressed DEFLATE ZIP archives straight in your browser.</p>
+          <div class="platform-links">
+            <a href="https://player.streamiteasy.xyz" target="_blank" rel="noopener">Launch web player ↗</a>
+            <a href="https://github.com/harsheye/valor/tree/rust#quick-start" target="_blank" rel="noopener">Linux build guide ↗</a>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <!-- FAQ -->
+    <section class="wrap section" id="faq">
+      <div class="section-head">
+        <div>
+          <small class="eyebrow"><i></i> Support</small>
+          <h2>Common questions.</h2>
+        </div>
+      </div>
+      <div class="faq-list">
+        <details><summary>Can I switch between the Netflix and VLC skins anytime?</summary><p>Yes. Switch between Netflix Cinema and the rebuilt VLC skin inside Settings without rescanning your folders or losing watch history.</p></details>
+        <details><summary>How does the Downloader tester work?</summary><p>Open Settings → Playback → Downloader tester to compare Adaptive and Conservative strategies on the same URL. You can lock your preferred engine or keep automatic fallback when disk space is tight.</p></details>
+        <details><summary>Which formats and archives can I play?</summary><p>Valor Desktop uses libmpv, libVLC, and FFmpeg for MKV, MP4, MOV, AVI, WebM, FLAC, ALAC, and DVD disc menus. Remote ZIP streaming supports stored and standard DEFLATE archives without extracting to disk.</p></details>
+        <details><summary>Where is my library stored?</summary><p>Library metadata, thumbnails, and watch history stay local on your device. External servers, Last.fm scrobbling, the LAN HTTPS remote, and peer connections are opt-in.</p></details>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer-band">
     <div class="wrap">
       <div class="footer-cta">
         <div>
-          <h2>Your library,<br />on your terms.</h2>
-          <p>Download Valor v1.2.1 free under the MIT License.</p>
+          <h2>Your library,<br>on your terms.</h2>
+          <p>Download Valor v1.3.0 free under the MIT License.</p>
         </div>
-        <div class="hero-btns">
-          <a class="btn btn-light" href="#download">Download v1.2.1</a>
-          <a class="btn btn-ghost-light" href="https://github.com/harsheye/valor" target="_blank" rel="noopener">View Source</a>
+        <div class="actions">
+          <a class="btn-light" href="#download">Download v1.3.0</a>
+          <a class="btn-ghost" href="https://github.com/harsheye/valor" target="_blank" rel="noopener">View Source ↗</a>
         </div>
       </div>
 
       <div class="footer-cols">
-        <div style="display:flex;align-items:flex-start;gap:10px;">
-          <img src="assets/valor.png" alt="Valor" width="28" height="28" style="border-radius:6px;" />
+        <div class="footer-brand">
+          <img src="/assets/valor-icon.svg" alt="Valor" width="32" height="32">
           <div>
-            <strong style="font-family:var(--font-display);font-size:18px;">valor</strong>
-            <p style="margin:6px 0 0;font-size:12.5px;color:rgba(255,255,255,0.52);max-width:250px;">Native Rust media player powered by libmpv &amp; egui. Not affiliated with Netflix, YouTube, VLC, Plex, Jellyfin, Trakt, TMDB, or Discord.</p>
+            <strong>Valor</strong>
+            <p>Native Rust media player powered by libmpv, libVLC &amp; egui. Not affiliated with Netflix, VLC, Plex, Jellyfin, Trakt, TMDB, Last.fm, or Discord.</p>
           </div>
         </div>
         <div>
-          <h4>Player</h4>
-          <a href="#library">01 Library &amp; UI</a>
-          <a href="#player">02 ZIP &amp; Engine</a>
-          <a href="#server">03 Valor Share</a>
-        </div>
-        <div>
-          <h4>Ecosystem</h4>
-          <a href="#modules">HDR Tone Mapping</a>
-          <a href="#modules">10-Band Music EQ</a>
-          <a href="#modules">Cast &amp; SyncPlay</a>
+          <h4>Explore</h4>
+          <a href="#skins">Dual Skin System</a>
+          <a href="#vlc">VLC Features</a>
+          <a href="#downloader">Downloader &amp; Cache</a>
+          <a href="#gallery">Screenshots</a>
         </div>
         <div>
           <h4>Project</h4>
-          <a href="https://github.com/harsheye/valor" target="_blank" rel="noopener">GitHub Repository</a>
-          <a href="https://github.com/harsheye/valor/releases/tag/v1.2.1" target="_blank" rel="noopener">Release v1.2.1</a>
-          <a href="https://github.com/harsheye/valor/blob/rust/LICENSE" target="_blank" rel="noopener">MIT License</a>
-          <a href="https://github.com/harsheye/valor/issues" target="_blank" rel="noopener">Issues</a>
+          <a href="https://github.com/harsheye/valor/tree/rust" target="_blank" rel="noopener">Rust Source (<b data-metric="stargazers_count">12</b> ★)</a>
+          <a href="https://github.com/harsheye/valor/releases/tag/v1.3.0" target="_blank" rel="noopener">Release v1.3.0</a>
+          <a href="https://github.com/harsheye/valor/issues" target="_blank" rel="noopener">Issues (<b data-metric="open_issues_count">1</b>)</a>
+          <a href="/about">About</a>
         </div>
       </div>
 
       <div class="footer-bottom">
         <span>© 2026 Valor · MIT License</span>
-        <span>Built in Rust · Windows / macOS / Linux</span>
+        <span>Built in Rust · macOS / Windows / Linux / Web</span>
       </div>
-      <div class="footer-watermark" aria-hidden="true">valor</div>
     </div>
-  </footer></body></html>
+  </footer>
+
+  <!-- Lightbox Modal -->
+  <div class="lightbox" id="lightbox" hidden role="dialog" aria-modal="true" aria-label="Screenshot viewer">
+    <button type="button" class="lb-close" aria-label="Close">×</button>
+    <button type="button" class="lb-nav lb-prev" aria-label="Previous screenshot">‹</button>
+    <figure class="lb-figure">
+      <img id="lbImg" src="" alt="">
+      <figcaption id="lbCaption"></figcaption>
+    </figure>
+    <button type="button" class="lb-nav lb-next" aria-label="Next screenshot">›</button>
+  </div>
+</body>
+</html>
