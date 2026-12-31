@@ -1049,6 +1049,7 @@ pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut V
             all.playback.timeshift_folder.clone_from(&st.vlc_preferences.timeshift_folder);
             all.interface.skin.clone_from(&st.vlc_preferences.skin);
             all.interface.seed_window(st.vlc_preferences.window);
+            all.performance.seed_priority(st.vlc_preferences.window);
             all.seed_visualizer(st.vlc_preferences.window);
             all.library.open = st.vlc_preferences.media_open;
             all.recording.seed_cast(st.vlc_preferences.cast_output);
@@ -1242,6 +1243,7 @@ pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut V
             prefs.timeshift_folder.clone_from(&all.playback.timeshift_folder);
             prefs.skin.enabled = all.interface.skin.enabled;
             all.interface.save_window(&mut prefs.window);
+            all.performance.save_priority(&mut prefs.window);
             all.save_visualizer(&mut prefs.window);
             prefs.media_open = all.library.open;
             all.recording.save_cast(&mut prefs.cast_output);

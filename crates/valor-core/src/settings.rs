@@ -753,6 +753,7 @@ pub struct VlcSkin {
 pub struct VlcWindow {
     pub allow_app_icon_change: bool,
     pub media_role: u8,
+    pub process_nice: u8,
     pub visualizer: u8,
     pub visualization_size: u8,
     pub file_browser_in_open: bool,
@@ -779,6 +780,7 @@ impl Default for VlcWindow {
         Self { fit_video: false, remember_geometry: true, geometry: None,
             allow_app_icon_change: false,
             track_popup: 0, popup_half_seconds: 8,
+            process_nice: 0,
             visualizer: 0, visualization_size: 0,
             media_role: 0,
             file_browser_in_open: true,

@@ -1960,7 +1960,7 @@ pub struct PerformanceState {
     pub threads: String,
     pub drop_frames: bool,
     pub realtime_prio: bool,
-    pub process_prio: String,
+    process_prio: usize,
     pub advanced_open: bool,
     pub encoder_idx: usize,
     pub decoder_idx: usize,
@@ -1981,7 +1981,7 @@ impl Default for PerformanceState {
             jitter_source: None,
             drop_frames: true,
             realtime_prio: false,
-            process_prio: "0".into(),
+            process_prio: 0,
             advanced_open: true,
             encoder_idx: 0,
             decoder_idx: 0,
@@ -1990,6 +1990,38 @@ impl Default for PerformanceState {
             clock_ref_avg: "40".into(),
         }
     }
+}
+
+impl PerformanceState {
+    pub(crate) fn seed_priority(&mut self, window: valor_core::settings::VlcWindow) {
+        self.process_prio = match window.process_nice {
+            n @ 1..=19 => usize::from(n),
+            _ => 0,
+        };
+    }
+
+    pub(crate) fn save_priority(&self, window: &mut valor_core::settings::VlcWindow) {
+        if cfg!(unix) && self.process_prio <= 19 {
+            window.process_nice = self.process_prio as u8;
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn vlc_process_priority_roundtrip() {
+    let mut window: valor_core::settings::VlcWindow = serde_json::from_str("{}").unwrap();
+    assert_eq!(window.process_nice, 0);
+    let mut editor = PerformanceState::default();
+    editor.process_prio = 12;
+    editor.save_priority(&mut window);
+    let saved = serde_json::to_string(&window).unwrap();
+    let mut reopened = PerformanceState::default();
+    reopened.seed_priority(serde_json::from_str(&saved).unwrap());
+    assert_eq!(reopened.process_prio, 12);
+    window.process_nice = 20;
+    reopened.seed_priority(window);
+    assert_eq!(reopened.process_prio, 0);
 }
 
 pub(crate) const CAST_ENCODERS: &[(&str, &str)] = &[
@@ -2096,8 +2128,15 @@ pub fn render_performance_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut Per
     setting_row_spec(ui, tk, 32.0, "Give VLC real-time priority", None, |ui| {
         toggle(ui, tk, &mut st.realtime_prio);
     });
-    setting_row_spec(ui, tk, 36.0, "Process priority", Some("Scheduling priority offset for the player process."), |ui| {
-        text_input(ui, tk, 310.0, 36.0, &mut st.process_prio, "0", true);
+    setting_row_spec(ui, tk, 36.0, "Process priority", Some(if cfg!(unix) {
+        "Applies on the next VLC skin launch. Higher nice values give Valor less CPU time under load. Default inherits the launch priority."
+    } else { "Available on Unix only." }), |ui| {
+        ui.add_enabled_ui(cfg!(unix), |ui| {
+            let values = ["Default", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10",
+                "11", "12", "13", "14", "15", "16", "17", "18", "19 (lowest priority)"];
+            let items = values.map(DropdownItem::text);
+            compact_dropdown(ui, tk, Id::unique("pf_priority"), 310., &items, &mut st.process_prio);
+        });
     });
     setting_row_spec(ui, tk, 32.0, "Rescan plugins", None, |ui| {
         small_action_button(ui, "Rescan", tk.bg_a4, tk.fg_a2, tk.bg_a2);

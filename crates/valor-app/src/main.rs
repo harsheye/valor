@@ -5,6 +5,8 @@ use tracing::info;
 use tracing_subscriber::{filter::LevelFilter, prelude::*};
 #[cfg(windows)]
 mod frameless;
+#[cfg(unix)]
+mod process_priority;
 use valor_app::{ipc, shell_app::ValorShellApp};
 
 fn shared_launch(settings: &valor_core::settings::Settings, files: bool, args: &[String]) -> bool {
@@ -101,7 +103,6 @@ fn main() -> eframe::Result<()> {
         Default::default()
     });
     let shared = shared_launch(&settings, !launch_paths.is_empty(), &args);
-    drop(settings);
     let _single_instance_guard = if !shared { None } else { match ipc::SingleInstanceGuard::try_acquire() {
         Ok(Some(guard)) => Some(guard),
         Ok(None) => {
@@ -131,6 +132,9 @@ fn main() -> eframe::Result<()> {
         .with(valor_app::shell_app::diagnostics::SafeEvents.with_filter(LevelFilter::DEBUG));
     let _ = tracing::subscriber::set_global_default(subscriber);
 
+    #[cfg(unix)]
+    process_priority::apply(&settings);
+    drop(settings);
     info!("Starting Valor desktop library");
 
     let app_icon = eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/valor.png"))

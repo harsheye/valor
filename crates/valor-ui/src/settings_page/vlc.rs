@@ -3339,6 +3339,7 @@ fn player_options(ui: &mut Ui, tk: &crate::skins::vlc::tokens::VlcThemeTokens, c
     local.seed_source(s.vlc_source);
     use crate::skins::vlc::settings_pages::{encoder_index, apply_encoder};
     local.performance.seed_codecs(&s.decoding_mode, encoder_index(&s.cast));
+    local.performance.seed_priority(s.vlc_window);
     local.seed_capture(&s.vlc_capture);
     local.video.seed_layout(s.vlc_video_layout);
     local.video.seed_ratios(&s.vlc_framing, &s.vlc_framing.aspect, &s.vlc_framing.crop);
@@ -3369,6 +3370,7 @@ fn player_options(ui: &mut Ui, tk: &crate::skins::vlc::tokens::VlcThemeTokens, c
     local.save_source(&mut s.vlc_source);
     if category == "picture" {
         local.performance.save_decoder(&mut s.decoding_mode);
+        local.performance.save_priority(&mut s.vlc_window);
         apply_encoder(&mut s.cast, local.performance.encoder_idx);
     }
     local.save_capture(&mut s.vlc_capture);

@@ -4,7 +4,7 @@ This inventory covers the 182 added rows rendered through `setting_row_spec`. Ex
 
 The [search index](../crates/valor-ui/src/skins/vlc/catalog.rs) links each added label to a global category and, where rendered, a player page. The VLC column lists related options inspected in [VideoLAN’s core configuration](https://github.com/videolan/vlc/blob/master/src/libvlc-module.c) and [image adjustment filter](https://github.com/videolan/vlc/blob/master/modules/video_filter/adjust.c). These are reference points. Units and available modes differ in libmpv. A dash means no verified upstream match. For example, time-shift granularity controls chunk size and cannot directly limit total storage.
 
-**168 rows have bindings in this change.** Pending means no playback or persistence binding established here for this row, even if a similar function exists elsewhere. File indicates the player modal only. Global indicates defaults. Short skip is shared. The HTTPS remote is off by default.
+**169 rows have bindings in this change.** Pending means no playback or persistence binding established here for this row, even if a similar function exists elsewhere. File indicates the player modal only. Global indicates defaults. Short skip is shared. The HTTPS remote is off by default.
 
 ## Last.fm setup on macOS
 
@@ -216,7 +216,7 @@ The [search index](../crates/valor-ui/src/skins/vlc/catalog.rs) links each added
 | Decoding threads | — | vd-lavc-threads · automatic or 1–64 |
 | Drop frames when the system can't keep up | `drop-late-frames` | framedrop vo or no |
 | Give VLC real-time priority | `rt-priority` | Pending |
-| Process priority | `high-priority` | Pending |
+| Process priority | `high-priority` | Unix, next VLC skin launch. Default inherits priority. Nice values 1–19 can only lower scheduling priority. |
 | Rescan plugins | `plugins-scan` | Pending |
 | Encoder | `encoder` | Global, shares the cast video encoder for future transcodes |
 | Decoder | `codec` | Global, shares the playback hardware decoding mode |
