@@ -507,6 +507,39 @@ impl Store {
         if gap >= size { self.next_gap(0).min(size) } else { gap }
     }
 
+    /// True when `pos` is already present in the store (RAM or disk).
+    fn is_cached_byte(&self, pos: u64) -> bool {
+        self.sizes
+            .get(&(pos / BLOCK))
+            .is_some_and(|&len| len > pos % BLOCK)
+    }
+
+    /// Return the first cached byte at or after `hint`. Used when a sequential
+    /// resume lookback (4 MiB) lands before the start of the retained buffer.
+    fn cached_from(&self, hint: u64) -> Option<u64> {
+        let (&block, &len) = self.sizes.range(hint / BLOCK..).next()?;
+        (len > 0).then(|| block * BLOCK)
+    }
+
+    /// When replaying a non-range stream from before an already-retained
+    /// buffer, return the start byte of the cached span containing `target`
+    /// if that span starts ahead of `at`. Bytes before it should be read and
+    /// discarded instead of written to disk (which would evict the old buffer).
+    fn discard_until(&self, at: u64, target: u64) -> Option<u64> {
+        if target <= at {
+            return None;
+        }
+        let mut block = target / BLOCK;
+        if !self.sizes.contains_key(&block) {
+            return None;
+        }
+        while block > 0 && self.sizes.get(&(block - 1)) == Some(&BLOCK) {
+            block -= 1;
+        }
+        let span_start = block * BLOCK;
+        (span_start > at).then_some(span_start)
+    }
+
     fn next_gap(&self, mut at: u64) -> u64 {
         while let Some(&len) = self.sizes.get(&(at / BLOCK)) {
             if len <= at % BLOCK {
@@ -678,7 +711,7 @@ impl Drop for Store {
             }
         } else {
             if let (Some(path), Some(point)) = (&self.meta_path, self.resume_point) {
-                if let Some(m) = Manifest::load(path).filter(|m| m.ranges && m.key == self.key) {
+                if let Some(m) = Manifest::load(path).filter(|m| m.key == self.key) {
                     if let Err(error) = m.save_inner(path, Some(point)) {
                         tracing::warn!(%error, "could not checkpoint resume offset");
                     }
@@ -1216,8 +1249,16 @@ impl Session {
                         store.meta_path = Some(meta.clone());
                         s.size = manifest.size;
                         s.ranges = manifest.ranges;
-                        if manifest.ranges && store.next_gap(0) >= STARTUP_BYTES as u64 {
-                            s.resume_start = Manifest::resume_start(&meta, seconds, manifest.size);
+                        if manifest.ranges {
+                            if store.next_gap(0) >= STARTUP_BYTES as u64 {
+                                s.resume_start = Manifest::resume_start(&meta, seconds, manifest.size);
+                            }
+                        } else if let Some(hint) = Manifest::resume_start(&meta, seconds, manifest.size) {
+                            s.resume_start = if store.is_cached_byte(hint) {
+                                Some(hint)
+                            } else {
+                                store.cached_from(hint)
+                            };
                         }
                         s.frontier = store.next_gap(0);
                         s.store = Some(store);
@@ -1408,14 +1449,25 @@ impl Session {
             return None;
         }
         let store = s.store.as_ref()?;
-        // An interrupted download can leave a gap between the new prefix and
-        // an older retained tail. Expose only the contiguous window.
-        let mut first = s.frontier.saturating_sub(1) / BLOCK;
+        // Prefer the contiguous cached span around the active reader offset
+        // (or saved resume_start) when playing from a retained buffer ahead
+        // of the prefix frontier; otherwise expose the contiguous prefix window.
+        let anchor = if store.next_gap(s.offset) > s.offset {
+            s.offset
+        } else if let Some(start) = s.resume_start.filter(|&r| store.next_gap(r) > r) {
+            start
+        } else if s.frontier > 0 {
+            s.frontier.saturating_sub(1)
+        } else {
+            return Some((0., 0.));
+        };
+        let end = store.next_gap(anchor).min(s.size);
+        let mut first = anchor / BLOCK;
         while first > 0 && store.sizes.get(&(first - 1)) == Some(&BLOCK) {
             first -= 1;
         }
         let time = |b: u64| duration * b as f64 / s.size as f64;
-        Some((time(first * BLOCK), time(s.frontier)))
+        Some((time(first * BLOCK), time(end)))
     }
 }
 
@@ -3499,6 +3551,7 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
                 s.frontier = gap;
             }
         }
+        let resume_start = s.resume_start;
         let Some(store) = s.store.as_mut() else { break };
         if store.heartbeat.elapsed() > Duration::from_secs(10) {
             store.touch();
@@ -3512,23 +3565,42 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
             }
             retry_at = None;
         }
-        let gap = store.next_gap(offset);
+        let anchor = if store.is_cached_byte(offset) {
+            offset
+        } else {
+            resume_start.filter(|&r| store.is_cached_byte(r)).unwrap_or(offset)
+        };
+        let gap = store.next_gap(anchor);
         let capacity = store.forward_limit(limits.ahead);
-        let forward_end = offset.saturating_add(capacity).min(size);
-        if gap >= forward_end || (shared.scrubbing.load(Ordering::Acquire) && gap > offset) {
+        let forward_end = anchor.saturating_add(capacity).min(size);
+        let discard_until = if connected {
+            if store.is_cached_byte(at) {
+                Some(store.next_gap(at))
+            } else {
+                store.discard_until(at, anchor)
+            }
+        } else {
+            None
+        };
+        let discarding = discard_until.is_some();
+        if !discarding && (gap >= forward_end || (shared.scrubbing.load(Ordering::Acquire) && gap > anchor)) {
             shared.wake.wait_for(&mut s, Duration::from_millis(250));
             continue;
         }
         let now = Instant::now();
-        let rate = pacer.rate(now, offset, gap.saturating_sub(offset), capacity, bitrate, paused)
-            .filter(|_| at >= gap);
+        let rate = if discarding {
+            None
+        } else {
+            pacer.rate(now, anchor, gap.saturating_sub(anchor), capacity, bitrate, paused)
+                .filter(|_| at >= gap)
+        };
         if rate.is_some() {
             if let Some(wait) = pacer.wait(now) {
                 shared.wake.wait_for(&mut s, wait.min(Duration::from_millis(125)));
                 continue;
             }
         }
-        if at > gap {
+        if !discarding && at > gap {
             // A resize or a backwards seek exposed an earlier hole.
             connected = false;
         }
@@ -3581,7 +3653,12 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
                 }
             }
         }
-        let mut len = (BLOCK - at % BLOCK).min(size - at).min(buf.len() as u64).min(forward_end.saturating_sub(at));
+        let mut len = (BLOCK - at % BLOCK).min(size - at).min(buf.len() as u64);
+        if let Some(until) = discard_until {
+            len = len.min(until.saturating_sub(at));
+        } else {
+            len = len.min(forward_end.saturating_sub(at));
+        }
         if let Some(r) = rate {
             len = len.min((r / 8.).ceil() as u64);
         }
@@ -3628,7 +3705,13 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
         };
         pacer.consumed(read_start, n, rate);
         shared.meter.record(n);
-        if at + n as u64 > gap { failures = 0; }
+        if discarding || at + n as u64 > gap { failures = 0; }
+        if discarding {
+            // Discard bytes already behind or inside the retained buffer so
+            // playback continues from the old buffer without evicting it.
+            at += n as u64;
+            continue;
+        }
         let mut s = shared.state.lock();
         let reader = s.offset / BLOCK;
         let Some(store) = s.store.as_mut() else { break };

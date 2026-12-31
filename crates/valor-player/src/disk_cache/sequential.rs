@@ -231,4 +231,119 @@ mod connection_tests {
             );
         }
     }
+
+    #[test]
+    fn sequential_resume_discards_prefix_until_old_buffer_then_saves() {
+        let _guard = test_root_lock();
+        let dir = root();
+        let _ = fs::remove_dir_all(&dir);
+        let origin = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}/resume-mid.bin", origin.local_addr().unwrap());
+        let block = BLOCK as usize;
+        // 5 blocks total: 0..2 missing, 2..4 cached from prior session (with partial block 4), 4 tail uncached.
+        let partial_len = 128 * 1024;
+        let total = 5 * block;
+        let mut payload = vec![0u8; total];
+        for i in 0..5 {
+            let start = i * block;
+            payload[start..start + block].fill((i + 1) as u8);
+        }
+        let key = cache_key(&url, total as u64, "", "");
+        let url_hash = blake3::hash(url.as_bytes()).to_hex().to_string();
+        let meta = meta_path(&dir, &url_hash);
+        let manifest = Manifest {
+            size: total as u64,
+            ranges: false,
+            key: key.clone(),
+            etag: String::new(),
+            last_modified: String::new(),
+        };
+        let config = NetworkCache {
+            disk_mb: 64,
+            disk_forward_pct: 50,
+            retention_minutes: 60,
+            ..Default::default()
+        };
+        let limits = Limits::from(config);
+        {
+            let mut store = Store::open_media(dir.clone(), key.clone(), limits, total as u64).unwrap();
+            store.meta_path = Some(meta.clone());
+            manifest.save(&meta).unwrap();
+            store.append(2 * BLOCK, &payload[2 * block..3 * block]).unwrap();
+            store.append(3 * BLOCK, &payload[3 * block..4 * block]).unwrap();
+            store.append(4 * BLOCK, &payload[4 * block..4 * block + partial_len]).unwrap();
+            // Simulate exiting while playing inside block 3.
+            store.resume_point = Some((60.0, 3 * BLOCK + 512 * 1024));
+        }
+        // Verify Drop persisted resume_point even for sequential (!ranges) media.
+        assert!(Manifest::resume_start(&meta, 60.0, total as u64).is_some());
+
+        let server = thread::spawn(move || {
+            let (mut sock, _) = origin.accept().unwrap();
+            let _ = request(&sock);
+            write!(
+                sock,
+                "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            let _ = sock.write_all(&payload);
+        });
+
+        let session = Session::start_at(&url, config, 60.0).unwrap();
+        // Exposed window must include the old cached buffer 2..4+partial (not (0, 0)).
+        let win = session.sequential_window(100.0).unwrap();
+        assert!(win.0 <= 40.1 && win.1 >= 80.0, "unexpected window: {win:?}");
+
+        // Playback reads from the old buffer while the prefix 0..2 is downloaded & discarded.
+        let mut req = ureq::get(&session.url)
+            .header("Range", format!("bytes={}-{}", 2 * block, 2 * block + 64 * 1024 - 1))
+            .call()
+            .unwrap();
+        let got = req.body_mut().read_to_vec().unwrap();
+        assert_eq!(got, vec![3u8; 64 * 1024]);
+
+        // Wait until the download has caught up past the old buffer and saved the rest of block 4.
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline {
+            let done = {
+                let s = session.shared.state.lock();
+                s.store
+                    .as_ref()
+                    .is_some_and(|st| st.sizes.get(&4) == Some(&BLOCK))
+            };
+            if done {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        {
+            let s = session.shared.state.lock();
+            let store = s.store.as_ref().unwrap();
+            // Prefix blocks 0 and 1 must NOT have been saved to disk.
+            assert!(!store.sizes.contains_key(&0), "block 0 should have been discarded");
+            assert!(!store.sizes.contains_key(&1), "block 1 should have been discarded");
+            // Old buffer blocks 2 and 3 must still be intact.
+            assert_eq!(store.sizes.get(&2), Some(&BLOCK));
+            assert_eq!(store.sizes.get(&3), Some(&BLOCK));
+            // Block 4 tail after the old buffer must have been saved.
+            assert_eq!(
+                store.sizes.get(&4),
+                Some(&BLOCK),
+                "issue={:?} handshake_failed={} frontier={} offset={} meter={} sizes={:?}",
+                s.issue,
+                s.handshake_failed,
+                s.frontier,
+                s.offset,
+                session.shared.meter.stats().bytes,
+                store.sizes
+            );
+            let mut tail = vec![0u8; 64];
+            let read_pos = 4 * BLOCK + partial_len as u64;
+            assert_eq!(store.read(read_pos, &mut tail).unwrap(), 64);
+            assert_eq!(tail, vec![5u8; 64]);
+        }
+        drop(session);
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
