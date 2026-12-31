@@ -300,18 +300,27 @@ pub(super) fn timeline(
         ui.label(egui::RichText::new(heading).size(16.).color(tk.fg_2));
         ui.add_space(8.);
         for item in entries {
-            let (r, _) = ui.allocate_exact_size(vec2(w, 70.), Sense::hover());
+            let (r, _) = ui.allocate_exact_size(vec2(w, 72.), Sense::hover());
+            ui.add_space(6.);
             if !ui.is_rect_visible(r) {
                 continue;
             }
-            let remove = Rect::from_center_size(r.right_center() - vec2(16., 0.), vec2(32., 32.));
+            let remove = Rect::from_center_size(r.right_center() - vec2(18., 0.), vec2(32., 32.));
             let trakt_btn = remove.translate(vec2(-36., 0.));
             let trakt_connected = !state.settings.trakt_access_token.trim().is_empty();
             let play = Rect::from_min_max(r.min, pos2(trakt_btn.left(), r.bottom()));
             let hit = ui.interact(play, ui.scope_id().with(("watch", item.id)), Sense::click());
-            if hit.hovered() {
-                ui.painter().rect_filled(r, 4, tk.bg_a4);
-            }
+            ui.painter().rect_filled(
+                r,
+                CornerRadius::same(8),
+                if hit.hovered() { tk.bg_a4 } else { tk.bg_a2 },
+            );
+            ui.painter().rect_stroke(
+                r,
+                CornerRadius::same(8),
+                Stroke::new(1., if hit.hovered() { tk.divider_bright } else { tk.divider_dim }),
+                egui::StrokeKind::Inside,
+            );
             let cover = Rect::from_min_size(
                 r.min + vec2(6., 10.),
                 vec2(if w < 460. { 56. } else { 90. }, 50.),

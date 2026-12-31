@@ -498,12 +498,7 @@ pub(super) fn page(
         ui.spacing_mut().item_spacing = vec2(0., 0.);
         ui.add_space(12.);
         if !home {
-            if tab == LibraryTab::Videos {
-                videos_page(ui, s, cache, &cards, w, pad, positions, &mut action);
-            } else {
-                ui.add_space(20.);
-                grid(ui, s, cache, &cards, 5, w, pad, positions, &mut action);
-            }
+            videos_page(ui, s, cache, &cards, w, pad, positions, &mut action);
             return;
         }
         let count = column_count(w, pad, 4, metrics().tile_gap);
@@ -948,16 +943,13 @@ fn videos_page(
     positions: &Positions,
     action: &mut ShellAction,
 ) {
-    let movies: Vec<&MovieCardViewModel> = cards
-        .iter()
-        .filter_map(|c| match c {
-            Card::Movie(m) => Some(*m),
-            Card::Show(_) => None,
-        })
-        .collect();
-
-    let sort_id = Id::unique("vlc_videos_sort");
+    let sort_id = Id::unique(("vlc_library_sort", s.library_tab as u8));
     let mut sort_mode: u8 = ui.data(|d| d.get_temp(sort_id)).unwrap_or(0);
+    let page_title = match s.library_tab {
+        LibraryTab::Movies => "Movies",
+        LibraryTab::Series => "Series",
+        _ => "Videos",
+    };
 
     let (hdr, _) = ui.allocate_exact_size(vec2(w, 64.), Sense::hover());
     let cy = hdr.center().y;
@@ -965,7 +957,7 @@ fn videos_page(
         ui,
         pos2(hdr.left() + pad, cy),
         w * 0.4,
-        &format!("Videos ({})", movies.len()),
+        &format!("{page_title} ({})", cards.len()),
         20.,
         true,
         crate::skins::vlc::palette(ui).text_primary,
@@ -1007,9 +999,17 @@ fn videos_page(
 
     let play_all_r = Rect::from_min_size(pos2(sort_r.left() - 124., cy - 17.), vec2(110., 34.));
     if action_button(ui, play_all_r, "▶  Play all", true) {
-        let paths: Vec<PathBuf> = movies
+        let paths: Vec<PathBuf> = cards
             .iter()
-            .map(|m| PathBuf::from(&m.primary_file_path))
+            .filter_map(|c| match c {
+                Card::Movie(m) if !m.primary_file_path.is_empty() => {
+                    Some(PathBuf::from(&m.primary_file_path))
+                }
+                Card::Show(v) if !v.primary_file_path.is_empty() => {
+                    Some(PathBuf::from(&v.primary_file_path))
+                }
+                _ => None,
+            })
             .collect();
         if !paths.is_empty() {
             *action = ShellAction::PlayFolder(paths);
@@ -1056,21 +1056,39 @@ fn videos_page(
         }
     }
 
-    let mut filtered: Vec<Card<'_>> = movies.into_iter().map(Card::Movie).collect();
+    let mut filtered: Vec<Card<'_>> = cards.to_vec();
     match sort_mode {
         1 => filtered.sort_by(|a, b| a.title().to_lowercase().cmp(&b.title().to_lowercase())),
         2 => filtered.sort_by(|a, b| {
             let da = match a {
                 Card::Movie(m) => m.duration_secs,
-                _ => 0.,
+                Card::Show(_) => 0.,
             };
             let db = match b {
                 Card::Movie(m) => m.duration_secs,
-                _ => 0.,
+                Card::Show(_) => 0.,
             };
             db.total_cmp(&da)
         }),
         _ => filtered.sort_by_key(|c| std::cmp::Reverse(c.created_at())),
+    }
+
+    if filtered.is_empty() {
+        ui.add_space(48.);
+        let empty_msg = match s.library_tab {
+            LibraryTab::Movies => "No movies yet",
+            LibraryTab::Series => "No series yet",
+            _ => "No videos yet",
+        };
+        let (er, _) = ui.allocate_exact_size(vec2(w, 80.), Sense::hover());
+        ui.painter().text(
+            er.center(),
+            Align2::CENTER_CENTER,
+            empty_msg,
+            bold(ui, 20.),
+            crate::skins::vlc::palette(ui).text_secondary,
+        );
+        return;
     }
 
     ui.add_space(6.);

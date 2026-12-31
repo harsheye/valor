@@ -187,6 +187,7 @@ enum FileDialogKind {
     CaptureDevice,
     ConvertSave,
     Stream,
+    EnqueueStream,
 }
 
 const MIN_APP_WIDTH: f32 = 960.0;
@@ -6255,9 +6256,9 @@ impl eframe::App for ValorShellApp {
                     self.is_pip = true;
                     if self.state.settings.skin_id.eq_ignore_ascii_case("vlc") {
                         self.pre_pip_position = ctx.input(|i| i.viewport().outer_rect.map(|r| r.min));
-                        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(391.,339.)));
-                        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(391.,339.)));
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(false));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(true));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(320., 290.)));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(391., 339.)));
                         if let Some(pos) = self.pip_position {
                             ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
                         }
@@ -7111,6 +7112,11 @@ impl ValorShellApp {
                 FileDialogKind::Stream => {
                     ("Stream Media", "Stream source URL or file path", "Stream")
                 }
+                FileDialogKind::EnqueueStream => (
+                    "Add Remote Media to Queue",
+                    "Stream source URL or file path",
+                    "Add to Queue",
+                ),
             };
             let palette = valor_ui::music_eq::palette(&self.tokens, netflix);
             let mut submit = false;
@@ -7135,7 +7141,7 @@ impl ValorShellApp {
                     ui.painter().rect_filled(badge, 10, palette.soft_accent);
                     self.icons.paint_icon(
                         ui,
-                        if kind == FileDialogKind::Stream {
+                        if matches!(kind, FileDialogKind::Stream | FileDialogKind::EnqueueStream) {
                             "globe"
                         } else {
                             "folder-open"
@@ -7163,7 +7169,7 @@ impl ValorShellApp {
                                 egui::TextEdit::singleline(&mut input_val)
                                     .frame(egui::Frame::NONE)
                                     .desired_width(width - 26.)
-                                    .hint_text(if kind == FileDialogKind::Stream {
+                                    .hint_text(if matches!(kind, FileDialogKind::Stream | FileDialogKind::EnqueueStream) {
                                         "https://…  or  /path/to/file"
                                     } else {
                                         ""
@@ -7206,6 +7212,7 @@ impl ValorShellApp {
                             FileDialogKind::Disc
                                 | FileDialogKind::ConvertSave
                                 | FileDialogKind::Stream
+                                | FileDialogKind::EnqueueStream
                         ) && (self.state.settings.skin_id != "vlc" || self.state.settings.vlc_window.file_browser_in_open)
                             && ui.add(button("Browse…", false)).clicked()
                         {
@@ -7217,7 +7224,15 @@ impl ValorShellApp {
                 });
             if submit {
                 let target = input_val.trim().to_string();
-                if matches!(kind, FileDialogKind::ConvertSave) {
+                if kind == FileDialogKind::EnqueueStream {
+                    let token = self.player.snapshot().read().token;
+                    let paths = self.expand_single(vec![PathBuf::from(target)]);
+                    if !paths.is_empty() {
+                        if let Err(error) = self.player.send(PlayerCommand::Enqueue { token, paths }) {
+                            tracing::warn!(token, %error, "Could not enqueue remote stream");
+                        }
+                    }
+                } else if matches!(kind, FileDialogKind::ConvertSave) {
                     if let Some(out) = rfd::FileDialog::new()
                         .set_file_name("converted.mp4")
                         .save_file()
@@ -8553,10 +8568,9 @@ impl ValorShellApp {
         };
         let mut size=mini_size(w);
         if pip {
-            size = egui::vec2(391., if queue_open {690.} else {339.});
-            if (win.size()-size).length_sq() < 1. {
-                self.pip_position = ctx.input(|i| i.viewport().outer_rect.map(|r|r.min)).or(self.pip_position);
-            }
+            let min_pip_h = if queue_open { 495. } else { 290. };
+            size = egui::vec2(win.width().max(320.), win.height().max(min_pip_h));
+            self.pip_position = ctx.input(|i| i.viewport().outer_rect.map(|r| r.min)).or(self.pip_position);
         }
         let offset_id = egui::Id::unique("valor_in_app_mini_video_offset");
         let mut offset = ctx
@@ -8713,9 +8727,20 @@ impl ValorShellApp {
                     toggle_play=a.toggle;next_item=a.next;prev_item=a.prev;seek_to=a.seek;jump_queue=a.jump;close_player=a.close;
                     expand=a.open||(!pip&&drag_resp.clicked()&&ui.rect_contains_pointer(rect)&&!resized);
                     if a.lists {
-                        ctx.data_mut(|d|d.insert_temp(qid,!queue_open));
+                        let next_open = !queue_open;
+                        ctx.data_mut(|d| d.insert_temp(qid, next_open));
                         if pip {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(391.,if queue_open {339.} else {690.})));
+                            let cur_w = win.width().max(320.);
+                            let video_h = ((cur_w - 16.) * 9. / 16.).round() + 128.;
+                            let q_h = ctx.data(|d| d.get_temp::<f32>(egui::Id::unique("vlc_pip_queue_h"))).unwrap_or(351.).max(156.);
+                            if !next_open {
+                                let saved = (win.height() - video_h).max(156.);
+                                ctx.data_mut(|d| d.insert_temp(egui::Id::unique("vlc_pip_queue_h"), saved));
+                            }
+                            let target_h = if next_open { video_h + q_h } else { video_h };
+                            let min_h = if next_open { video_h + 156. } else { 290. };
+                            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(320., min_h)));
+                            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(cur_w, target_h)));
                         }
                     }
                     let token=snapshot.token;
@@ -8747,7 +8772,7 @@ impl ValorShellApp {
                                     self.exit_pip(ctx);
                                 }
                                 self.player_ui.mini_player = false;
-                                self.file_dialog = Some((FileDialogKind::Stream, String::new()));
+                                self.file_dialog = Some((FileDialogKind::EnqueueStream, String::new()));
                                 ctx.request_repaint();
                             }
                             mini::AddOption::SavePlaylist => {

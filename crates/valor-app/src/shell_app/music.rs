@@ -1364,7 +1364,19 @@ impl Music {
             let n_tabs = 4usize;
             let tab_area_w = (bar.right() - 110. - first).max(200.);
             let tab_w = (tab_area_w / n_tabs as f32).clamp(72., 116.);
-            for (i, name) in ["Tracks", "Favourites", "Queue", "Playlists"]
+            let sidebar_shows_music = vlc && !state.settings.vlc_sidebar_collapsed;
+            let titles = ["Tracks", "Favourites", "Queue", "Playlists"];
+            if sidebar_shows_music {
+                let heading = titles.get(state.music_tab).copied().unwrap_or("Tracks");
+                ui.painter().text(
+                    pos2(first, bar.center().y),
+                    Align2::LEFT_CENTER,
+                    heading,
+                    valor_ui::skins::vlc::fonts::inter_medium(18.),
+                    t.text_primary,
+                );
+            } else {
+            for (i, name) in titles
                 .iter()
                 .enumerate()
             {
@@ -1406,6 +1418,7 @@ impl Music {
                     ui.ctx().request_repaint();
                 }
             }
+            }
             if !vlc {
                 if let Some(r) = valor_ui::ui_helpers::arke_glide_rect(
                     ui,
@@ -1417,27 +1430,59 @@ impl Music {
                     ui.painter().rect_filled(r, 2, accent);
                 }
             }
-            for (grid, name, offset) in [(true, "view-grid", 59.), (false, "view-list", 19.)] {
-                let c = bar.right_center() - vec2(offset, 0.);
-                if state.music_grid == grid {
-                    ui.painter().rect_filled(
-                        Rect::from_center_size(c, vec2(34., 32.)),
-                        8,
-                        if vlc { accent.gamma_multiply(0.18) } else { t.selected_fill },
-                    );
-                }
-                if icon(
-                    ui,
-                    icons,
-                    name,
-                    c,
-                    if state.music_grid == grid {
-                        accent
+            if vlc {
+                let c = bar.right_center() - vec2(19., 0.);
+                let r = Rect::from_center_size(c, vec2(32., 32.));
+                let resp = ui
+                    .interact(r, ui.scope_id().with("vlc_music_view_toggle"), Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(if state.music_grid {
+                        "Switch to list view"
                     } else {
-                        t.text_secondary
+                        "Switch to tile view"
+                    });
+                ui.painter().rect_filled(
+                    r,
+                    6,
+                    if resp.hovered() {
+                        accent.gamma_multiply(0.28)
+                    } else {
+                        accent.gamma_multiply(0.18)
                     },
-                ) {
-                    state.music_grid = grid;
+                );
+                valor_ui::skins::vlc::icons::draw_svg_icon(
+                    ui.painter(),
+                    c,
+                    18.,
+                    accent,
+                    if state.music_grid { "grid" } else { "list" },
+                );
+                if resp.clicked() {
+                    state.music_grid = !state.music_grid;
+                }
+            } else {
+                for (grid, name, offset) in [(true, "view-grid", 59.), (false, "view-list", 19.)] {
+                    let c = bar.right_center() - vec2(offset, 0.);
+                    if state.music_grid == grid {
+                        ui.painter().rect_filled(
+                            Rect::from_center_size(c, vec2(34., 32.)),
+                            8,
+                            t.selected_fill,
+                        );
+                    }
+                    if icon(
+                        ui,
+                        icons,
+                        name,
+                        c,
+                        if state.music_grid == grid {
+                            accent
+                        } else {
+                            t.text_secondary
+                        },
+                    ) {
+                        state.music_grid = grid;
+                    }
                 }
             }
             if !playlists

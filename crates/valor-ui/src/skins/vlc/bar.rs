@@ -1565,7 +1565,7 @@ fn render_unified_control(
     icons::draw_svg_icon(
         ui.painter(),
         btn_rect.center(),
-        (if wide { 20. } else { 18. }) * if is_play {
+        (if wide { 24. } else { 20. }) * if is_play {
             crate::skin_layout::for_skin("vlc").player.play_icon_scale
         } else { 1. },
         if is_play {

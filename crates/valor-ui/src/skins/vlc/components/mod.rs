@@ -182,7 +182,7 @@ pub fn setting_category(
     label: &str,
     selected: bool,
 ) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, 34.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 38.0), Sense::click());
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         if selected {
@@ -192,13 +192,13 @@ pub fn setting_category(
         }
         let icon_name = if selected { icon_active } else { icon };
         let fg = if selected { tk.fg_1 } else { tk.fg_a2 };
-        let icon_center = pos2(rect.left() + 10.0 + 10.0, rect.center().y);
-        draw_svg_icon(p, icon_center, 20.0, if selected { tk.accent_main } else { tk.fg_a2 }, icon_name);
+        let icon_center = pos2(rect.left() + 8.0 + 12.0, rect.center().y);
+        draw_svg_icon(p, icon_center, 24.0, if selected { tk.accent_main } else { tk.fg_a2 }, icon_name);
         p.text(
-            pos2(rect.left() + 38.0, rect.center().y),
+            pos2(rect.left() + 40.0, rect.center().y),
             Align2::LEFT_CENTER,
             label,
-            fonts::inter_regular(13.5),
+            fonts::inter_regular(14.0),
             fg,
         );
     }

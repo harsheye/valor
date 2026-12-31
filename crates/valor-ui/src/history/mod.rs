@@ -238,8 +238,16 @@ pub fn render_history_page(
     let col_w = (available.width() - layout.content_pad_x * 2.0)
         .min(layout.inner_max_w)
         .max(200.0 * scale);
-    let col_w = if vlc { (available.width()-64.).max(200.) } else { col_w };
-    let side_pad = if vlc { 32. } else { ((available.width() - col_w) * 0.5).max(layout.content_pad_x) };
+    let col_w = if vlc {
+        (available.width() - 64.).min(780.).max(200.)
+    } else {
+        col_w
+    };
+    let side_pad = if vlc {
+        ((available.width() - col_w) * 0.5).max(32.)
+    } else {
+        ((available.width() - col_w) * 0.5).max(layout.content_pad_x)
+    };
 
     let mut scroll_ui = outer_ui.new_child(egui::UiBuilder::new().max_rect(available));
     scroll_ui.shrink_clip_rect(available);
