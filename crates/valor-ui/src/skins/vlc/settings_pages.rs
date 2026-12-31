@@ -1127,7 +1127,6 @@ pub struct VideoState {
     pub enable_video: bool,
     pub start_fullscreen: bool,
     pub stop_screensaver: bool,
-    pub desktop_wallpaper: bool,
     pub hue: f64,
     pub brightness: f64,
     pub contrast: f64,
@@ -1161,7 +1160,6 @@ impl Default for VideoState {
             enable_video: true,
             start_fullscreen: false,
             stop_screensaver: true,
-            desktop_wallpaper: false,
             hue: 0.0,
             brightness: 0.0,
             contrast: 0.0,
@@ -2478,7 +2476,7 @@ pub(crate) fn order(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut PlaybackState) {
 
 }
 
-pub(crate) fn video_output(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut VideoState) {
+pub(crate) fn video_output(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut VideoState, window: &mut valor_core::settings::VlcWindow) {
     setting_row_spec(ui, tk, 32.0, "Enable video", Some("Toggle video output decoding and rendering."), |ui| {
         toggle(ui, tk, &mut st.enable_video).clicked();
     });
@@ -2488,10 +2486,42 @@ pub(crate) fn video_output(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut VideoState
     setting_row_spec(ui, tk, 32.0, "Stop the screensaver during playback", Some("Prevent display sleep while video is playing."), |ui| {
         toggle(ui, tk, &mut st.stop_screensaver).clicked();
     });
-    setting_row_spec(ui, tk, 32.0, "Play video as desktop wallpaper", Some("Render video output behind desktop icons when supported."), |ui| {
-        toggle(ui, tk, &mut st.desktop_wallpaper).clicked();
+    setting_row_spec(ui, tk, 32.0, "Play video as desktop wallpaper", Some("On macOS, mirror the current video behind desktop icons on the primary display. Paused frames remain visible until playback stops."), |ui| {
+        if cfg!(target_os = "macos") {
+            toggle(ui, tk, &mut window.desktop_wallpaper);
+        } else {
+            ui.label(egui::RichText::new("macOS only").color(tk.fg_a2));
+        }
     });
 
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn vlc_wallpaper_click_and_reopen() {
+    let mut window: valor_core::settings::VlcWindow = serde_json::from_str("{}").unwrap();
+    assert!(!window.desktop_wallpaper);
+    for expected in [true, false] {
+        let ctx = egui::Context::default();
+        let mut editor = VideoState::default();
+        let pos = egui::pos2(926., 159.);
+        for pressed in [None, Some(true), Some(false)] {
+            let mut input = egui::RawInput::default();
+            input.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960., 600.)));
+            input.events.push(egui::Event::PointerMoved(pos));
+            if let Some(pressed) = pressed {
+                input.events.push(egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+                });
+            }
+            let mut output = ctx.run_ui(input, |ui| {
+                video_output(ui, &crate::skins::vlc::palette(ui).tokens, &mut editor, &mut window);
+            });
+            output.textures_delta.clear();
+        }
+        window = serde_json::from_str(&serde_json::to_string(&window).unwrap()).unwrap();
+        assert_eq!(window.desktop_wallpaper, expected);
+    }
 }
 
 pub(crate) fn audio_output(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut AudioState) {

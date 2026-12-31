@@ -4,7 +4,7 @@ This inventory covers the 182 added rows rendered through `setting_row_spec`. Ex
 
 The [search index](../crates/valor-ui/src/skins/vlc/catalog.rs) links each added label to a global category and, where rendered, a player page. The VLC column lists related options inspected in [VideoLAN’s core configuration](https://github.com/videolan/vlc/blob/master/src/libvlc-module.c) and [image adjustment filter](https://github.com/videolan/vlc/blob/master/modules/video_filter/adjust.c). These are reference points. Units and available modes differ in libmpv. A dash means no verified upstream match. For example, time-shift granularity controls chunk size and cannot directly limit total storage.
 
-**171 rows have bindings in this change.** Certificate verification is fixed on and additional command line options are skipped. Pending means no playback or persistence binding established here for this row, even if a similar function exists elsewhere. File indicates the player modal only. Global indicates defaults. Short skip is shared. The HTTPS remote is off by default.
+**172 rows have bindings in this change.** Certificate verification is fixed on and additional command line options are skipped. Pending means no playback or persistence binding established here for this row, even if a similar function exists elsewhere. File indicates the player modal only. Global indicates defaults. Short skip is shared. The HTTPS remote is off by default.
 
 ## Last.fm setup on macOS
 
@@ -273,7 +273,7 @@ The [search index](../crates/valor-ui/src/skins/vlc/catalog.rs) links each added
 | Enable video | `video` | Set vid on load |
 | Start videos in fullscreen | `fullscreen` | Enter once per playback token outside PiP |
 | Stop the screensaver during playback | `disable-screensaver` | stop-screensaver |
-| Play video as desktop wallpaper | `video-wallpaper` | Pending |
+| Play video as desktop wallpaper | `video-wallpaper` | Global, macOS. Mirrors the current video frame behind primary desktop icons during playback and pause. Off by default. Native placement still needs visual verification. |
 
 ## [audio_output](../crates/valor-ui/src/skins/vlc/settings_pages.rs)
 

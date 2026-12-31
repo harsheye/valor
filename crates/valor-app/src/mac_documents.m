@@ -1,4 +1,21 @@
 #import <AppKit/AppKit.h>
+#import <CoreGraphics/CoreGraphics.h>
+
+bool valor_place_wallpaper(void) {
+    if (![NSThread isMainThread]) return false;
+    NSWindow *window = NSOpenGLContext.currentContext.view.window;
+    NSScreen *primary = NSScreen.screens.firstObject;
+    if (!primary || ![window.title isEqualToString:@"Valor Desktop Video"] ||
+        (window.styleMask & NSWindowStyleMaskTitled)) return false;
+    NSWindowLevel level = CGWindowLevelForKey(kCGDesktopWindowLevelKey) + 1;
+    if (window.level != level) window.level = level;
+    window.ignoresMouseEvents = YES;
+    window.hasShadow = NO;
+    window.excludedFromWindowsMenu = YES;
+    window.hidesOnDeactivate = NO;
+    if (!NSEqualRects(window.frame, primary.frame)) [window setFrame:primary.frame display:NO];
+    return true;
+}
 
 bool valor_open_lastfm(const char *address) {
     @autoreleasepool {

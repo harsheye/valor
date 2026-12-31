@@ -20,6 +20,8 @@ mod episode_mapping;
 mod music;
 mod track_popup;
 mod detached;
+#[cfg(target_os = "macos")]
+mod wallpaper;
 mod remote;
 #[cfg(target_os = "macos")]
 mod lastfm;
@@ -644,6 +646,8 @@ fn video_surface(
                 };
                 if needs_new {
                     if let Some(old) = slot.take() {
+                        #[cfg(target_os = "macos")]
+                        if token.is_some() { wallpaper::clear(); }
                         unsafe {
                             gl.delete_framebuffer(old.fbo);
                             gl.delete_renderbuffer(old.rbo);
@@ -706,6 +710,10 @@ fn video_surface(
                 });
             }
             if fresh || cached {
+                #[cfg(target_os = "macos")]
+                if let Some(token) = token {
+                    wallpaper::remember(token, target_fbo, w, h);
+                }
                 let src_fbo = target_fbo;
                 unsafe {
                     use egui_glow::glow::{self, HasContext};
@@ -4830,6 +4838,8 @@ impl eframe::App for ValorShellApp {
         // Keep the library behind the moving picture until expansion completes.
         let mini_video_active = available && (mini_requested || mini_t > 0.);
         let in_player = snapshot.state != PlaybackState::Idle && !mini_video_active;
+        #[cfg(target_os = "macos")]
+        wallpaper::show(&ctx, &self.state.settings, &snapshot);
         let separate = in_player && detached::enabled(&ctx, &self.state.settings);
         #[cfg(target_os = "macos")]
         {

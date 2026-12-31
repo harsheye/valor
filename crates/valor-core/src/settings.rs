@@ -751,6 +751,7 @@ pub struct VlcSkin {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VlcWindow {
+    pub desktop_wallpaper: bool,
     pub detached_video: bool,
     pub process_nice: u8,
     pub allow_app_icon_change: bool,
@@ -781,6 +782,7 @@ impl Default for VlcWindow {
         Self { fit_video: false, remember_geometry: true, geometry: None,
             process_nice: 0,
             detached_video: false,
+            desktop_wallpaper: false,
             allow_app_icon_change: false,
             track_popup: 0, popup_half_seconds: 8,
             visualizer: 0, visualization_size: 0,

@@ -1281,7 +1281,7 @@ fn render_picture_tab(
         all.video.enable_video = output.video;
         all.video.start_fullscreen = output.fullscreen;
         all.video.stop_screensaver = output.inhibit_sleep;
-        crate::skins::vlc::settings_pages::video_output(ui, tk, &mut all.video);
+        crate::skins::vlc::settings_pages::video_output(ui, tk, &mut all.video, &mut state.settings.vlc_window);
         output.video = all.video.enable_video;
         output.fullscreen = all.video.start_fullscreen;
         output.inhibit_sleep = all.video.stop_screensaver;
