@@ -4,7 +4,7 @@ This inventory covers the 182 added rows rendered through `setting_row_spec`. Ex
 
 The [search index](../crates/valor-ui/src/skins/vlc/catalog.rs) links each added label to a global category and, where rendered, a player page. The VLC column lists related options inspected in [VideoLAN’s core configuration](https://github.com/videolan/vlc/blob/master/src/libvlc-module.c) and [image adjustment filter](https://github.com/videolan/vlc/blob/master/modules/video_filter/adjust.c). These are reference points. Units and available modes differ in libmpv. A dash means no verified upstream match. For example, time-shift granularity controls chunk size and cannot directly limit total storage.
 
-**176 rows have bindings in this change.** Certificate verification is fixed on and additional command line options are skipped. Pending means no playback or persistence binding established here for this row, even if a similar function exists elsewhere. File indicates the player modal only. Global indicates defaults. Short skip is shared. The HTTPS remote is off by default.
+**177 rows have bindings in this change.** Certificate verification is fixed on and additional command line options are skipped. Pending means no playback or persistence binding established here for this row, even if a similar function exists elsewhere. File indicates the player modal only. Global indicates defaults. Short skip is shared. The HTTPS remote is off by default.
 
 ## VLC settings language packs
 
@@ -221,7 +221,7 @@ Only local JSON dictionaries are supported. Scripts and native code are never lo
 | Skip the H.264 loop filter | — | vd-lavc-skiploopfilter default, nonref or all for software decoding |
 | Decoding threads | — | vd-lavc-threads · automatic or 1–64 |
 | Drop frames when the system can't keep up | `drop-late-frames` | framedrop vo or no |
-| Give VLC real-time priority | `rt-priority` | Pending |
+| Give VLC real-time priority | `rt-priority` | macOS only. Requests latency-critical timers and I/O during active music or video playback. Releases on pause, stop, skin change or exit. No guaranteed real-time CPU scheduling. |
 | Process priority | `high-priority` | Unix, next VLC skin launch. Default inherits priority. Nice values 1–19 can only lower scheduling priority. |
 | Rescan plugins | `plugins-scan` | Reload local language packs |
 | Encoder | `encoder` | Global, shares the cast video encoder for future transcodes |

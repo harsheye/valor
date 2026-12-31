@@ -2069,6 +2069,7 @@ impl Default for PerformanceState {
 
 impl PerformanceState {
     pub(crate) fn seed_priority(&mut self, window: valor_core::settings::VlcWindow) {
+        self.realtime_prio = window.playback_latency_critical;
         self.process_prio = match window.process_nice {
             n @ 1..=19 => usize::from(n),
             _ => 0,
@@ -2076,6 +2077,7 @@ impl PerformanceState {
     }
 
     pub(crate) fn save_priority(&self, window: &mut valor_core::settings::VlcWindow) {
+        window.playback_latency_critical = self.realtime_prio;
         if cfg!(unix) && self.process_prio <= 19 {
             window.process_nice = self.process_prio as u8;
         }
@@ -2087,13 +2089,16 @@ impl PerformanceState {
 fn vlc_process_priority_roundtrip() {
     let mut window: valor_core::settings::VlcWindow = serde_json::from_str("{}").unwrap();
     assert_eq!(window.process_nice, 0);
+    assert!(!window.playback_latency_critical);
     let mut editor = PerformanceState::default();
+    editor.realtime_prio = true;
     editor.process_prio = 12;
     editor.save_priority(&mut window);
     let saved = serde_json::to_string(&window).unwrap();
     let mut reopened = PerformanceState::default();
     reopened.seed_priority(serde_json::from_str(&saved).unwrap());
     assert_eq!(reopened.process_prio, 12);
+    assert!(reopened.realtime_prio);
     window.process_nice = 20;
     reopened.seed_priority(window);
     assert_eq!(reopened.process_prio, 0);
@@ -2200,8 +2205,12 @@ pub fn render_performance_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut Per
     setting_row_spec(ui, tk, 32.0, "Drop frames when the system can't keep up", None, |ui| {
         toggle(ui, tk, &mut st.drop_frames);
     });
-    setting_row_spec(ui, tk, 32.0, "Give VLC real-time priority", None, |ui| {
-        toggle(ui, tk, &mut st.realtime_prio);
+    setting_row_spec(ui, tk, 32.0, "Give VLC real-time priority", Some("On macOS, request high-precision timers and I/O during playback. This can increase power use and does not guarantee real-time CPU scheduling."), |ui| {
+        if cfg!(target_os = "macos") {
+            toggle(ui, tk, &mut st.realtime_prio);
+        } else {
+            ui.label(egui::RichText::new("macOS only").color(tk.fg_a2));
+        }
     });
     setting_row_spec(ui, tk, 36.0, "Process priority", Some(if cfg!(unix) {
         "Applies on the next VLC skin launch. Higher nice values give Valor less CPU time under load. Default inherits the launch priority."

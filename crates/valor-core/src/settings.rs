@@ -754,6 +754,7 @@ pub struct VlcWindow {
     pub desktop_wallpaper: bool,
     pub detached_video: bool,
     pub process_nice: u8,
+    pub playback_latency_critical: bool,
     pub allow_app_icon_change: bool,
     pub media_role: u8,
     pub visualizer: u8,
@@ -781,6 +782,7 @@ impl Default for VlcWindow {
     fn default() -> Self {
         Self { fit_video: false, remember_geometry: true, geometry: None,
             process_nice: 0,
+            playback_latency_critical: false,
             detached_video: false,
             desktop_wallpaper: false,
             allow_app_icon_change: false,

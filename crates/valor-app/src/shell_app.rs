@@ -19,6 +19,8 @@ mod updates;
 mod episode_mapping;
 mod music;
 mod track_popup;
+#[cfg(target_os = "macos")]
+mod playback_priority;
 mod detached;
 #[cfg(target_os = "macos")]
 mod wallpaper;
@@ -3037,6 +3039,8 @@ impl ValorShellApp {
     }
 
     fn update_playback_power(&mut self, state: PlaybackState) {
+        #[cfg(target_os = "macos")]
+        playback_priority::update(&self.state.settings, state, self.music.playing());
         let watching = matches!(state, PlaybackState::Playing | PlaybackState::Seeking | PlaybackState::Buffering);
         let inhibit = self.state.settings.skin_id != "vlc" || self.state.settings.vlc_output.inhibit_sleep;
         self.playback_power.update(watching || self.music.playing(), watching && inhibit);
@@ -3651,6 +3655,8 @@ impl ValorShellApp {
 
 impl eframe::App for ValorShellApp {
     fn on_exit(&mut self, _gl: Option<&egui_glow::glow::Context>) {
+        #[cfg(target_os = "macos")]
+        playback_priority::stop();
         if self.state.settings.skin_id == "vlc" && self.state.settings.vlc_window.remember_geometry {
             self.state.persist_settings();
         }
