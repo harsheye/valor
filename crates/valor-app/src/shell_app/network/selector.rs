@@ -1279,7 +1279,7 @@ pub(super) fn show_with_tmdb(
             base
         });
     let count = items.len();
-    let match_label = if m.is_some() { "Change match" } else { "Find match" };
+    let match_label = if m.is_some() { "Change TMDB" } else { "Find match" };
     let mut controls = vec!["close_preview", match_label];
     if is_zip {
         controls.push("+ Add part");
@@ -1694,7 +1694,7 @@ fn direct_movie_selector_displays_clean_title_without_episode_tags_or_add_part()
         out.textures_delta.clear();
     }
     assert!(texts.iter().any(|t| t == "Anatomy of a Fall"), "{texts:?}");
-    assert!(texts.iter().any(|t| t == "Change match"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "Change TMDB"), "{texts:?}");
     assert!(texts.iter().any(|t| t == "35.34 GB"), "{texts:?}");
     assert_eq!(texts.iter().filter(|t| *t == "Anatomy of a Fall").count(), 1);
     assert!(!texts.iter().any(|t| t.contains("TMDB")), "{texts:?}");
@@ -2385,7 +2385,7 @@ mod matching_tests {
                 for label in [
                     "Ghost Soldier",
                     "TMDB ID 42",
-                    "Change match",
+                    "Change TMDB",
                     "✓ Watched",
                     "Resume 18:42",
                     "Unplayed",

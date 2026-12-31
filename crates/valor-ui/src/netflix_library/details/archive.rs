@@ -239,19 +239,19 @@ impl Controls<'_> {
                 self.action = ArchiveAction::AddPart;
             }
             let change = if ui.available_width() >= 164. {
-                btn(ui, 118., None, "Change match")
+                btn(ui, 118., None, "Change TMDB")
             } else {
-                crate::media_pages::vlc_detail_action(ui, "search", "Change match", false).clicked()
+                crate::media_pages::vlc_detail_action(ui, "search", "Change TMDB", false).clicked()
             };
             if change {
                 self.action = ArchiveAction::ChangeMatch(title.to_owned());
             }
         } else {
             let change = if ui.available_width() >= 164. {
-                ui.add_sized([112., 36.], Button::new("Change match").corner_radius(18)).clicked()
+                ui.add_sized([112., 36.], Button::new("Change TMDB").corner_radius(18)).clicked()
             } else {
                 circle_action_button(ui, ui.scope_id().with("change-match"), "search",
-                    "Change match", false, Color32::WHITE)
+                    "Change TMDB", false, Color32::WHITE)
             };
             if change {
                 self.action = ArchiveAction::ChangeMatch(title.to_owned());

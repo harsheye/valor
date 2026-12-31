@@ -4721,6 +4721,44 @@ pub fn clean_remote_media_title(raw: &str) -> String {
         (joined, year)
     }
 
+    fn strip_leading_site_prefix(input: &str) -> &str {
+        let mut s = input.trim_start();
+        loop {
+            let trimmed = s.trim_start_matches(|c: char| matches!(c, '-' | '–' | '—' | '_' | '|' | ':' | ' '));
+            let Some(sep_idx) = trimmed.find(|c: char| c.is_whitespace() || matches!(c, '-' | '_' | '|' | ':')) else {
+                return s;
+            };
+            let first = &trimmed[..sep_idx];
+            let rest = trimmed[sep_idx..]
+                .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '-' | '–' | '—' | '_' | '|' | ':'));
+            if rest.is_empty() || !first.contains('.') {
+                return s;
+            }
+            let host = first.strip_prefix("www.").or_else(|| first.strip_prefix("WWW.")).unwrap_or(first);
+            let Some((label, tld)) = host.rsplit_once('.') else {
+                return s;
+            };
+            let is_tld = matches!(
+                tld.to_ascii_lowercase().as_str(),
+                "com" | "net" | "org" | "info" | "biz" | "me" | "co" | "io" | "tv" | "cc"
+                    | "to" | "ws" | "pw" | "la" | "sh" | "bz" | "su" | "in" | "eu" | "uk"
+                    | "ru" | "de" | "fr" | "vip" | "xyz" | "site" | "online" | "club"
+                    | "fun" | "pro" | "live" | "app" | "tel" | "moe" | "mx" | "is" | "st"
+                    | "sx" | "lc" | "ag" | "vc" | "gg" | "fm" | "ai" | "link" | "click"
+                    | "top" | "world" | "watch" | "movies" | "stream" | "media"
+            );
+            let valid_label = !label.is_empty()
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.');
+            if is_tld && valid_label {
+                s = rest;
+                continue;
+            }
+            return s;
+        }
+    }
+
     // 1. Strip media extension
     let without_ext = trimmed
         .rsplit_once('.')
@@ -4728,11 +4766,12 @@ pub fn clean_remote_media_title(raw: &str) -> String {
         .map_or(trimmed, |(stem, _)| stem)
         .trim();
 
-    // 2. Strip bracketed tags `[...]` / `{...}`
+    // 2. Strip bracketed tags `[...]` / `{...}` and leading website domain prefixes.
     let no_brackets = strip_brackets(without_ext);
+    let no_site = strip_leading_site_prefix(&no_brackets);
 
-    // 3. Normalize '.' and '_' into spaces (preserving dots inside words? No, scene names use dots between every word)
-    let normalized: String = no_brackets
+    // 3. Normalize '.' and '_' into spaces (scene names use dots between every word)
+    let normalized: String = no_site
         .chars()
         .map(|c| if c == '.' || c == '_' { ' ' } else { c })
         .collect();
@@ -6241,6 +6280,19 @@ mod tests {
             clean_remote_media_title("By.Any.Means.2026.1080p.WEB-DL.H264[TGx].mp4"),
             "By Any Means (2026)"
         );
+        assert_eq!(
+            clean_remote_media_title("DDLBase.com Only the River Flows"),
+            "Only the River Flows"
+        );
+        assert_eq!(
+            clean_remote_media_title("www.DDLBase.com - Only.the.River.Flows.2023.1080p.mkv"),
+            "Only the River Flows (2023)"
+        );
+        assert_eq!(
+            clean_remote_media_title("1TamilMV.org - Movie.2026.720p.WEB-DL.mkv"),
+            "Movie (2026)"
+        );
+        assert_eq!(clean_remote_media_title("Mr. Robot"), "Mr Robot");
         assert_eq!(clean_remote_media_title("Remote Media"), "Remote Media");
     }
 
