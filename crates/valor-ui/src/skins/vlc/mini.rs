@@ -130,37 +130,50 @@ pub fn controls(
         );
     };
     let remote = s.path.as_deref().is_some_and(valor_player::is_network_source);
-    let mut origin = card.left_bottom() + vec2(16., -68.);
-    if remote {
-        draw_svg_icon(&p, origin + vec2(9., 0.), 18., tk.accent_main, "streaming");
-        origin.x += 24.;
-    }
-    label(origin, title, card.right() - origin.x - 16.);
     let folder = s
         .path
         .as_ref()
         .filter(|_| !remote)
         .and_then(|f| f.parent()?.file_name()?.to_str())
         .unwrap_or("");
-    let mut at = card.left_bottom() + vec2(16., -28.);
-    let space = (card.width() - 84.) / 2.;
-    let artist = title.split_once(" - ").map_or(folder, |(artist,_)|artist);
-    for (name,folder) in [("folder", folder), ("artist", artist)] {
-        if folder.is_empty() { continue; }
-        draw_svg_icon(&p, at + vec2(12., 0.), 24., tk.fg_a1, name);
-        label(at + vec2(32., 0.), folder, space - 40.);
-        at.x += (52.
-            + p.layout_no_wrap(folder.into(), inter_regular(16.), tk.fg_a1)
-                .size()
-                .x)
-            .min(space);
+    let artist = title.split_once(" - ").map_or(folder, |(artist, _)| artist);
+    let has_meta = !folder.is_empty() || !artist.is_empty();
+    let lists_icon = if q > 0. { "lists-active" } else { "lists" };
+    if has_meta {
+        let mut origin = card.left_bottom() + vec2(16., -68.);
+        if remote {
+            draw_svg_icon(&p, origin + vec2(9., 0.), 18., tk.accent_main, "streaming");
+            origin.x += 24.;
+        }
+        label(origin, title, (card.right() - origin.x - 16.).max(1.));
+        let mut at = card.left_bottom() + vec2(16., -28.);
+        let space = (card.width() - 84.) / 2.;
+        for (name, text) in [("folder", folder), ("artist", artist)] {
+            if text.is_empty() {
+                continue;
+            }
+            draw_svg_icon(&p, at + vec2(12., 0.), 24., tk.fg_a1, name);
+            label(at + vec2(32., 0.), text, (space - 40.).max(1.));
+            at.x += (52.
+                + p.layout_no_wrap(text.into(), inter_regular(16.), tk.fg_a1)
+                    .size()
+                    .x)
+                .min(space);
+        }
+        a.lists = button(lists_icon, card.max - vec2(31., 28.), 24., tk.fg_a1);
+    } else {
+        // Single compact row: streaming icon + ellipsized title + queue icon aligned on one line.
+        let row_y = card.bottom() - 48.;
+        let lists_pos = pos2(card.right() - 31., row_y);
+        let mut origin = pos2(card.left() + 16., row_y);
+        if remote {
+            draw_svg_icon(&p, origin + vec2(9., 0.), 18., tk.accent_main, "streaming");
+            origin.x += 24.;
+        }
+        let max_title_w = (lists_pos.x - 24. - origin.x).max(1.);
+        label(origin, title, max_title_w);
+        a.lists = button(lists_icon, lists_pos, 24., tk.fg_a1);
     }
-    a.lists = button(
-        if q > 0. { "lists-active" } else { "lists" },
-        card.max - vec2(31., 28.),
-        24.,
-        tk.fg_a1,
-    );
     if q > 0. {
         let head = Rect::from_min_size(card.min, vec2(card.width(), 58.));
         p.rect_filled(
