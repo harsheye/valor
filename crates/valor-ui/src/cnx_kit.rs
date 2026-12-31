@@ -898,13 +898,16 @@ pub(crate) fn select_at(ui: &mut Ui, id: Id, resp: &Response, current_label: &st
     if !open || resp.clicked() {
         ui.data_mut(|d| d.insert_temp(cursor, selected.unwrap_or(0)));
     }
-    let popup_w = if is_vlc {
-        // Match the trigger button's exact width in the VLC theme.
-        r.width()
-    } else {
-        let w = options.iter().map(|s| p.layout_no_wrap((*s).into(), FontId::proportional(13.), fg).size().x)
-            .fold(90., f32::max).ceil().min(310.) + 50.;
-        w.min((ui.ctx().content_rect().width() - 24.).max(48.))
+    let popup_w = {
+        let w = options
+            .iter()
+            .map(|s| p.layout_no_wrap((*s).into(), FontId::proportional(13.), fg).size().x)
+            .fold(90., f32::max)
+            .ceil()
+            .min(if is_vlc { 360. } else { 310. })
+            + 50.;
+        w.max(r.width())
+            .min((ui.ctx().content_rect().width() - 24.).max(48.))
     };
     let width = popup_w;
     let popup_frame = if let Some(tk) = vlc_tk {

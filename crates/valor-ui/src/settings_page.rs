@@ -1441,10 +1441,11 @@ fn cache_split_slider(
 }
 
 fn cache_panel(ui: &mut Ui, tokens: &ShellTokens, content: impl FnOnce(&mut Ui)) {
+    let radius = if crate::icons::Icon::is_vlc(ui.ctx()) { 4 } else { 14 };
     egui::Frame::new()
         .fill(tokens.card_fill)
         .stroke(Stroke::new(1., tokens.card_border))
-        .corner_radius(14)
+        .corner_radius(radius)
         .inner_margin(16)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());

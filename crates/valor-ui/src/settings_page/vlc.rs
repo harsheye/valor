@@ -371,35 +371,86 @@ pub(super) fn render(
                 let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                 if !state.settings_search.trim().is_empty() {
                     let results = search_matches(&state.settings_search);
-                    ui.add_space(6.0);
+                    ui.add_space(8.0);
                     if results.is_empty() {
-                        ui.label(
-                            RichText::new("No matching settings.")
-                                .size(11.5)
-                                .color(pal.text_muted),
-                        );
+                        Frame::new()
+                            .fill(pal.nav_hover_bg)
+                            .stroke(Stroke::new(1.0, pal.divider))
+                            .corner_radius(4)
+                            .inner_margin(egui::Margin::symmetric(10, 10))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    RichText::new("No matching settings")
+                                        .size(12.0)
+                                        .color(pal.text_muted),
+                                );
+                            });
                     } else {
-                        for (idx, term) in results.into_iter().take(6) {
-                            let title = if idx == 1 { "Video" } else { SETTINGS_CATEGORIES[idx].title };
-                            let btn = ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new(format!("{title} · {}", crate::skins::vlc::languages::label(term)))
-                                            .size(11.5)
-                                            .color(pal.text_label),
-                                    )
-                                    .fill(pal.nav_hover_bg)
-                                    .stroke(Stroke::new(1.0, pal.divider))
-                                    .corner_radius(4),
-                                )
-                                .on_hover_cursor(CursorIcon::PointingHand);
-                            if btn.clicked() || enter {
-                                state.settings_section = idx;
-                                target = Some(term);
-                                state.settings_search.clear();
-                                break;
-                            }
-                        }
+                        let items: Vec<_> = results.into_iter().take(6).collect();
+                        Frame::new()
+                            .fill(pal.input_bg)
+                            .stroke(Stroke::new(1.0, pal.divider))
+                            .corner_radius(4)
+                            .inner_margin(0)
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                for (row_i, (idx, term)) in items.into_iter().enumerate() {
+                                    if row_i > 0 {
+                                        subtle_divider(ui, &pal);
+                                    }
+                                    let section = if idx == 1 { "Video" } else { SETTINGS_CATEGORIES[idx].title };
+                                    let label = crate::skins::vlc::languages::label(term);
+                                    let row_w = ui.available_width().max(80.0);
+                                    let (row_r, resp) = ui
+                                        .allocate_exact_size(vec2(row_w, 42.0), Sense::click());
+                                    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                                    let active = resp.hovered() || row_i == 0;
+                                    if resp.hovered() {
+                                        ui.painter().rect_filled(row_r, 0, pal.nav_hover_bg);
+                                    }
+                                    if active {
+                                        let bar = Rect::from_min_size(
+                                            pos2(row_r.left(), row_r.top() + 8.0),
+                                            vec2(2.0, row_r.height() - 16.0),
+                                        );
+                                        ui.painter().rect_filled(bar, 1, pal.accent);
+                                    }
+                                    let text_w = (row_r.width() - 22.0).max(20.0);
+                                    let hover_fg = crate::skins::vlc::palette(ui).tokens.fg_1;
+                                    let title_g = crate::ui_kit::layout_single_line_ellipsis(
+                                        ui.ctx(),
+                                        &label,
+                                        FontId::proportional(12.5),
+                                        if resp.hovered() { hover_fg } else { pal.text_label },
+                                        text_w,
+                                    );
+                                    let cat_g = crate::ui_kit::layout_single_line_ellipsis(
+                                        ui.ctx(),
+                                        section,
+                                        FontId::proportional(10.5),
+                                        pal.text_muted,
+                                        text_w,
+                                    );
+                                    ui.painter().galley(
+                                        pos2(row_r.left() + 11.0, row_r.top() + 6.0),
+                                        title_g,
+                                        pal.text_label,
+                                    );
+                                    ui.painter().galley(
+                                        pos2(row_r.left() + 11.0, row_r.top() + 23.0),
+                                        cat_g,
+                                        pal.text_muted,
+                                    );
+                                    if resp.clicked() || (enter && row_i == 0) {
+                                        state.settings_section = idx;
+                                        target = Some(term);
+                                        state.settings_search.clear();
+                                        break;
+                                    }
+                                }
+                            });
                     }
                 }
             });

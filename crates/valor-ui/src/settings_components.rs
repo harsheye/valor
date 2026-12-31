@@ -466,6 +466,14 @@ pub fn toggle(
     aria_label: &str,
     tokens: &ShellTokens,
 ) -> Response {
+    if crate::icons::Icon::is_vlc(ui.ctx()) {
+        let tk = crate::skins::vlc::palette(ui).tokens;
+        let resp = crate::skins::vlc::components::toggle(ui, &tk, on);
+        resp.widget_info(|| {
+            egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), *on, aria_label)
+        });
+        return resp;
+    }
     let (hit_rect, mut resp) = ui.allocate_exact_size(vec2(48.0, MIN_HIT_TARGET), Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);

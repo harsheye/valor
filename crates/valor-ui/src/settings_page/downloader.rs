@@ -160,6 +160,9 @@ impl Tester {
     ) {
         self.poll();
         let busy = self.pending.is_some();
+        let is_vlc = crate::icons::Icon::is_vlc(ui.ctx());
+        let ctrl_h = 36.;
+        let ctrl_r: u8 = if is_vlc { 4 } else { 10 };
         ui.spacing_mut().item_spacing.y = 12.;
 
         // Header + global History selector
@@ -203,7 +206,7 @@ impl Tester {
                         ui,
                         egui::Id::unique("download_history_cnx"),
                         150.,
-                        34.,
+                        ctrl_h,
                         &title,
                         &hist_refs,
                         self.history.is_empty(),
@@ -238,92 +241,102 @@ impl Tester {
         // Global input bar + global clipboard paste icon + global Source selector + primary Compare button
         let mut compare = false;
         let id = ui.make_persistent_id("test_url");
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.;
-            ui.add_enabled_ui(!busy, |ui| {
-                let avail = ui.available_width();
-                let btn_reserve = if avail < 640. { 150. } else { 315. };
-                let bar_w = (avail - btn_reserve).max(160.);
-                let (bar_r, _) = ui.allocate_exact_size(vec2(bar_w, 38.), Sense::hover());
-                let focused = ui.memory(|m| m.has_focus(id));
-                ui.painter().rect(
-                    bar_r,
-                    10,
-                    t.field_fill,
-                    Stroke::new(1., if focused { t.accent } else { t.field_border }),
-                    egui::StrokeKind::Inside,
-                );
+        let saved_w = 132.;
+        let compare_w = 122.;
+        let gap = 8.;
+        let avail = ui.available_width();
+        let single_row = avail >= 520.;
+        let bar_w = if single_row {
+            (avail - saved_w - compare_w - gap * 2.).max(160.)
+        } else {
+            avail.max(160.)
+        };
+        let draw_url_bar = |ui: &mut Ui, w: f32, this: &mut Self| {
+            let (bar_r, _) = ui.allocate_exact_size(vec2(w, ctrl_h), Sense::hover());
+            let focused = ui.memory(|m| m.has_focus(id));
+            ui.painter().rect(
+                bar_r,
+                ctrl_r,
+                t.field_fill,
+                Stroke::new(1., if focused { t.accent } else { t.field_border }),
+                egui::StrokeKind::Inside,
+            );
 
-                // Paste icon button inside right edge of the global input bar
-                let paste_r = egui::Rect::from_center_size(
-                    pos2(bar_r.right() - 19., bar_r.center().y),
-                    vec2(28., 28.),
+            // Paste icon button inside right edge of the global input bar
+            let paste_r = egui::Rect::from_center_size(
+                pos2(bar_r.right() - 19., bar_r.center().y),
+                vec2(26., 26.),
+            );
+            let paste_resp = ui
+                .interact(paste_r, ui.scope_id().with("dl_paste_icon"), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Paste URL");
+            if paste_resp.hovered() {
+                ui.painter().rect_filled(paste_r, if is_vlc { 4 } else { 7 }, t.hover_fill);
+            }
+            crate::icons::paint_asset(
+                ui.painter(),
+                egui::Rect::from_center_size(paste_r.center(), vec2(15., 15.)),
+                "clipboard",
+                if paste_resp.hovered() { t.text_primary } else { t.text_secondary },
+            );
+            if paste_resp.clicked() {
+                ui.memory_mut(|m| m.request_focus(id));
+                this.paste = true;
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+            }
+
+            let field_r = egui::Rect::from_min_max(
+                bar_r.min + vec2(11., 4.),
+                pos2(paste_r.left() - 6., bar_r.bottom() - 4.),
+            );
+            let url = crate::media_stats::inspect_url(&this.run.link);
+            if !url.host.is_empty() && !this.run.link.is_empty() && !focused {
+                let title = items
+                    .iter()
+                    .find(|m| m.stream_url == this.run.link)
+                    .map(|m| m.title.as_str());
+                let display = title
+                    .map_or_else(|| url.host.clone(), |v| format!("{}  ·  {v}", url.host));
+                let resp = ui
+                    .interact(field_r, id.with("chip"), Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::Text)
+                    .on_hover_text("Click to edit URL");
+                let g = crate::ui_kit::layout_single_line_ellipsis(
+                    ui.ctx(),
+                    &display,
+                    FontId::proportional(13.),
+                    t.text_primary,
+                    field_r.width().max(1.),
                 );
-                let paste_resp = ui
-                    .interact(paste_r, ui.scope_id().with("dl_paste_icon"), Sense::click())
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text("Paste URL");
-                if paste_resp.hovered() {
-                    ui.painter().rect_filled(paste_r, 7, t.hover_fill);
-                }
-                crate::icons::paint_asset(
-                    ui.painter(),
-                    egui::Rect::from_center_size(paste_r.center(), vec2(16., 16.)),
-                    "clipboard",
-                    if paste_resp.hovered() { t.text_primary } else { t.text_secondary },
+                ui.painter().galley(
+                    pos2(field_r.left(), field_r.center().y - g.size().y * 0.5),
+                    g,
+                    t.text_primary,
                 );
-                if paste_resp.clicked() {
+                if resp.clicked() {
                     ui.memory_mut(|m| m.request_focus(id));
-                    self.paste = true;
-                    ui.ctx()
-                        .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
                 }
-
-                let field_r = egui::Rect::from_min_max(
-                    bar_r.min + vec2(10., 4.),
-                    pos2(paste_r.left() - 6., bar_r.bottom() - 4.),
+            } else {
+                let edit = ui.put(
+                    egui::Rect::from_center_size(
+                        pos2(field_r.center().x, field_r.center().y),
+                        vec2(field_r.width(), 20.),
+                    ),
+                    egui::TextEdit::singleline(&mut this.run.link)
+                        .id(id)
+                        .frame(egui::Frame::NONE)
+                        .hint_text("Paste a media URL")
+                        .password(true),
                 );
-                let url = crate::media_stats::inspect_url(&self.run.link);
-                if !url.host.is_empty() && !self.run.link.is_empty() && !focused {
-                    let title = items
-                        .iter()
-                        .find(|m| m.stream_url == self.run.link)
-                        .map(|m| m.title.as_str());
-                    let display = title
-                        .map_or_else(|| url.host.clone(), |v| format!("{}  ·  {v}", url.host));
-                    let resp = ui
-                        .interact(field_r, id.with("chip"), Sense::click())
-                        .on_hover_cursor(egui::CursorIcon::Text)
-                        .on_hover_text("Click to edit URL");
-                    let g = crate::ui_kit::layout_single_line_ellipsis(
-                        ui.ctx(),
-                        &display,
-                        FontId::proportional(13.5),
-                        t.text_primary,
-                        field_r.width().max(1.),
-                    );
-                    ui.painter().galley(
-                        pos2(field_r.left(), field_r.center().y - g.size().y * 0.5),
-                        g,
-                        t.text_primary,
-                    );
-                    if resp.clicked() {
-                        ui.memory_mut(|m| m.request_focus(id));
-                    }
-                } else {
-                    let edit = ui.put(
-                        field_r,
-                        egui::TextEdit::singleline(&mut self.run.link)
-                            .id(id)
-                            .frame(egui::Frame::NONE)
-                            .hint_text("Paste a media URL")
-                            .password(true),
-                    );
-                    if edit.lost_focus() {
-                        self.paste = false;
-                    }
+                if edit.lost_focus() {
+                    this.paste = false;
                 }
-
+            }
+        };
+        let draw_actions = |ui: &mut Ui, this: &mut Self, compare: &mut bool| {
+            ui.add_enabled_ui(!busy, |ui| {
                 let direct_items: Vec<_> = items
                     .iter()
                     .filter(|m| m.server_kind == "network-direct")
@@ -339,27 +352,63 @@ impl Tester {
                 if let Some(pick) = crate::cnx_kit::cnx_select(
                     ui,
                     egui::Id::unique("source_links_cnx"),
-                    124.,
-                    38.,
+                    saved_w,
+                    ctrl_h,
                     "Saved links",
                     &source_refs,
                     source_refs.is_empty(),
                 ) {
                     if let Some(item) = direct_items.get(pick) {
-                        self.run.link = item.stream_url.clone();
+                        this.run.link = item.stream_url.clone();
                     }
                 }
             });
             if busy {
-                if action_button(ui, "Cancel", ButtonVariant::Default, t).clicked() {
-                    self.cancel = None;
-                    self.pending = None;
-                    self.current = None;
+                if ui
+                    .add_sized(
+                        vec2(compare_w, ctrl_h),
+                        egui::Button::new(RichText::new("Cancel").size(13.).color(t.text_primary))
+                            .fill(t.field_fill)
+                            .stroke(Stroke::new(1., t.field_border))
+                            .corner_radius(ctrl_r),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    this.cancel = None;
+                    this.pending = None;
+                    this.current = None;
+                }
+            } else if is_vlc {
+                let btn = ui
+                    .add_sized(
+                        vec2(compare_w, ctrl_h),
+                        egui::Button::new(RichText::new("Compare all").size(13.).strong().color(egui::Color32::WHITE))
+                            .fill(t.accent)
+                            .stroke(Stroke::NONE)
+                            .corner_radius(ctrl_r),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if btn.clicked() {
+                    *compare = true;
                 }
             } else if action_button(ui, "Compare all", ButtonVariant::Primary, t).clicked() {
-                compare = true;
+                *compare = true;
             }
-        });
+        };
+        if single_row {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                ui.add_enabled_ui(!busy, |ui| draw_url_bar(ui, bar_w, self));
+                draw_actions(ui, self, &mut compare);
+            });
+        } else {
+            ui.add_enabled_ui(!busy, |ui| draw_url_bar(ui, bar_w, self));
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                draw_actions(ui, self, &mut compare);
+            });
+        }
         if old != self.run.link {
             self.run = Run {
                 link: self.run.link.trim().to_owned(),
@@ -388,11 +437,25 @@ impl Tester {
                     );
                 }
                 ui.label(RichText::new("Runtime (min)").size(13.).color(t.text_secondary));
+                let rt_id = ui.make_persistent_id("dl_runtime_min");
+                let (rt_r, _) = ui.allocate_exact_size(vec2(104., ctrl_h), Sense::hover());
+                let rt_focus = ui.memory(|m| m.has_focus(rt_id));
+                ui.painter().rect(
+                    rt_r,
+                    ctrl_r,
+                    t.field_fill,
+                    Stroke::new(1., if rt_focus { t.accent } else { t.field_border }),
+                    egui::StrokeKind::Inside,
+                );
                 if ui
-                    .add(
+                    .put(
+                        egui::Rect::from_center_size(
+                            rt_r.center(),
+                            vec2((rt_r.width() - 20.).max(1.), 20.),
+                        ),
                         egui::TextEdit::singleline(&mut self.run.duration)
-                            .desired_width(92.)
-                            .margin(egui::Margin::symmetric(10, 7))
+                            .id(rt_id)
+                            .frame(egui::Frame::NONE)
                             .hint_text(
                                 known.map_or("Optional".into(), |s| format!("{:.1}", s / 60.)),
                             ),
@@ -407,7 +470,7 @@ impl Tester {
                     ui,
                     egui::Id::unique("dl_test_one_cnx"),
                     132.,
-                    34.,
+                    ctrl_h,
                     "Test one",
                     &mode_labels,
                     false,
@@ -467,17 +530,20 @@ impl Tester {
             );
             ui.label("Use only the selected downloader");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new("Save default").strong().color(t.window_bg),
-                        )
+                let save_btn = if is_vlc {
+                    let tk = crate::skins::vlc::palette(ui).tokens;
+                    egui::Button::new(RichText::new("Save default").strong().color(tk.fg_1))
+                        .fill(tk.bg_b2)
+                        .stroke(Stroke::new(1., tk.divider_bright))
+                        .min_size(vec2(128., ctrl_h))
+                        .corner_radius(ctrl_r)
+                } else {
+                    egui::Button::new(RichText::new("Save default").strong().color(t.window_bg))
                         .fill(t.text_primary)
-                        .min_size(vec2(128., 36.))
-                        .corner_radius(7),
-                    )
-                    .clicked()
-                {
+                        .min_size(vec2(128., ctrl_h))
+                        .corner_radius(7)
+                };
+                if ui.add(save_btn).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     (cache.downloader, cache.lock_downloader) = draft;
                 }
             });
@@ -494,7 +560,7 @@ fn chart(ui: &mut Ui, t: &ShellTokens, run: &Run) {
     let p = ui.painter_at(outer);
     p.rect(
         outer,
-        12,
+        if crate::icons::Icon::is_vlc(ui.ctx()) { 4 } else { 12 },
         t.card_fill,
         Stroke::new(1., t.card_border),
         egui::StrokeKind::Inside,
