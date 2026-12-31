@@ -205,6 +205,7 @@ pub(super) fn app_menu(
     if bar::icon_menu_item(ui, "Open Network Stream", VlcIcon::Network, pal.icon_default, "Ctrl + N") {
         s.url.clear();
         s.network_playlist_name.clear();
+        s.network_enqueue = false;
         s.dialog = Some(Dialog::Network);
     }
     if bar::icon_menu_item(ui, "Open Location from Clipboard", VlcIcon::Network, pal.icon_default, "Ctrl + V") {
@@ -1321,17 +1322,35 @@ pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut V
         }
         match dialog {
             Dialog::Network => {
+                let enqueue_mode = s.network_enqueue;
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Open Network Stream").size(16.).strong());
+                    ui.label(
+                        RichText::new(if enqueue_mode {
+                            "Add Remote Media to Queue"
+                        } else {
+                            "Open Network Stream"
+                        })
+                        .size(16.)
+                        .strong(),
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if panels::close_icon_button(ui, &pal) {
+                            s.network_enqueue = false;
                             close = true;
                         }
                     });
                 });
                 ui.separator();
                 ui.label(RichText::new("Network URL").strong());
-                ui.label(RichText::new("You can enter one or more links to load.").size(12.).color(pal.text_secondary));
+                ui.label(
+                    RichText::new(if enqueue_mode {
+                        "Enter one or more links to append to the queue."
+                    } else {
+                        "You can enter one or more links to load."
+                    })
+                    .size(12.)
+                    .color(pal.text_secondary),
+                );
                 ui.add(
                     egui::TextEdit::multiline(&mut s.url)
                         .hint_text("e.g., https://www.example.com/stream.avi")
@@ -1349,26 +1368,45 @@ pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut V
                         .desired_width(f32::INFINITY),
                 );
                 ui.add_space(6.);
-                let first_url = s.url.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
-                let valid = valor_player::is_network_source(std::path::Path::new(first_url));
+                let urls: Vec<String> = s
+                    .url
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| valor_player::is_network_source(std::path::Path::new(l)))
+                    .map(str::to_owned)
+                    .collect();
+                let valid = !urls.is_empty();
+                let action_label = if enqueue_mode { "Add to Queue" } else { "Play" };
                 ui.horizontal(|ui| {
                     if ui.button("Cancel").clicked() {
+                        s.network_enqueue = false;
                         close = true;
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if panels::accent_button(ui, &pal, "Play", valid) {
+                        if panels::accent_button(ui, &pal, action_label, valid) {
                             if !s.network_playlist_name.trim().is_empty() {
-                                let urls: Vec<String> = s
-                                    .url
-                                    .lines()
-                                    .map(str::trim)
-                                    .filter(|l| !l.is_empty())
-                                    .map(str::to_owned)
-                                    .collect();
-                                c.action_mut().vlc_playlist =
-                                    Some((s.network_playlist_name.trim().to_owned(), urls));
+                                c.action_mut().vlc_playlist = Some((
+                                    s.network_playlist_name.trim().to_owned(),
+                                    urls.clone(),
+                                ));
                             }
-                            c.action_mut().vlc_url = Some(first_url.into());
+                            if enqueue_mode {
+                                let count = urls.len();
+                                let paths: Vec<std::path::PathBuf> =
+                                    urls.into_iter().map(std::path::PathBuf::from).collect();
+                                c.raw_command(valor_player::PlayerCommand::Enqueue {
+                                    token: c.snapshot().token,
+                                    paths,
+                                });
+                                s.osd_push(if count == 1 {
+                                    "Queued 1 item".to_owned()
+                                } else {
+                                    format!("Queued {count} items")
+                                });
+                            } else {
+                                c.action_mut().vlc_url = Some(urls[0].clone());
+                            }
+                            s.network_enqueue = false;
                             close = true;
                         }
                     });

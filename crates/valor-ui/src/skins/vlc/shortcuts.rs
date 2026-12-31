@@ -89,7 +89,7 @@ pub(super) fn dispatch(c:&mut PlayerController<'_>,s:&mut VlcState,key:Key,m:Mod
         File=>c.action_mut().vlc_action=Some(ShellAction::OpenFilePicker),
         Folder=>c.action_mut().vlc_action=Some(ShellAction::OpenFolderPicker),
         Disc=>c.action_mut().vlc_action=Some(ShellAction::OpenDiscDialog),
-        Network=>s.dialog=Some(menus::Dialog::Network),
+        Network=>{s.network_enqueue=false;s.dialog=Some(menus::Dialog::Network)},
         Capture=>c.action_mut().vlc_action=Some(ShellAction::OpenCaptureDeviceDialog),
         Convert=>c.action_mut().vlc_action=Some(ShellAction::ConvertSaveDialog),
         Paste=>{}, // Routed by the shell's clipboard event handler.

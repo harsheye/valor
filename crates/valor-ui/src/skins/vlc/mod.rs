@@ -93,6 +93,7 @@ struct VlcState {
     delays: [f64; 2],
     url: String,
     network_playlist_name: String,
+    network_enqueue: bool,
     shortcut_editor: Option<shortcuts::Editor>,
     welcome_step: u8,
     last_tracks: Option<(u64, Option<i64>, Option<i64>)>,

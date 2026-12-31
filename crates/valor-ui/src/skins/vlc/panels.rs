@@ -2405,6 +2405,7 @@ pub(super) fn playlist(
                                             ) {
                                                 s.url.clear();
                                                 s.network_playlist_name.clear();
+                                                s.network_enqueue = true;
                                                 s.dialog = Some(menus::Dialog::Network);
                                             }
                                             if count > 0
