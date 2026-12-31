@@ -751,9 +751,9 @@ pub struct VlcSkin {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VlcWindow {
+    pub process_nice: u8,
     pub allow_app_icon_change: bool,
     pub media_role: u8,
-    pub process_nice: u8,
     pub visualizer: u8,
     pub visualization_size: u8,
     pub file_browser_in_open: bool,
@@ -778,9 +778,9 @@ pub struct VlcWindow {
 impl Default for VlcWindow {
     fn default() -> Self {
         Self { fit_video: false, remember_geometry: true, geometry: None,
+            process_nice: 0,
             allow_app_icon_change: false,
             track_popup: 0, popup_half_seconds: 8,
-            process_nice: 0,
             visualizer: 0, visualization_size: 0,
             media_role: 0,
             file_browser_in_open: true,
@@ -839,6 +839,19 @@ impl Default for PlaybackSource {
 }
 
 impl PlaybackSource {
+    /// Only an HTTP authority is allowed. Never persist userinfo or URL parameters.
+    pub fn valid_proxy(value: &str) -> bool {
+        if value.is_empty() { return true; }
+        let Some(authority) = value.strip_prefix("http://") else { return false };
+        if value.len() > 280 || !authority.bytes().all(|b| b.is_ascii_alphanumeric()
+            || b".-:[]".contains(&b)) {
+            return false;
+        }
+        let Some((_, port)) = authority.rsplit_once(':') else { return false };
+        matches!(port.parse::<u16>(), Ok(1..))
+            && url::Url::parse(value).is_ok_and(|u| u.host().is_some())
+    }
+
     /// Accept up to eight sibling directories, separated by semicolons.
     /// Never interpret media metadata as a path or expand shell syntax.
     pub fn subtitle_folders(input: &str) -> Option<Vec<&str>> {
@@ -1051,6 +1064,7 @@ pub struct Settings {
     pub vlc_video_layout: VideoLayout,
     pub vlc_capture: CaptureSettings,
     pub vlc_sub_folders: String,
+    pub vlc_http_proxy: String,
     pub vlc_timeshift_folder: String,
     pub vlc_mono_font: String,
     pub vlc_disc_path: String,
@@ -1248,6 +1262,7 @@ impl Default for Settings {
             vlc_cast: Default::default(),
             vlc_video_layout: VideoLayout::default(),
             vlc_sub_folders: String::new(),
+            vlc_http_proxy: String::new(),
             vlc_timeshift_folder: String::new(),
             vlc_mono_font: String::new(),
             vlc_disc_path: String::new(),

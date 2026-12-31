@@ -121,6 +121,7 @@ pub struct VideoPreferences {
     layout: valor_core::settings::VideoLayout,
     source: valor_core::settings::PlaybackSource,
     sub_folders: String,
+    http_proxy: String,
     timeshift_folder: String,
     vlc: Option<valor_core::settings::VlcOutput>,
     style: valor_core::settings::VlcSubtitleStyle,
@@ -145,6 +146,7 @@ impl From<&valor_core::settings::Settings> for VideoPreferences {
             layout: if s.skin_id == "vlc" { s.vlc_video_layout } else { Default::default() },
             source: if s.skin_id == "vlc" { s.vlc_source.validated() } else { Default::default() },
             sub_folders: if s.skin_id == "vlc" { s.vlc_sub_folders.clone() } else { String::new() },
+            http_proxy: if s.skin_id == "vlc" { s.vlc_http_proxy.clone() } else { String::new() },
             timeshift_folder: if s.skin_id == "vlc" { s.vlc_timeshift_folder.clone() } else { String::new() },
             style: if s.skin_id == "vlc" { s.vlc_sub_style } else { Default::default() },
             decoder: s.decoding_mode.clone(),
@@ -2310,7 +2312,7 @@ impl PlayerCore {
         if let Some(mpv) = self.mpv.as_mut() {
             self.remote.detach_disk();
             let config = *self.network_cache.read();
-            if !self.server_started_stream {
+            if !self.server_started_stream && mpv.get_property::<String>("http-proxy").is_ok_and(|p| p.is_empty()) {
                 self.remote.disk = crate::disk_cache::Session::start_at(
                     &path.to_string_lossy(),
                     config,
@@ -4971,12 +4973,14 @@ fn load_path(
     *active_path = Some(path.clone());
     let is_remote = is_remote_stream_path(&path);
     remote.detach_disk();
+    let proxied = source_options::configure_proxy(mpv, &path, remote.zip_buffer.is_some(),
+        preferences.map_or("", |p| p.http_proxy.as_str()), token)?;
     if is_remote {
-        remote.disk = crate::disk_cache::Session::start_at(
-            &path.to_string_lossy(),
-            config,
-            resume_secs,
-        );
+        if !proxied {
+            remote.disk = crate::disk_cache::Session::start_at(
+                &path.to_string_lossy(), config, resume_secs,
+            );
+        }
         configure_stream_buffer(mpv, config, remote, &path);
     } else {
         configure_local_buffer(mpv);

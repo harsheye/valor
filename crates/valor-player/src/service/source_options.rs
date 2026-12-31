@@ -94,6 +94,32 @@ impl Source {
     }
 }
 
+/// Set both properties on every open so a reused player cannot inherit a proxy.
+pub(super) fn configure_proxy(mpv: &Mpv, path: &Path, zip: bool, endpoint: &str, token: u64) -> Result<bool, String> {
+    let direct = !zip && !endpoint.is_empty() && path.to_str()
+        .and_then(|raw| url::Url::parse(raw).ok()).is_some_and(|url| {
+            matches!(url.scheme(), "http" | "https") && !url.path().starts_with("/api/valor/")
+                && match url.host() {
+                    Some(url::Host::Domain(d)) => !d.trim_end_matches('.').eq_ignore_ascii_case("localhost"),
+                    Some(url::Host::Ipv4(ip)) => !ip.is_loopback(),
+                    Some(url::Host::Ipv6(ip)) => !ip.is_loopback() && !ip.to_ipv4_mapped().is_some_and(|v| v.is_loopback()),
+                    None => false,
+                }
+        });
+    if direct && !PlaybackSource::valid_proxy(endpoint) {
+        tracing::warn!(token, "Blocked playback with invalid HTTP proxy");
+        return Err("Invalid HTTP proxy. Check Network settings.".into());
+    }
+    mpv.set_property("tls-verify", true)
+        .and_then(|_| mpv.set_property("http-proxy", if direct { endpoint } else { "" }))
+        .map_err(|error| {
+            tracing::error!(token, %error, "Could not configure secure stream transport");
+            "Could not configure secure stream transport".to_owned()
+        })?;
+    if direct { tracing::info!(token, "Using HTTP proxy for direct playback"); }
+    Ok(direct)
+}
+
 /// Called after the normal local or remote cache setup on every load. ZIP
 /// playback has a separate marker-aware scheduler, including standby handoff.
 pub(super) fn prepare(mpv: &Mpv, options: PlaybackSource, path: &Path, zip: bool, token: u64, folders: &str) -> Result<(), String> {
@@ -266,6 +292,45 @@ fn matching_subtitles(media: &Path, folders: &str, exact: bool, token: u64) -> V
 mod tests {
     use super::*;
     use super::super::{configure_local_buffer, PlayerService};
+
+    #[test]
+    fn vlc_proxy_routes_http_and_resets_on_reuse() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::time::{Duration, Instant};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let proxy = format!("http://{}", listener.local_addr().unwrap());
+        let mpv = PlayerService::create_mpv().unwrap();
+        let stream = "http://example.invalid/test.mp4";
+        assert!(configure_proxy(&mpv, Path::new(stream), false, &proxy, 1).unwrap());
+        assert!(mpv.get_property::<bool>("tls-verify").unwrap());
+        mpv.command("loadfile", &[stream, "replace"]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut socket = loop {
+            match listener.accept() {
+                Ok((socket, _)) => break socket,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                    std::thread::sleep(Duration::from_millis(10)),
+                Err(e) => panic!("No proxy request: {e}"),
+            }
+        };
+        socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut line = String::new();
+        BufReader::new(&socket).read_line(&mut line).unwrap();
+        assert!(line.starts_with("GET http://example.invalid/test.mp4 HTTP/"));
+        socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        drop(socket);
+        mpv.command("stop", &[]).unwrap();
+        for (path, zip, endpoint) in [
+            ("movie.mkv", false, proxy.as_str()), (stream, true, &proxy),
+            ("http://127.0.0.1/file", false, &proxy), ("https://host/api/valor/stream/id", false, &proxy),
+            (stream, false, ""),
+        ] {
+            assert!(!configure_proxy(&mpv, Path::new(path), zip, endpoint, 2).unwrap());
+            assert_eq!(mpv.get_property::<String>("http-proxy").unwrap(), "");
+        }
+        assert!(configure_proxy(&mpv, Path::new(stream), false, "invalid", 3).is_err());
+    }
 
     #[test]
     fn vlc_subtitle_matching_modes() {

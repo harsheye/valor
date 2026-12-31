@@ -131,10 +131,10 @@ fn main() -> eframe::Result<()> {
         .with(tracing_subscriber::fmt::layer().with_filter(LevelFilter::INFO))
         .with(valor_app::shell_app::diagnostics::SafeEvents.with_filter(LevelFilter::DEBUG));
     let _ = tracing::subscriber::set_global_default(subscriber);
-
     #[cfg(unix)]
     process_priority::apply(&settings);
     drop(settings);
+
     info!("Starting Valor desktop library");
 
     let app_icon = eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/valor.png"))

@@ -4,7 +4,7 @@ This inventory covers the 182 added rows rendered through `setting_row_spec`. Ex
 
 The [search index](../crates/valor-ui/src/skins/vlc/catalog.rs) links each added label to a global category and, where rendered, a player page. The VLC column lists related options inspected in [VideoLAN’s core configuration](https://github.com/videolan/vlc/blob/master/src/libvlc-module.c) and [image adjustment filter](https://github.com/videolan/vlc/blob/master/modules/video_filter/adjust.c). These are reference points. Units and available modes differ in libmpv. A dash means no verified upstream match. For example, time-shift granularity controls chunk size and cannot directly limit total storage.
 
-**169 rows have bindings in this change.** Pending means no playback or persistence binding established here for this row, even if a similar function exists elsewhere. File indicates the player modal only. Global indicates defaults. Short skip is shared. The HTTPS remote is off by default.
+**170 rows have bindings in this change.** Certificate verification is fixed on and additional command line options are skipped. Pending means no playback or persistence binding established here for this row, even if a similar function exists elsewhere. File indicates the player modal only. Global indicates defaults. Short skip is shared. The HTTPS remote is off by default.
 
 ## Last.fm setup on macOS
 
@@ -31,7 +31,7 @@ The [search index](../crates/valor-ui/src/skins/vlc/catalog.rs) links each added
 | Log file | — | Use a new absolute .log, .txt or .html file, or default to the config folder. Existing names receive a numeric suffix. |
 | Log details | `verbose` | Errors, warnings, info or debug threshold for file events. |
 | Show minor warnings | — | Show player warning locations at most once every five seconds. |
-| Additional command line options | — | Pending |
+| Additional command line options | — | Skipped to avoid unrestricted engine arguments |
 | Log format | — | Plain text or escaped HTML. |
 | Collect playback statistics | — | Global and player · sample decoder drops, packet bitrates and decoder buffer in memory. Disabling clears samples and keeps transfer controls available. |
 | Open configurations folder | — | Open the parent directory of Valor’s config.toml in the system file manager |
@@ -202,9 +202,9 @@ The [search index](../crates/valor-ui/src/skins/vlc/catalog.rs) links each added
 | Discs | `disc-caching` | Read-ahead scaling for disc URLs and ISO sources |
 | Network streams | `network-caching` | Direct stream read-ahead, preserving ZIP staging limits |
 | Live capture | `live-caching` | Capture read-ahead for device URLs |
-| HTTP proxy | `http-proxy` | Pending |
+| HTTP proxy | `http-proxy` | Enter http://host:port without credentials and press Enter. Clear for defaults. Applies on the next direct HTTP(S) video open through libmpv. Proxied playback bypasses the disk downloader. ZIP, loopback and /api/valor/ sources are excluded. |
 | HTTP proxy password | `http-proxy-pwd` | Pending |
-| Verify certificates against the system trust store | — | Pending |
+| Verify certificates against the system trust store | — | Always on. Direct playback sets libmpv tls-verify with no certificate exceptions. |
 | Cipher preference | — | Pending |
 
 ## [render_performance_content](../crates/valor-ui/src/skins/vlc/settings_pages.rs)

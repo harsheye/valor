@@ -1044,6 +1044,7 @@ pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut V
             all.seed_capture(&st.vlc_preferences.capture);
             all.video.seed_layout(st.vlc_preferences.video_layout);
             all.subtitles.seed_folders(&st.vlc_preferences.sub_folders);
+            all.network.seed_proxy(&st.vlc_preferences.http_proxy);
             all.subtitles.seed_mono(&st.vlc_preferences.mono_font);
             all.playback.seed_disc(&st.vlc_preferences.disc_path);
             all.playback.timeshift_folder.clone_from(&st.vlc_preferences.timeshift_folder);
@@ -1238,6 +1239,7 @@ pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut V
                 view(c);
             }
             all.subtitles.save_folders(&mut prefs.sub_folders);
+            all.network.save_proxy(&mut prefs.http_proxy);
             all.subtitles.save_mono(&mut prefs.mono_font);
             all.playback.save_disc(&mut prefs.disc_path);
             prefs.timeshift_folder.clone_from(&all.playback.timeshift_folder);

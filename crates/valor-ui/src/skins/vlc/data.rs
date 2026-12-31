@@ -82,6 +82,7 @@ pub struct Preferences {
     pub framing: valor_core::settings::FramingDefaults,
     pub video_layout: valor_core::settings::VideoLayout,
     pub sub_folders: String,
+    pub http_proxy: String,
     pub timeshift_folder: String,
     pub mono_font: String,
     pub disc_path: String,
@@ -159,6 +160,7 @@ impl Preferences {
             framing: s.vlc_framing.clone(),
             video_layout: s.vlc_video_layout,
             sub_folders: s.vlc_sub_folders.clone(),
+            http_proxy: s.vlc_http_proxy.clone(),
             timeshift_folder: s.vlc_timeshift_folder.clone(),
             mono_font: s.vlc_mono_font.clone(),
             disc_path: s.vlc_disc_path.clone(),
@@ -183,6 +185,7 @@ impl Preferences {
         s.vlc_framing.clone_from(&self.framing);
         s.vlc_video_layout = self.video_layout;
         s.vlc_sub_folders.clone_from(&self.sub_folders);
+        s.vlc_http_proxy.clone_from(&self.http_proxy);
         s.vlc_timeshift_folder.clone_from(&self.timeshift_folder);
         s.vlc_mono_font.clone_from(&self.mono_font);
         s.vlc_disc_path.clone_from(&self.disc_path);

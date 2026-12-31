@@ -1883,8 +1883,8 @@ pub struct NetworkState {
     pub streams: f64,
     pub live_capture: f64,
     pub http_proxy: String,
-    pub proxy_password: String,
-    pub verify_certs: bool,
+    proxy_source: Option<String>,
+    proxy_commit: bool,
     pub cipher_idx: usize,
     pub advanced_open: bool,
 }
@@ -1897,13 +1897,57 @@ impl Default for NetworkState {
             discs: 0.3,
             streams: 0.5,
             live_capture: 0.3,
-            http_proxy: "System proxy".into(),
-            proxy_password: String::new(),
-            verify_certs: true,
+            http_proxy: String::new(),
+            proxy_source: None,
+            proxy_commit: false,
             cipher_idx: 0,
             advanced_open: false,
         }
     }
+}
+
+impl NetworkState {
+    pub(crate) fn seed_proxy(&mut self, saved: &str) {
+        if self.proxy_source.as_deref() != Some(saved) {
+            self.http_proxy = saved.to_owned();
+            self.proxy_source = Some(saved.to_owned());
+            self.proxy_commit = false;
+        }
+    }
+
+    pub(crate) fn save_proxy(&mut self, saved: &mut String) {
+        if std::mem::take(&mut self.proxy_commit)
+            && valor_core::settings::PlaybackSource::valid_proxy(&self.http_proxy) {
+            saved.clone_from(&self.http_proxy);
+            self.proxy_source = Some(saved.clone());
+        }
+    }
+}
+
+#[test]
+fn vlc_proxy_editor_preserves_saved_endpoint() {
+    let mut s: valor_core::settings::Settings = serde_json::from_str("{}").unwrap();
+    assert!(s.vlc_http_proxy.is_empty());
+    let mut editor = NetworkState::default();
+    editor.seed_proxy("");
+    editor.http_proxy = "http://[::1]:8080".into();
+    editor.proxy_commit = true;
+    editor.save_proxy(&mut s.vlc_http_proxy);
+    for invalid in ["http://u:p@host:80", "http://host:0", "http://host:65536",
+        "http://host:80/path", "http://host:80?key", "https://host:80", "http://host:80\n"] {
+        editor.http_proxy = invalid.into();
+        editor.proxy_commit = true;
+        editor.save_proxy(&mut s.vlc_http_proxy);
+        assert_eq!(s.vlc_http_proxy, "http://[::1]:8080");
+    }
+    let restored: valor_core::settings::Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+    let mut reopened = NetworkState::default();
+    reopened.seed_proxy(&restored.vlc_http_proxy);
+    assert_eq!(reopened.http_proxy, "http://[::1]:8080");
+    reopened.http_proxy.clear();
+    reopened.proxy_commit = true;
+    reopened.save_proxy(&mut s.vlc_http_proxy);
+    assert!(s.vlc_http_proxy.is_empty());
 }
 
 pub fn render_network_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut NetworkState) -> bool {
@@ -1928,17 +1972,22 @@ pub fn render_network_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut Network
 
     ui.add_space(20.0);
     section_header(ui, tk, "Proxy");
-    setting_row_spec(ui, tk, 36.0, "HTTP proxy", Some("Proxy server address used for HTTP/HTTPS streams."), |ui| {
-        text_input(ui, tk, 310.0, 36.0, &mut st.http_proxy, "System proxy", true);
+    setting_row_spec(ui, tk, 36.0, "HTTP proxy", Some("Direct video streams only. Enter http://host:port without credentials and press Enter. Clear for defaults. Proxied streams bypass disk caching."), |ui| {
+        let response = text_input(ui, tk, 310.0, 36.0, &mut st.http_proxy, "http://host:port", true);
+        st.proxy_commit = response.lost_focus();
+        if !valor_core::settings::PlaybackSource::valid_proxy(&st.http_proxy) {
+            ui.painter().rect_stroke(response.rect, 2., egui::Stroke::new(1., tk.accent_main), egui::StrokeKind::Inside);
+            response.on_hover_text("Not saved. Enter http://host:port without credentials or clear the field.");
+        }
     });
-    setting_row_spec(ui, tk, 36.0, "HTTP proxy password", Some("Password required by the configured HTTP proxy."), |ui| {
-        super::components::input_field(ui, tk, 310., 36., &mut st.proxy_password, "", true, true);
+    setting_row_spec(ui, tk, 36.0, "HTTP proxy password", Some("Authenticated proxies are unavailable."), |ui| {
+        ui.label(egui::RichText::new("Unavailable").color(tk.fg_a2));
     });
 
     ui.add_space(20.0);
     section_header(ui, tk, "Security");
-    setting_row_spec(ui, tk, 32.0, "Verify certificates against the system trust store", Some("Reject untrusted TLS certificates on secure streams."), |ui| {
-        toggle(ui, tk, &mut st.verify_certs);
+    setting_row_spec(ui, tk, 32.0, "Verify certificates against the system trust store", Some("Certificate verification stays enabled. No exceptions are allowed."), |ui| {
+        ui.label(egui::RichText::new("Always on").color(tk.fg_a2));
     });
     setting_row_spec(ui, tk, 36.0, "Cipher preference", Some("TLS cipher suite selection preference."), |ui| {
         compact_dropdown(ui, tk, Id::unique("nw_ciph"), 310.0, CIPH, &mut st.cipher_idx);
