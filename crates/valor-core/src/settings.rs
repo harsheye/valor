@@ -592,7 +592,7 @@ impl Default for NetworkCache {
             lock_downloader: false,
             disk_enabled: true,
             disk_mb: 3000,
-            disk_forward_pct: 50,
+            disk_forward_pct: 80,
             ram_mib: default_player_ram(),
             ram_forward_pct: 80,
             retention_minutes: 5,
@@ -1517,6 +1517,7 @@ mod tests {
             other => panic!("unexpected default RAM budget {other}"),
         }
         let saved: Settings = toml::from_str("version = 1\n[network_cache]\nram_mib = 40").unwrap();
+        assert_eq!(s.network_cache.disk_forward_pct, 80);
         assert_eq!(saved.network_cache.ram_split(), (32, 8));
         assert_eq!(saved.network_cache.downloader, Downloader::YtDlp);
         assert!(!saved.network_cache.lock_downloader);
