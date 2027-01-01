@@ -847,6 +847,8 @@ pub(crate) fn select_at(ui: &mut Ui, id: Id, resp: &Response, current_label: &st
     let r = resp.rect;
     let width = r.width();
     let popup_id = id.with("choices");
+    let oled = crate::more::oled(ui.ctx());
+    let accent = crate::ui_kit::palette(ui.ctx()).accent;
     let confirm = enabled && Popup::is_id_open(ui.ctx(), popup_id)
         && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, current_label));
@@ -868,6 +870,9 @@ pub(crate) fn select_at(ui: &mut Ui, id: Id, resp: &Response, current_label: &st
         let fill = if hot { tk.bg_a1 } else { tk.bg_b2 };
         let stroke_col = if open || resp.has_focus() { tk.accent_main } else { tk.divider_bright };
         p.rect(r, 4, fill, Stroke::new(1., stroke_col), StrokeKind::Inside);
+    } else if oled {
+        let border = if hot { accent } else { Color32::from_gray(62) };
+        p.rect(r, 8, Color32::from_gray(12), Stroke::new(1., border), StrokeKind::Inside);
     } else {
         p.rect(r, (r.height() / 2.).ceil() as u8, Color32::from_white_alpha(if hot {32} else {14}),
             Stroke::new(1., Color32::from_white_alpha(if resp.has_focus() {120} else {28})), StrokeKind::Inside);
@@ -917,7 +922,7 @@ pub(crate) fn select_at(ui: &mut Ui, id: Id, resp: &Response, current_label: &st
             .corner_radius(4)
             .inner_margin(4)
     } else {
-        if crate::more::netflix(ui.ctx()) {
+        if oled || crate::more::netflix(ui.ctx()) {
             crate::more::menu_frame(ui.ctx())
         } else {
             crate::more::frame().fill(Color32::from_rgb(26,25,29)).inner_margin(4).shadow(panel_shadow())
@@ -991,11 +996,17 @@ pub(crate) fn select_at(ui: &mut Ui, id: Id, resp: &Response, current_label: &st
                         hit.hovered() || hit.has_focus()
                     };
                     let p = ui.painter();
-                    if idx > 0 && !crate::more::netflix(ui.ctx()) {
+                    if !oled && idx > 0 && !crate::more::netflix(ui.ctx()) {
                         p.hline(row.left()+8. ..=row.right()-8., row.top(), Stroke::new(1.,Color32::from_white_alpha(19)));
                     }
                     if hot || checked {
-                        p.rect_filled(row.shrink(1.), 4, if hot {crate::more::HOVER} else {crate::more::BG});
+                        let fill = match (oled, checked, hot) {
+                            (true, true, _) => accent.gamma_multiply(0.20),
+                            (true, false, _) => Color32::from_gray(30),
+                            (_, _, true) => crate::more::HOVER,
+                            _ => crate::more::BG,
+                        };
+                        p.rect_filled(row.shrink(1.), 6, fill);
                     }
                     if checked {
                         crate::icons::paint_asset(
@@ -1005,10 +1016,10 @@ pub(crate) fn select_at(ui: &mut Ui, id: Id, resp: &Response, current_label: &st
                                 Vec2::splat(16.),
                             ),
                             "check",
-                            fg,
+                            if oled { accent } else { fg },
                         );
                     }
-                    let color = if checked || hot { fg } else { Color32::from_gray(211) };
+                    let color = if oled && checked { accent } else if checked || hot { fg } else { Color32::from_gray(211) };
                     let line = layout_single_line_ellipsis(
                         ui.ctx(),
                         text,

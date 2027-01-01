@@ -1885,6 +1885,44 @@ mod tests {
     }
 
     #[test]
+    fn stats_panel_scrolls_under_pointer() {
+        let tokens = ShellTokens::from_skin_id("netflix");
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.,720.));
+        let tk = panel_tokens(screen, &tokens);
+        let anchor = utility_rects(screen, &tk)[1];
+        let ctx = egui::Context::default();
+        let snap = sample_snapshot("https://example.org/video.mkv");
+        let mut player = PlayerUiState::default();
+        let mut state = CinemaState::default();
+        let mut pos = anchor.center();
+        let mut rows = Vec::new();
+        for frame in 0..8 {
+            let mut events = vec![egui::Event::PointerMoved(pos)];
+            if frame == 4 {
+                events.push(egui::Event::MouseWheel {
+                    phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown,
+                    unit: egui::MouseWheelUnit::Point, delta: Vec2::new(0.,-48.), modifiers: Default::default()
+                });
+            }
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), events, ..Default::default()
+            }, |_| {
+                let mut send = |_| {};
+                let mut ctrl = PlayerController::new(&snap, &tokens, None, &mut player, None, &mut send);
+                pos = render_stats_panel(&ctx,screen,&tk,anchor,&mut ctrl,&mut state,1.).center();
+            });
+            out.textures_delta.clear();
+            if frame == 3 || frame == 7 {
+                rows.push(out.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) if t.galley.text() == "Frame rate" => Some(t.pos.y),
+                    _ => None,
+                }).unwrap());
+            }
+        }
+        assert!(rows[1] < rows[0], "stats row positions {rows:?}");
+    }
+
+    #[test]
     fn stats_download_button_dispatches_start_and_cancel() {
         let tokens = ShellTokens::from_skin_id("netflix");
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 720.));

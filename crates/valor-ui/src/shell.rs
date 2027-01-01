@@ -6404,7 +6404,7 @@ impl<'a> ShellRenderer<'a> {
                     |ui| {
                 let avail_w = ui.available_width().max(300.0);
 
-                if !vlc_folder && state.this_pc_view == crate::shell_state::ThisPcViewMode::Details {
+                if state.this_pc_view == crate::shell_state::ThisPcViewMode::Details {
                     use crate::shell_state::ThisPcSortField;
                     let header_avail_w = (avail_w - 16.0).max(300.0);
                     let total_table_w = state.this_pc_col_widths.iter().sum::<f32>().max(header_avail_w);
@@ -6684,7 +6684,10 @@ impl<'a> ShellRenderer<'a> {
         if bar_rect.width() > 360. && crate::pc_selection::files(state).iter().any(|v| std::path::Path::new(&v.file_path).is_absolute()) {
             let button = Rect::from_center_size(
                 Pos2::new(bar_rect.right() - 46., bar_rect.center().y), vec2(76., 24.));
-            if ui.place(button, egui::Button::new("Select")).clicked() {
+            let select = egui::Button::new(egui::RichText::new("Select").color(self.tokens.accent).strong())
+                .fill(self.tokens.soft_accent)
+                .corner_radius(6);
+            if ui.place(button, select).on_hover_text("Select multiple files").clicked() {
                 state.select_mode = true;
                 state.pc_anchor = None;
             }
@@ -6717,10 +6720,12 @@ impl<'a> ShellRenderer<'a> {
                 format_file_size(sel_bytes)
             ));
         }
+        let summary = crate::ui_helpers::truncate_text_exact(ui.painter(), &parts.join("   ·   "),
+            FontId::proportional(12.), (bar_rect.width() - 108.).max(1.));
         ui.painter().text(
             Pos2::new(bar_rect.left() + 14.0, bar_rect.center().y),
             Align2::LEFT_CENTER,
-            parts.join("   ·   "),
+            summary,
             FontId::proportional(12.0),
             self.tokens.text_secondary,
         );
@@ -7145,7 +7150,7 @@ impl<'a> ShellRenderer<'a> {
             egui::Frame::new()
                 .inner_margin(egui::Margin {
                     left: 0,
-                    right: if netflix {12} else {0},
+                    right: 0,
                     top: 0,
                     bottom: 24,
                 })
@@ -7186,31 +7191,9 @@ impl<'a> ShellRenderer<'a> {
 
                         let mut painted_poster = false;
                         if let Some(item) = &hero_item {
-                            let poster_tex: Option<egui::TextureHandle> = (|| {
-                                if let Some(sk) = &hero_series_key {
-                                    if let Some(p) = state
-                                        .tmdb_info_for(sk)
-                                        .and_then(|i| i.backdrop_path.as_ref())
-                                        .filter(|p| p.is_file())
-                                    {
-                                        let key = format!("series_backdrop_{sk}");
-                                        if let Some(t) = textures.get_or_request(ui.ctx(), &key, Some(p)) {
-                                            return Some(t.clone());
-                                        }
-                                    }
-                                }
-                                if let Some(path) = state.tmdb_library_details.get(&item.fingerprint).and_then(|i| i.backdrop_path.as_ref()) {
-                                    if let Some(t) = textures.get_or_request(ui.ctx(), &path.to_string_lossy(), Some(path)) {
-                                        return Some(t.clone());
-                                    }
-                                }
-                                if let Some(p) = crate::media_pages::thumbnail_path(&item.fingerprint) {
-                                    if let Some(t) = textures.get_or_request(ui.ctx(), &item.fingerprint, Some(&p)) {
-                                        return Some(t.clone());
-                                    }
-                                }
-                                None
-                            })();
+                            let poster_tex = crate::showcase::art(
+                                ui, state, textures, &item.fingerprint, hero_series_key.as_deref(), false,
+                            );
                             if let Some(tex) = poster_tex {
                                 crate::design_tokens::paint_cover_image(ui, &tex, hero_rect, hero_rad);
                                 painted_poster = true;

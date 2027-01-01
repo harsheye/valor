@@ -4281,7 +4281,8 @@ impl eframe::App for ValorShellApp {
                     let selected = open_season.filter(|_| open);
                     if self.state.tmdb_info_for(&card.series_key).is_some_and(|info| {
                         (!open || now_unix - info.fetched_at < 3600) && card.episodes.iter().map(|ep| ep.season_number.unwrap_or(1)).chain(selected).all(|season|
-                            info.episode_details.keys().any(|(s, _)| *s == season))
+                            info.episode_details.iter().any(|(&(s, _), ep)|
+                                s == season && (!open || ep.still_path.is_some())))
                     }) {
                         continue;
                     }
@@ -5228,21 +5229,23 @@ impl eframe::App for ValorShellApp {
                 let next_tmdb = next_ep.and_then(|e| self.state.tmdb_library_details.get(&e.fingerprint));
                 let cur_tmdb = (!cur_fp.is_empty()).then(|| self.state.tmdb_library_details.get(cur_fp)).flatten();
                 let show_tmdb = self.state.tmdb_series_cache.get(&series_key);
-                let resolved_path = next_ep
-                    .and_then(|e| valor_ui::media_pages::thumbnail_path(&e.fingerprint))
+                let titles = [next_tmdb, cur_tmdb, show_tmdb];
+                let backdrop = titles.iter().flatten()
+                    .filter_map(|info| info.backdrop_path.as_deref())
+                    .filter_map(|path| existing_file(Some(path)))
+                    .min_by_key(|path| !path.file_name().is_some_and(|name|
+                        name.to_string_lossy().contains("-original-")));
+                let resolved_path = backdrop
                     .or_else(|| {
                         let u = next_ep?.thumbnail_url.as_deref()?;
                         existing_file(Some(std::path::Path::new(u)))
                             .or_else(|| valor_ui::media_pages::still_path_for(u).filter(|p| p.is_file()))
                     })
-                    .or_else(|| existing_file(next_tmdb.and_then(|d| d.backdrop_path.as_deref())))
-                    .or_else(|| existing_file(cur_tmdb.and_then(|d| d.backdrop_path.as_deref())))
-                    .or_else(|| existing_file(show_tmdb.and_then(|d| d.backdrop_path.as_deref())))
-                    .or_else(|| existing_file(next_tmdb.and_then(|d| d.poster_path.as_deref())))
-                    .or_else(|| existing_file(cur_tmdb.and_then(|d| d.poster_path.as_deref())))
-                    .or_else(|| existing_file(show_tmdb.and_then(|d| d.poster_path.as_deref())));
+                    .or_else(|| titles.iter().flatten().find_map(|info|
+                        existing_file(info.poster_path.as_deref())))
+                    .or_else(|| next_ep.and_then(|e| valor_ui::media_pages::thumbnail_path(&e.fingerprint)));
                 resolved_path.and_then(|path| {
-                    let key = format!("next_ep_bg:{}", path.display());
+                    let key = path.to_string_lossy();
                     self.textures
                         .get_or_request(&ctx, &key, Some(&path))
                         .map(|tex| (tex.id(), tex.size_vec2()))
@@ -5250,6 +5253,7 @@ impl eframe::App for ValorShellApp {
             } else {
                 None
             };
+            self.player_ui.credits_backdrop = next_ep_backdrop_tex;
             if pip_dim > 0.001 {
                 player_ui.painter().rect_filled(player_rect, 0.0, egui::Color32::BLACK);
                 let poster_alpha = poster_alpha_state.unwrap_or(pip_dim).clamp(0.0, 1.0);
@@ -6524,6 +6528,7 @@ impl eframe::App for ValorShellApp {
             ctx.data_mut(|d| d.insert_temp(style_sig_id, palette));
             for theme in [egui::Theme::Dark, egui::Theme::Light] {
                 ctx.style_mut_of(theme, |s| {
+                    valor_ui::ui_helpers::apply_slim_dark_scrollbar_style(s);
                     s.visuals.interact_cursor = Some(egui::CursorIcon::PointingHand);
                     s.visuals.window_fill = self.tokens.chrome_bg;
                     s.visuals.panel_fill = self.tokens.chrome_bg;
@@ -6547,9 +6552,12 @@ impl eframe::App for ValorShellApp {
         }
         valor_ui::media_pages::STILL_FETCH.get_or_init(|| {
             let (tx, rx) = std::sync::mpsc::sync_channel::<String>(48);
+            let repaint = ctx.clone();
             std::thread::spawn(move || {
                 while let Ok(image) = rx.recv() {
-                    tmdb_artwork(0, "episode", "w500", Some(&image));
+                    if tmdb_artwork(0, "episode", "original", Some(&image)).is_some() {
+                        repaint.request_repaint();
+                    }
                 }
             });
             tx
@@ -9036,7 +9044,7 @@ fn fetch_tmdb_series_info(
     get: impl Fn(&str, &str) -> Option<serde_json::Value>,
     publish: impl Fn(&valor_ui::shell_state::TmdbSeriesInfo),
 ) -> Option<valor_ui::shell_state::TmdbSeriesInfo> {
-    let details = |id| get(token, &format!("https://api.themoviedb.org/3/tv/{id}?append_to_response=credits,release_dates,content_ratings"));
+    let details = |id| get(token, &format!("https://api.themoviedb.org/3/tv/{id}?append_to_response=credits,release_dates,content_ratings,images"));
     let detail_json = known.and_then(details).or_else(|| lookup().and_then(details))?;
     let tmdb_id = detail_json["id"].as_u64()?;
     let mut info = valor_ui::shell_state::TmdbSeriesInfo {
@@ -9822,8 +9830,21 @@ fn tmdb_artwork(id: u64, kind: &str, size: &str, image: Option<&str>) -> Option<
 }
 
 fn load_tmdb_art(info: &mut valor_ui::shell_state::TmdbSeriesInfo, json: &serde_json::Value, kind: &str) {
-    info.poster_path = tmdb_artwork(info.tmdb_id, kind, "w500", json["poster_path"].as_str());
-    info.backdrop_path = tmdb_artwork(info.tmdb_id, kind, "w780", json["backdrop_path"].as_str());
+    let fetch = |group: &str, default_key: &str| {
+        let candidates = json["images"][group].as_array().into_iter().flatten();
+        let best = candidates.filter(|image| image["file_path"].as_str().is_some())
+            .max_by_key(|image| {
+                let pixels = image["width"].as_u64().unwrap_or(0).saturating_mul(image["height"].as_u64().unwrap_or(0));
+                (pixels, image["file_path"] == json[default_key], image["vote_count"].as_u64().unwrap_or(0))
+            });
+        let default = json[default_key].as_str();
+        let path = best.and_then(|image| image["file_path"].as_str()).or(default);
+        tmdb_artwork(info.tmdb_id, kind, "original", path)
+            .or_else(|| tmdb_artwork(info.tmdb_id, kind, "original", default.filter(|_| path != default)))
+            .or_else(|| tmdb_artwork(info.tmdb_id, kind, if group == "backdrops" { "w1280" } else { "w342" }, default))
+    };
+    info.backdrop_path = fetch("backdrops", "backdrop_path");
+    info.poster_path = fetch("posters", "poster_path");
     tracing::info!(id = info.tmdb_id, ready = info.backdrop_path.is_some(), "TMDB artwork finished");
 }
 
@@ -9900,7 +9921,11 @@ impl ValorShellApp {
 
     fn has_cached_match(&self, fp: &str) -> bool {
         self.state.tmdb_library_details.get(fp).is_some_and(|details|
-            !details.name.is_empty() && self.state.media_telemetry.get(fp)
+            !details.name.is_empty()
+                && !details.backdrop_path.iter().chain(details.poster_path.iter()).any(|p|
+                    p.file_name().and_then(|n| n.to_str()).is_some_and(|name|
+                        name.contains("-w500-") || name.contains("-w780-")))
+                && self.state.media_telemetry.get(fp)
                 .and_then(|t| t.tmdb_id) == Some(details.tmdb_id))
     }
 
@@ -10462,7 +10487,7 @@ fn fetch_title_details(token: &str, kind: &str, id: u64, preview: Option<(&str, 
 
 fn fetch_progressive_details(token: &str, kind: &str, id: u64,
     publish: impl FnOnce(&valor_ui::shell_state::TmdbSeriesInfo)) -> Option<valor_ui::shell_state::TmdbSeriesInfo> {
-    let json = tmdb_get_json(token, &format!("https://api.themoviedb.org/3/{kind}/{id}?append_to_response=credits,release_dates,content_ratings"))?;
+    let json = tmdb_get_json(token, &format!("https://api.themoviedb.org/3/{kind}/{id}?append_to_response=credits,release_dates,content_ratings,images"))?;
     json["id"].as_u64()?;
     let mut info = valor_ui::shell_state::TmdbSeriesInfo {
         tmdb_id: id, media_type: kind.to_string(),

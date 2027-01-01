@@ -333,6 +333,7 @@ impl Poster {
 }
 
 pub struct EpisodeRowData<'a> {
+    pub image: Option<&'a egui::TextureHandle>,
     pub season: u32,
     pub episode: u32,
     pub description: Option<&'a str>,
@@ -367,8 +368,9 @@ impl EpisodeRow {
     ) -> EpisodeRowOutcome {
         let mut outcome = EpisodeRowOutcome::None;
         let w = ui.available_width().max(320.0);
+        let image_width = if ep.image.is_some() { 108. } else { 0. };
         let description = ep.description.map(|text| ui.painter().layout(
-            text.to_owned(), FontId::proportional(12.5), colors::MUTED, w - 90.0,
+            text.to_owned(), FontId::proportional(12.5), colors::MUTED, w - 90.0 - image_width,
         ));
         let row_h = 72.0 + description.as_ref().map_or(0.0, |g| g.size().y);
         let (row_rect, row_resp) =
@@ -403,7 +405,11 @@ impl EpisodeRow {
             paint_focus_ring(ui.painter(), row_rect, radii::ROW);
         }
 
-        let ep_badge_x = row_rect.left() + 18.0;
+        if let Some(image) = ep.image {
+            let rect = Rect::from_min_size(row_rect.min + vec2(10., 9.), vec2(96., 54.));
+            crate::design_tokens::paint_cover_image(ui, image, rect, egui::CornerRadius::same(6));
+        }
+        let ep_badge_x = row_rect.left() + 18.0 + image_width;
         ui.painter().text(
             Pos2::new(ep_badge_x, row_rect.top() + 36.0),
             Align2::LEFT_CENTER,
@@ -1267,7 +1273,7 @@ pub fn show_dashed_create_playlist_card(
 fn unavailable_episode_row_cannot_play_or_prompt_for_a_file() {
     let ctx = egui::Context::default();
     let ep = EpisodeRowData {
-        season: 1, episode: 4, title: "Episode 4", description: None, air_date: None,
+        image: None, season: 1, episode: 4, title: "Episode 4", description: None, air_date: None,
         runtime_mins: Some(59), imdb_rating: None, local_size_bytes: 0,
         local_file_path: Some("http://127.0.0.1:0/valor-zip/stale"),
         local_fingerprint: Some("zip-stale"), is_missing_file: true,

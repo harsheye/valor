@@ -14,7 +14,12 @@ pub(crate) fn art(
     poster: bool,
 ) -> Option<TextureHandle> {
     let info = crate::title_art::info(state, fp, key);
-    let wide = info.and_then(|i| i.backdrop_path.clone());
+    let wide = [info, state.tmdb_library_details.get(fp)]
+        .into_iter().flatten()
+        .filter_map(|i| i.backdrop_path.as_ref())
+        .filter(|path| path.is_file())
+        .min_by_key(|path| !path.file_name().is_some_and(|name| name.to_string_lossy().contains("-original-")))
+        .cloned();
     let tall = info.and_then(|i| i.poster_path.clone());
     let local = crate::media_pages::thumbnail_path(fp);
     let paths = if poster {
@@ -282,6 +287,22 @@ pub(crate) fn lane_range_with_edges(ui:&mut Ui,id:Id,count:usize,cols:usize,h:f3
         .min(max);
     let row = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), h));
     if ui.rect_contains_pointer(row) && max > 0 {
+        if edges {
+            let delta = ui.input_mut(|input| {
+                let dx = input.smooth_scroll_delta.x;
+                input.smooth_scroll_delta.x = 0.;
+                dx
+            });
+            let step = row.width() / cols.max(1) as f32;
+            let distance = ui.data_mut(|d| {
+                let pending = d.get_temp_mut_or_default::<f32>(id.with("wheel"));
+                *pending += delta;
+                let steps = (*pending / step.max(1.)).trunc();
+                *pending -= steps * step;
+                steps as isize
+            });
+            start = start.saturating_add_signed(-distance).min(max);
+        }
         for right in [false, true] {
             if (right && start == max) || (!right && start == 0) {
                 continue;

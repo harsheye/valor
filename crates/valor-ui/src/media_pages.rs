@@ -25,7 +25,7 @@ pub static STILL_FETCH: OnceLock<std::sync::mpsc::SyncSender<String>> = OnceLock
 pub fn still_path_for(image: &str) -> Option<PathBuf> {
     let name = image.strip_prefix('/')?;
     if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) { return None; }
-    Some(cached_thumbnail_dir()?.join("tmdb").join(format!("episode-0-w500-{name}")))
+    Some(cached_thumbnail_dir()?.join("tmdb").join(format!("episode-0-original-{name}")))
 }
 
 pub(crate) fn still(ui: &Ui, image: Option<&str>) -> Option<PathBuf> {
@@ -33,7 +33,8 @@ pub(crate) fn still(ui: &Ui, image: Option<&str>) -> Option<PathBuf> {
     let path = still_path_for(image)?;
     if path.is_file() { return Some(path); }
     request_still_fetch(ui, image);
-    None
+    let legacy = path.with_file_name(format!("episode-0-w500-{}", image.strip_prefix('/')?));
+    legacy.is_file().then_some(legacy)
 }
 
 pub fn request_still_fetch(ui: &Ui, image: &str) {
@@ -3677,8 +3678,13 @@ fn render_series_detail_page(
                 let range = if netflix {
                     crate::showcase::lane_range_with_edges(ui,ui.scope_id().with(("episodes",&item.series_key,active_season)),max_ep as usize,cols,thumb_h,state.settings.skin_id=="vlc")
                 } else { 0..max_ep as usize };
+                let (opacity, offset) = crate::ui_helpers::arke_cue_transition(
+                    ui, ui.scope_id().with(("episode_page", &item.series_key)),
+                    (active_season, range.start, tiles), state.settings_reduce_motion || !vlc_header,
+                );
                 for start in (range.start..range.end).step_by(cols) {
                 ui.horizontal_top(|ui| {
+                    ui.multiply_opacity(opacity);
                     ui.spacing_mut().item_spacing.x=gap;
                     for idx in start..range.end.min(start+cols) {
                         let n=idx as u32+1;
@@ -3690,7 +3696,7 @@ fn render_series_detail_page(
                             let disabled = future || (netflix && ep.is_none());
                             let sense = if disabled { Sense::hover() } else { Sense::click() };
                             let (surface,resp) = ui.allocate_exact_size(Vec2::new(width,thumb_h+44.),sense);
-                            let r = Rect::from_min_size(surface.min, Vec2::new(width,thumb_h));
+                            let r = Rect::from_min_size(surface.min + Vec2::new(0., offset), Vec2::new(width,thumb_h));
                             if !disabled && resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
                             let progress=ep.and_then(|e|positions.get(&e.fingerprint));
                             let watched=progress.is_some_and(|p|p.completed);
@@ -3702,7 +3708,8 @@ fn render_series_detail_page(
                             ui.painter().rect_filled(r,rad,colors::BTN);
                                 if ui.is_rect_visible(r) {
                                     let path=still(ui,detail.and_then(|d|d.still_path.as_deref()))
-                                        .or_else(||ep.and_then(|e|thumbnail_path(&e.fingerprint)));
+                                        .or_else(||ep.and_then(|e|thumbnail_path(&e.fingerprint)))
+                                        .or_else(||tmdb_info.as_ref()?.backdrop_path.clone());
                                     if let Some(t)=path.as_ref().and_then(|p|textures.get_or_request(ui.ctx(),&p.to_string_lossy(),Some(p))) {
                                         if resp.clicked() { crate::motion::origin(ui.ctx(), r, Some(t)); }
                                         paint_cover_image(ui,t,crate::motion::reveal(ui,r),rad);
@@ -3837,6 +3844,12 @@ fn render_series_detail_page(
                 }
             }
 
+            let (opacity, offset) = crate::ui_helpers::arke_cue_transition(
+                ui, ui.scope_id().with(("episode_page", &item.series_key)),
+                (active_season, 0usize, tiles), state.settings_reduce_motion || !vlc_header,
+            );
+            ui.add_space(offset);
+            ui.multiply_opacity(opacity);
             let missing_label = if netflix { "UNAVAILABLE" } else { "MISSING" };
             section_label(ui, &format!("{available_cnt} AVAILABLE · {missing_cnt} {missing_label}"));
             ui.add_space(10.0);
@@ -3882,7 +3895,14 @@ fn render_series_detail_page(
                     })
                 });
 
+                let image = if vlc_header && ui.available_width() >= 540. && ui.cursor().top() < ui.clip_rect().bottom() + 120. {
+                    let path = still(ui, ep_detail.and_then(|d| d.still_path.as_deref()))
+                        .or_else(|| thumbnail_path(&local?.fingerprint))
+                        .or_else(|| tmdb_info.as_ref()?.backdrop_path.clone());
+                    path.and_then(|p| textures.get_or_request(ui.ctx(), &p.to_string_lossy(), Some(&p)).cloned())
+                } else { None };
                 let row_data = EpisodeRowData {
+                    image: image.as_ref(),
                     season: active_season,
                     description: ep_detail.filter(|_| netflix).map(|d| d.overview.trim()).filter(|d| !d.is_empty()),
                     episode: ep_num,

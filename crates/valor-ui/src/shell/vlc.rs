@@ -1013,21 +1013,24 @@ fn videos_page(
 
     let tab_y = hdr.bottom() - 32.;
     let mut tab_x = x0;
+    let strip = Rect::from_min_size(pos2(x0, tab_y), vec2(276., 30.));
+    ui.painter().rect_filled(strip, 3, tk_tabs.bg_b2);
     for (tab, label, tw) in [
-        (LibraryTab::Videos, "Videos", 68.),
-        (LibraryTab::Movies, "Movies", 68.),
-        (LibraryTab::Series, "Series", 64.),
+        (LibraryTab::Videos, "Videos", 92.),
+        (LibraryTab::Movies, "Movies", 92.),
+        (LibraryTab::Series, "Series", 92.),
     ] {
         let tr = Rect::from_min_size(pos2(tab_x, tab_y), vec2(tw, 28.));
         let active_tab = s.library_tab == tab;
         let hit = ui
             .interact(tr, Id::unique(("vlc_right_tab", label)), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
+        if hit.hovered() {
+            ui.painter().rect_filled(tr, 3, tk_tabs.bg_a2);
+        }
         if active_tab {
-            ui.painter().rect_filled(tr, 6, tk_tabs.bg_accent_bright);
-            ui.painter().rect_stroke(tr, 6, Stroke::new(1., tk_tabs.accent_main.gamma_multiply(0.35)), StrokeKind::Inside);
-        } else if hit.hovered() {
-            ui.painter().rect_filled(tr, 6, tk_tabs.bg_a2);
+            ui.painter().rect_filled(Rect::from_min_size(tr.left_bottom() + vec2(8., 0.),
+                vec2(tw - 16., 2.)), 0, tk_tabs.accent_main);
         }
         ui.painter().text(
             tr.center(),
@@ -1040,7 +1043,7 @@ fn videos_page(
             s.library_tab = tab;
             s.library_tab_user_picked = true;
         }
-        tab_x += tw + 6.;
+        tab_x += tw;
     }
 
     let mut filtered: Vec<Card<'_>> = cards.to_vec();

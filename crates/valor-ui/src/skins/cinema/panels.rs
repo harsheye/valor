@@ -149,8 +149,8 @@ pub fn apply_dark_scrollbar_style(ui: &mut Ui, tk: &CinemaTokens) {
     let style = ui.style_mut();
     style.spacing.scroll.floating = false;
     style.spacing.scroll.bar_width = (6.0 * tk.scale).max(4.0);
-    style.spacing.scroll.bar_inner_margin = 2.0 * tk.scale;
-    style.spacing.scroll.bar_outer_margin = 2.0 * tk.scale;
+    style.spacing.scroll.bar_inner_margin = 6.0 * tk.scale;
+    style.spacing.scroll.bar_outer_margin = 0.;
     style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(0x5c, 0x5c, 0x5c);
     style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(0x88, 0x88, 0x88);
     style.visuals.widgets.active.bg_fill = Color32::from_rgb(0xaa, 0xaa, 0xaa);
@@ -1527,12 +1527,22 @@ pub fn render_stats_panel(
             body_ui.set_clip_rect(body_rect);
             apply_dark_scrollbar_style(&mut body_ui, tk);
 
-            ScrollArea::vertical()
+            let height_id = body_ui.scope_id().with("stats_content_height");
+            let content_h = ctx.data(|d| d.get_temp::<f32>(height_id)).unwrap_or_default();
+            let output = panel_wheel_scroll(
+                &mut body_ui,
+                height_id.with("offset"),
+                body_rect,
+                content_h,
+                body_rect.height(),
+                || ScrollArea::vertical()
                         .id_salt("cinema_stats_scroll")
+                        .scroll_source(egui::scroll_area::ScrollSource { mouse_wheel: false, ..Default::default() })
                         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
                         .auto_shrink([false, false])
-                        .max_height(body_rect.height()).show(&mut body_ui, |ui| {
-                    let row_w = (body_rect.width() - tk.px(18.0)).max(160.0);
+                        .max_height(body_rect.height()),
+                |ui| {
+                    let row_w = ui.available_width().min(body_rect.width() - tk.px(18.)).max(1.);
                     let row_h = tk.px(38.0);
                     let font = FontId::proportional(tk.px(21.0));
                     let head_font = FontId::proportional(tk.px(16.5));
@@ -1771,6 +1781,7 @@ pub fn render_stats_panel(
                     }
                 },
             );
+            ctx.data_mut(|d| d.insert_temp(height_id, output.content_size.y));
         });
 
     if download_clicked {

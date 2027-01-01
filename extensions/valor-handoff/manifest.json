@@ -1,18 +1,18 @@
 {
   "manifest_version": 3,
   "name": "Valor Download Handoff",
-  "version": "1.3.1",
-  "description": "Send browser-authorized video downloads directly to Valor for streaming playback.",
+  "version": "1.3.3",
+  "description": "Choose whether to play ZIP and video links in Valor or download them in the browser.",
   "permissions": [
     "downloads",
     "webRequest",
     "cookies",
     "nativeMessaging",
-    "storage"
+    "contextMenus"
   ],
   "host_permissions": [
-    "https://gofile.io/*",
-    "https://*.gofile.io/*"
+    "http://*/*",
+    "https://*/*"
   ],
   "background": {
     "service_worker": "background.js"
@@ -20,5 +20,19 @@
   "action": {
     "default_popup": "popup.html",
     "default_title": "Valor Handoff"
-  }
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "media.js",
+        "chooser.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": true
+    }
+  ]
 }

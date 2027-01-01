@@ -233,10 +233,10 @@ pub fn modal_text_input(
 }
 
 pub fn apply_slim_dark_scrollbar_style(style: &mut egui::Style) {
-    let mut scroll = egui::style::ScrollStyle::floating();
+    let mut scroll = egui::style::ScrollStyle::solid();
     scroll.bar_width = 6.0;
-    scroll.bar_inner_margin = 2.0;
-    scroll.bar_outer_margin = 2.0;
+    scroll.bar_inner_margin = 6.0;
+    scroll.bar_outer_margin = 0.0;
     scroll.handle_min_length = 24.0;
     scroll.foreground_color = false;
     style.spacing.scroll = scroll;
@@ -511,6 +511,14 @@ pub fn arke_glide_rect<K: PartialEq + Clone + Send + Sync + 'static>(
     Some(current)
 }
 
+fn reserve_scroll_gutter(ui: &mut Ui) {
+    let width = (ui.available_width() - 12.).max(1.);
+    ui.set_max_width(width);
+    let mut clip = ui.clip_rect();
+    clip.max.x = clip.right().min(ui.max_rect().right());
+    ui.set_clip_rect(clip);
+}
+
 pub fn slim_vscroll<R>(
     ui: &mut Ui,
     id_salt: impl std::hash::Hash + std::fmt::Debug,
@@ -526,7 +534,10 @@ pub fn slim_vscroll<R>(
     }
     let prev_y_id = ui.make_persistent_id(&id_salt).with("arke_prev_y");
     let prev_y = ui.ctx().data(|d| d.get_temp::<f32>(prev_y_id));
-    let mut out = area.show(ui, |inner_ui| add_contents(inner_ui));
+    let mut out = area.show(ui, |inner_ui| {
+        reserve_scroll_gutter(inner_ui);
+        add_contents(inner_ui)
+    });
     if prev_y.is_some_and(|py| (out.state.clamped_offset().y - py).abs() > 0.5) {
         let now = ui.ctx().input(|i| i.time);
         ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("nf_last_scroll_at"), now));
@@ -552,6 +563,7 @@ pub fn slim_vscroll_rows<R>(
         area = area.vertical_scroll_offset(y);
     }
     let mut out = area.show_rows(ui, row_height_sans_spacing, total_rows, |inner_ui, range| {
+        reserve_scroll_gutter(inner_ui);
         add_contents(inner_ui, range)
     });
     paint_arke_vscrollbar(ui, &mut out);

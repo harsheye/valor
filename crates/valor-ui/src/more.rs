@@ -14,8 +14,14 @@ pub(crate) fn netflix(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp(egui::Id::unique("netflix_menus")).unwrap_or(false))
 }
 
+pub(crate) fn oled(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp(egui::Id::unique("oled_menus")).unwrap_or(false))
+}
+
 pub(crate) fn menu_frame(ctx: &egui::Context) -> Frame {
-    if netflix(ctx) {
+    if oled(ctx) {
+        frame().fill(Color32::BLACK).corner_radius(10).inner_margin(5)
+    } else if netflix(ctx) {
         frame().fill(crate::ui_kit::palette(ctx).bg).stroke(Stroke::NONE).corner_radius(12)
     } else {
         frame()
