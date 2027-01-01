@@ -570,6 +570,7 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
                 tk.text_primary,
             );
             if accessible_button(ui, eps_rect, Id::unique("cinema_end_episodes_btn"), "Episodes", &tk).clicked() {
+                state.queue_tab = !has_series;
                 state.active_panel = Some(CinemaPanel::Episodes);
                 state.scroll_current_ep_into_view = true;
             }
@@ -930,7 +931,7 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
             hover_trigger_rect = Some(as_rect);
         }
 
-        if has_series {
+        {
             rx -= tk.right_group_gap;
 
             rx -= tk.slot_w;
@@ -940,17 +941,23 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
                 ui,
                 eps_rect,
                 Id::unique("cinema_btn_episodes"),
-                "Episodes",
+                if has_series { "Episodes and queue" } else { "Queue" },
                 SlotIcon { icon: CinemaIcon::Episodes, solid: false, active: eps_open },
                 &tk,
                 prefers_reduced,
             );
+            let count = controller.snapshot().queue.len().saturating_sub(controller.snapshot().queue_index + 1);
+            if count > 0 {
+                ui.painter().text(eps_rect.right_top(), Align2::RIGHT_TOP, count.to_string(),
+                    FontId::proportional(tk.px(17.).max(11.)), tk.text_primary);
+            }
             if eps_open {
                 hover_trigger_rect = Some(eps_rect);
             }
             if (eps_resp.clicked() || ui.rect_contains_pointer(eps_rect) && dwell_elapsed(CinemaPanel::Episodes))
                 && !eps_open
             {
+                state.queue_tab = !has_series;
                 state.active_panel = Some(CinemaPanel::Episodes);
                 state.next_preview_clicked = false;
                 state.panel_hover_leave_at = None;
@@ -1127,19 +1134,11 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
                 }
             }
             CinemaPanel::Episodes => {
-                if let Some(ref ser) = series_opt {
-                    active_panel_rect = Some(render_episodes_panel(
-                        &ctx,
-                        win_rect,
-                        &tk,
-                        ser,
-                        controller,
-                        &mut state,
-                        anim,
-                    ));
-                } else if state.active_panel.is_some() {
-                    begin_panel_close(&mut state);
-                }
+                let empty = crate::series_provider::SeriesData::default();
+                active_panel_rect = Some(render_episodes_panel(
+                    &ctx, win_rect, &tk, series_opt.as_deref().unwrap_or(&empty),
+                    controller, &mut state, anim,
+                ));
             }
             CinemaPanel::AudioSubtitles => {
                 active_panel_rect = Some(render_audio_subtitles_panel(
@@ -1991,6 +1990,37 @@ mod tests {
                 });
                 output.textures_delta.clear();
                 if frame == 1 { assert_eq!(output.platform_output.cursor_icon, CursorIcon::PointingHand, "{pos:?}"); }
+            }
+        }
+    }
+
+    #[test]
+    fn movie_queue_shows_now_playing_and_upcoming_without_series() {
+        let ctx = egui::Context::default();
+        let tokens = ShellTokens::from_skin_id("netflix");
+        let mut snap = sample_snapshot("movie.mkv");
+        snap.queue = ["movie.mkv", "next.mkv"].into_iter().map(|title| valor_player::PlayerQueueEntry {
+            title: title.into(), path: title.into(), duration_secs: None,
+        }).collect();
+        let mut player = PlayerUiState::default();
+        let mut state = CinemaState::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 720.));
+        let tk = CinemaTokens::for_viewport(screen, tokens.accent);
+        for frame in 0..3 {
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |_| {
+                let mut send = |_| {};
+                let mut ctrl = PlayerController::new(&snap, &tokens, None, &mut player, None, &mut send);
+                render_episodes_panel(&ctx, screen, &tk, &Default::default(), &mut ctrl, &mut state, 1.);
+            });
+            output.textures_delta.clear();
+            if frame == 2 {
+                let labels: Vec<_> = output.shapes.iter().filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text()), _ => None,
+                }).collect();
+                for label in ["Queue (2)", "NOW PLAYING", "UP NEXT", "+ Add media", "next.mkv"] {
+                    assert!(labels.contains(&label), "{labels:?}");
+                }
+                assert!(!labels.contains(&"Episodes"));
             }
         }
     }

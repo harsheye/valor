@@ -732,6 +732,7 @@ pub struct ShellState {
     pub server_libraries: Vec<ServerLibraryItem>,
     pub active_server_lib_id: Option<String>,
     pub server_items: Vec<ServerMediaItem>,
+    pub removed_from_library: HashSet<String>,
     pub history_metadata: HashMap<String, valor_core::models::MediaItem>,
     pub network_tiles: std::collections::HashMap<String, valor_core::models::MediaItem>,
     pub all_remote_items: Vec<ServerMediaItem>,
@@ -1126,6 +1127,7 @@ impl ShellState {
             server_libraries: Vec::new(),
             active_server_lib_id: None,
             server_items: Vec::new(),
+            removed_from_library: Default::default(),
             history_metadata: Default::default(),
             network_tiles: Default::default(),
             all_remote_items: Vec::new(),
@@ -1643,6 +1645,7 @@ impl ShellState {
         }
         let mut known:HashSet<_>=active.iter().map(|m|m.fingerprint.clone()).collect();
         active.extend(self.network_tiles.values().filter(|m| !m.file_path.contains("/valor-zip/") && known.insert(m.fingerprint.clone())).cloned());
+        active.retain(|item| !self.removed_from_library.contains(&item.fingerprint));
         let mut overrides = self.tmdb_overrides.clone();
         for item in active.iter().filter(|item| item.peer_metadata.is_some()) {
             overrides.remove(&item.fingerprint);
@@ -2018,7 +2021,7 @@ impl ShellState {
     }
 
     pub fn is_item_visible(&self, item: &valor_core::models::MediaItem) -> bool {
-        if item.is_missing {
+        if item.is_missing || self.removed_from_library.contains(&item.fingerprint) {
             return false;
         }
         let low = item.file_path.to_lowercase();

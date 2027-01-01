@@ -598,7 +598,7 @@ fn media_menu(
                     target_path: file_path.into(),
                 });
             }
-            if !fingerprint.is_empty() && entry(ui, "fix-match", "Fix match…") {
+            if !fingerprint.is_empty() && entry(ui, "fix-match", "Change TMDB…") {
                 selected = Some(ShellAction::ChangeTmdb(fingerprint.into()));
             }
             separator(ui);
@@ -2040,7 +2040,7 @@ fn render_series_grid(
                             );
                             egui::Popup::menu(&d_resp).gap(7.).frame(crate::more::menu_frame(ui.ctx())).show(|ui| {
                                 crate::more::begin(ui, 224., 36.);
-                                if crate::more::row(ui, "fix-match", "Fix match…") {
+                                if crate::more::row(ui, "fix-match", "Change TMDB…") {
                                     *_action = ShellAction::ChangeTmdb(item.primary_fingerprint.clone());
                                     ui.close();
                                 }
@@ -3039,7 +3039,15 @@ pub(crate) fn detail_popup(ui: &mut Ui, width: f32, height: f32, rows: impl FnOn
         if popup.is_open() || resp.hovered() {
             ui.painter().circle_filled(r.center(), 18., crate::more::HOVER);
         }
-        crate::more::actions(ui, &resp, width, height, rows);
+        crate::more::dots(ui.painter(), r.center(), if popup.is_open() { 1. } else { 0. });
+        let screen = ui.ctx().content_rect();
+        let room = (screen.bottom() - r.bottom()).max(r.top() - screen.top());
+        popup.width(width).frame(crate::more::menu_frame(ui.ctx())).show(|menu| {
+            menu.set_width(width);
+            menu.spacing_mut().item_spacing = egui::vec2(0., 2.);
+            egui::ScrollArea::vertical().max_height((room - 28.).max(40.).min(height))
+                .auto_shrink([false, true]).show(menu, rows);
+        });
         return;
     }
     let active = popup.is_open() || resp.hovered() || resp.has_focus();
@@ -3063,8 +3071,8 @@ pub(crate) fn detail_menu(
     selected_info: &mut Option<String>,
     action: &mut ShellAction,
 ) {
-    detail_popup(ui, 224., 166., |ui| {
-        crate::more::begin(ui,224.,if movie.is_some(){166.}else{36.});
+    detail_popup(ui, 224., 212., |ui| {
+        crate::more::begin(ui,224.,if movie.is_some(){212.}else{82.});
         let row=crate::more::row;
         if let Some((item, watched)) = movie {
             if row(ui, "check", if watched { "Mark as unwatched" } else { "Mark as watched" }) {
@@ -3088,8 +3096,12 @@ pub(crate) fn detail_menu(
             ui.painter().hline(line.x_range().shrink(8.), line.center().y,
                 Stroke::new(1., Color32::from_white_alpha(44)));
         }
-        if row(ui, "fix-match", "Fix match…") {
+        if row(ui, "fix-match", "Change TMDB…") {
             *action = ShellAction::ChangeTmdb(fp.into());
+            ui.close();
+        }
+        if row(ui, "trash", "Remove from library") {
+            *action = ShellAction::RemoveFromLibrary(fp.into());
             ui.close();
         }
     });
@@ -3798,6 +3810,15 @@ fn render_series_detail_page(
                                 ui.painter().rect_stroke(r,rad,Stroke::new(if netflix {2.0} else {1.0},ring_col),StrokeKind::Inside);
                             } else if netflix {
                                 ui.painter().rect_stroke(r,rad,Stroke::new(1.0,Color32::from_white_alpha(20)),StrokeKind::Inside);
+                            }
+                            if let Some(e) = ep.filter(|_| crate::more::oled(ui.ctx())) {
+                                let add = Rect::from_center_size(r.right_top()+egui::vec2(-22.,22.), Vec2::splat(34.));
+                                let hit = ui.interact(add, resp.id.with("enqueue"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                                ui.painter().circle_filled(add.center(), 17., Color32::from_black_alpha(210));
+                                crate::icons::paint_asset(ui.painter(), add.shrink(7.), "queue", Color32::WHITE);
+                                if crate::more::action_tip(hit, "Add to queue").clicked() {
+                                    action = ShellAction::EnqueueMedia(vec![e.file_path.clone().into()]);
+                                }
                             }
                                 if resp.clicked() && !(vlc_skin && ui.data(|d|d.get_temp::<bool>(egui::Id::unique("vlc_episode_arrow")).unwrap_or(false))) {
                                     if let Some(e)=ep {action=ShellAction::PlayMedia(e.file_path.clone().into());}

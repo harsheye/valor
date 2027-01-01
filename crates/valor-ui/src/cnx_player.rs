@@ -1382,7 +1382,7 @@ pub fn show_cnx_player(
         match pk {
             PanelKind::Viewing => show_viewing_panel(ui, (p_rect, layout.is_sheet), snapshot, state, &mut action, command_sender, panel_just_opened),
             PanelKind::SubsAudio => show_subs_audio_panel(ui, (p_rect, layout.is_sheet), snapshot, state, &mut action, command_sender, panel_just_opened),
-            PanelKind::Queue => show_queue_panel(ui, p_rect, layout.is_sheet, snapshot, state, command_sender, panel_just_opened),
+            PanelKind::Queue => show_queue_panel(ui, p_rect, layout.is_sheet, snapshot, state, &mut action, command_sender, panel_just_opened),
             PanelKind::Bookmarks => show_bookmarks_popover(ui, p_rect, snapshot, state, &mut action, command_sender, panel_just_opened),
         }
     }
@@ -2436,6 +2436,7 @@ fn show_queue_panel(
     is_sheet: bool,
     snapshot: &PlayerSnapshot,
     state: &mut PlayerUiState,
+    action: &mut PlayerUiAction,
     command_sender: &mut dyn FnMut(PlayerCommand),
     just_opened: bool,
 ) {
@@ -2472,7 +2473,16 @@ fn show_queue_panel(
                     if clr_resp.clicked() { state.panel = None; }
                 });
             });
-            cui.add_space(12.0);
+            cui.horizontal(|ui| {
+                if ui.button("+ Add media").clicked() {
+                    action.choose_queue_source = true;
+                    state.panel = None;
+                }
+                if ui.button("Clear upcoming").clicked() {
+                    command_sender(PlayerCommand::ClearQueue { token: snapshot.token });
+                }
+            });
+            cui.add_space(8.0);
 
             let total = snapshot.queue.len();
             egui::ScrollArea::vertical().max_height(cui.available_height()).auto_shrink([false, false]).show_rows(&mut cui, 68.0, total, |ui, range| {
@@ -2512,7 +2522,7 @@ fn show_queue_panel(
                         ui.painter().text(badge_r.center(), Align2::CENTER_CENTER, fmt_time_hms(dur_val, false), font_mono(10.0), TEXT_PRIMARY);
                     }
 
-                    let text_max_w = (rr.width() - 96.0).max(40.0);
+                    let text_max_w = (rr.width() - 168.0).max(40.0);
                     let g1 = layout_single_line(ui.ctx(), &item.title, font_outfit_semibold(13.0), TEXT_PRIMARY, text_max_w);
                     ui.painter().with_clip_rect(rr).galley(pos2(thumb_r.right() + 12.0, rr.top() + 10.0), g1, TEXT_PRIMARY);
                     let sub = if is_cur {
@@ -2523,7 +2533,9 @@ fn show_queue_panel(
                     let g2 = layout_single_line(ui.ctx(), &sub, font_outfit_regular(12.0), if is_cur { ACCENT } else { TEXT_SECONDARY }, text_max_w);
                     ui.painter().with_clip_rect(rr).galley(pos2(thumb_r.right() + 12.0, rr.top() + 33.0), g2, TEXT_SECONDARY);
 
-                    if r_resp.clicked() {
+                    if let Some(cmd) = crate::player_ui::queue_row_controls(ui, rr, idx, snapshot) {
+                        command_sender(cmd);
+                    } else if r_resp.clicked() {
                         command_sender(PlayerCommand::JumpToQueue { token: snapshot.token, index: idx });
                     }
                     ui.add_space(8.0);

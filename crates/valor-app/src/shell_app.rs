@@ -9,6 +9,8 @@ mod segments;
 mod network_titles;
 mod trakt_watch;
 mod network;
+mod queue_sources;
+mod focus_click;
 mod torrent_ui;
 mod mounts;
 pub(crate) mod offline;
@@ -1245,12 +1247,14 @@ impl ValorShellApp {
             app.state.notify("Library unavailable", "Changes will be lost when Valor closes".to_owned());
         }
         app.reload_playlists();
+        if let Ok(Some(raw)) = app.db.get_kv("removed-library-items-v1") {
+            app.state.removed_from_library = serde_json::from_str(&raw).unwrap_or_default();
+        }
         app.restore_archives();
         app.restore_torrents();
         app.state.torrent_cache_bytes = app.torrent.cache_size_bytes();
         app.restore_link_stats();
         app.restore_live_temp_links();
-        app.rebuild_network_tiles();
         app.sound.series_tracks.load(&app.db);
         let watched: std::collections::HashSet<_> = app.sessions.iter().map(|s|s.fingerprint.clone()).collect();
         for fp in watched {
@@ -1258,6 +1262,7 @@ impl ValorShellApp {
                 if let Ok(saved)=serde_json::from_str(&raw) { app.state.history_metadata.insert(fp,saved); }
             } else { app.remember_history_media(&fp); }
         }
+        app.rebuild_network_tiles();
         app.link_library_episodes();
         app.state.discovered_media = arrivals::pending(&app.db, &app.items);
         app.last_tmdb_enabled = app.state.settings.tmdb_enabled;
@@ -1343,7 +1348,9 @@ impl ValorShellApp {
     }
 
     pub fn new_with_launch(mut launch_paths: Vec<PathBuf>, ctx: egui::Context) -> Self {
-        let mut app = Self::with_player(PlayerService::with_frame_notifications(move || ctx.request_repaint()));
+        let repaint = ctx.clone();
+        let mut app = Self::with_player(PlayerService::with_frame_notifications(move || repaint.request_repaint()));
+        ctx.add_plugin(focus_click::FocusClicks::new(app.player.snapshot()));
         if launch_paths.is_empty() && app.state.root_folders.is_empty()
             && matches!(app.db.get_kv("quick-tour-v1"), Ok(None)) {
             app.state.tour.start();
@@ -1635,6 +1642,7 @@ impl ValorShellApp {
             snapshot.state,
             PlaybackState::Loading | PlaybackState::Buffering | PlaybackState::Seeking | PlaybackState::Error
         );
+        self.network.release_queued_archives(&mut self.state);
         if self.state.settings.network_cache.retention_minutes == 0 {
             self.network.stream = None;
             self.network.refresh_availability(&mut self.state);
@@ -3883,7 +3891,7 @@ impl eframe::App for ValorShellApp {
         self.sound.update(ui.ctx(), &self.player, &mut self.state);
         self.handle_media_input(ui.ctx());
         ui.ctx().all_styles_mut(|s| {
-            s.interaction.tooltip_delay = 31_536_000.;
+            s.interaction.tooltip_delay = 3.;
             s.interaction.tooltip_grace_time = 0.;
         });
         let ctx = ui.ctx().clone();
@@ -4640,6 +4648,7 @@ impl eframe::App for ValorShellApp {
             .and_then(|(_, route)| route.split('/').next());
         let torrent_playback = torrent_hash.is_some();
         if source.starts_with("http://127.0.0.1:") && source.contains("/valor-zip/") {
+            self.network.activate_queued_archive(source);
             if let Some(stream) = &self.network.stream {
                 if stream.access_denied(source) {
                     snapshot.state = PlaybackState::Error;
@@ -4717,6 +4726,29 @@ impl eframe::App for ValorShellApp {
                 entry.title = title.clone();
             }
             snapshot.title = Some(title);
+        }
+        // Reuse cached artwork and catalog names for queue entries with opaque URLs.
+        let queue_visible = self.player_ui.panel == Some(valor_ui::player_ui::PlayerPanel::Queue)
+            || (self.state.settings.skin_id == "netflix" && ctx.data(|d| d
+                .get_temp::<valor_ui::skins::cinema::panels::CinemaState>(egui::Id::unique("cinema_skin_state"))
+                .is_some_and(|s| s.active_panel == Some(valor_ui::skins::cinema::panels::CinemaPanel::Episodes))));
+        if queue_visible {
+            self.player_ui.queue_thumbnails.clear();
+            for entry in snapshot.queue.iter_mut() {
+                let Some(path) = entry.path.to_str() else { continue };
+                let cache = &self.state.library_cache;
+                let Some(item) = cache.path_index.get(path).and_then(|idx| cache.active_items.get(*idx)) else { continue };
+                entry.title = match (item.season_number, item.episode_number) {
+                    (Some(s), Some(e)) => format!("{} · S{s:02}E{e:02}", item.series_id.as_ref().unwrap_or(&item.title)),
+                    _ => item.title.clone(),
+                };
+                if let Some(image) = self.state.tmdb_library_details.get(&item.fingerprint)
+                    .and_then(|info| info.backdrop_path.as_ref().or(info.poster_path.as_ref())) {
+                    if let Some(tex) = self.textures.get_or_request(&ctx, &format!("queue:{}", image.display()), Some(image)) {
+                        self.player_ui.queue_thumbnails.insert(entry.path.clone(), (tex.id(), Some(item.duration)));
+                    }
+                }
+            }
         }
         self.update_trakt_presence(&snapshot);
         self.player_ui.skip_secs = self.state.settings.skip_secs.max(1) as f64;
@@ -6351,6 +6383,7 @@ impl eframe::App for ValorShellApp {
                 }
                 self.media_source_dialog(&ctx, false);
             }
+            self.queue_sources(&ctx, action.choose_queue_source, &mut action.add_to_queue);
             if action.add_to_queue {
                 if let Some(mut paths) = rfd::FileDialog::new()
                     .add_filter(
@@ -6522,6 +6555,19 @@ impl eframe::App for ValorShellApp {
                 ctx.request_repaint();
             }
             return;
+        }
+
+        if (!in_player || separate) && !ctx.egui_wants_keyboard_input() && !self.state.search_focused
+            && self.file_dialog.is_none() && self.matcher.is_none() && self.stream_bar.is_none()
+            && !self.network.busy() && !self.state.in_settings() && !egui::Popup::is_any_open(&ctx)
+            && !self.state.tour.active() && self.state.selected_media_info.is_none()
+            && ctx.input_mut(|i| i.modifiers.is_none() && i.consume_key(egui::Modifiers::NONE, egui::Key::H))
+        {
+            self.state.close_popup();
+            self.state.netflix_detail = None;
+            self.state.selected_series = None;
+            self.state.history_search.clear();
+            self.apply_shell_action(ShellAction::SelectNav(NavItem::History), &ctx);
         }
 
         if !ctx.egui_wants_keyboard_input() && self.matcher.is_none() && self.file_dialog.is_none()
@@ -7227,17 +7273,70 @@ impl ValorShellApp {
         self.presence.update(&mut self.state, ctx, activity, true);
     }
 
+    fn playlist_media_paths(&self, ids: &[String]) -> Vec<PathBuf> {
+        ids.iter()
+            .filter_map(|key| {
+                self.items
+                    .iter()
+                    .find(|i| {
+                        i.id == *key
+                            || i.fingerprint == *key
+                            || i.file_path.eq_ignore_ascii_case(key)
+                    })
+                    .map(|i| PathBuf::from(&i.file_path))
+                    .or_else(|| {
+                        if key.starts_with("item-") {
+                            let path = self.db.get_kv(&format!("playlist-path/{key}"))
+                                .map_err(|e| tracing::warn!(%e, "Could not resolve playlist path"))
+                                .ok()??;
+                            if valor_core::network_history::is_network(&path) {
+                                return Some(PathBuf::from(path));
+                            }
+                            return self.items.iter().find(|i| i.file_path == path)
+                                .map(|i| PathBuf::from(&i.file_path))
+                                .or_else(|| {
+                                    let p = PathBuf::from(&path);
+                                    p.is_file().then_some(p)
+                                });
+                        }
+                        if valor_core::network_history::is_network(key) {
+                            return Some(PathBuf::from(key));
+                        }
+                        let p = PathBuf::from(key);
+                        p.is_file().then_some(p)
+                    })
+            })
+            .collect()
+    }
+
+    fn save_library_exclusions(&mut self, removed: std::collections::HashSet<String>, message: &'static str) {
+        let Ok(raw) = serde_json::to_string(&removed) else { return };
+        if let Err(error) = self.db.set_kv("removed-library-items-v1", &raw) {
+            self.persistence_error("Could not update library", error);
+            return;
+        }
+        self.state.removed_from_library = removed;
+        self.state.netflix_detail = None;
+        self.state.selected_series = None;
+        self.state.bump_data_revision();
+        self.state.ensure_library_models(&self.items, &self.positions);
+        self.state.notify(message, "Files and watch history kept.");
+    }
+
     fn apply_shell_action(&mut self,action:ShellAction,ctx:&egui::Context) {
         match action {
             ShellAction::ChangeTmdb(ref fp) | ShellAction::MapEpisode(ref fp) => {
                 let map_only = matches!(action, ShellAction::MapEpisode(_));
                 let fp = fp.clone();
                 let catalog = &self.state.library_cache.active_items;
-                let source_items: Vec<_> = if catalog.is_empty() {
+                let mut source_items: Vec<_> = if catalog.is_empty() {
                     self.items.clone()
                 } else {
                     catalog.iter().cloned().collect()
                 };
+                if !source_items.iter().any(|it| it.fingerprint == fp) {
+                    source_items.extend(self.state.history_metadata.get(&fp).cloned());
+                }
                 if let Some(item) = self.items.iter().chain(source_items.iter()).find(|it| it.fingerprint == fp) {
                     let direct = valor_core::network_history::is_network(&fp) || self.state.network_tiles.contains_key(&fp);
                     let mut picker = TmdbPicker { query: item.title.clone(), files: vec![fp.clone()], ..Default::default() };
@@ -7377,14 +7476,7 @@ impl ValorShellApp {
                 self.music.separate(&mut paths,true);
                 if !paths.is_empty() {
                     let snap = self.player.snapshot().read().clone();
-                    if snap.state == PlaybackState::Idle {
-                        self.open_explicit_queue(paths);
-                    } else {
-                        let _ = self.player.send(PlayerCommand::Enqueue {
-                            token: snap.token,
-                            paths,
-                        });
-                    }
+                    self.enqueue_media_paths(paths, &snap);
                 }
             }
             ShellAction::PlayMediaFromMiniBar {
@@ -7645,6 +7737,28 @@ impl ValorShellApp {
                 self.state.selected_nav = nav;
                 self.state.selected_folder = None;
             }
+            ShellAction::RestoreToLibrary(fp) => {
+                let mut removed = self.state.removed_from_library.clone();
+                removed.remove(&fp);
+                self.save_library_exclusions(removed, "Restored to library");
+            }
+            ShellAction::RemoveFromLibrary(fp) => {
+                let catalog = &self.state.library_cache;
+                let mut removed = self.state.removed_from_library.clone();
+                let mut ids = vec![fp.clone()];
+                // A history row represents one episode. A library series card represents the whole show.
+                if self.state.selected_nav != NavItem::History {
+                    if let Some(series) = catalog.series.iter().find(|s| s.episodes.iter().any(|e| e.fingerprint == fp)) {
+                        ids.extend(series.episodes.iter().map(|e| e.fingerprint.clone()));
+                    }
+                }
+                let keys: std::collections::HashSet<_> = ids.iter()
+                    .filter_map(|id| catalog.source_key_by_fp.get(id)).collect();
+                removed.extend(catalog.source_key_by_fp.iter()
+                    .filter(|(_, key)| keys.contains(*key)).map(|(id, _)| id.clone()));
+                removed.extend(ids);
+                self.save_library_exclusions(removed, "Removed from library");
+            }
             ShellAction::RemoveFolder(path) => {
                 self.pending_remove = Some(path);
             }
@@ -7823,41 +7937,7 @@ impl ValorShellApp {
             }
             ShellAction::PlayPlaylist(playlist_id) => {
                 if let Some(mut coll) = self.playlist(&playlist_id) {
-                    let mut paths: Vec<PathBuf> = coll
-                        .item_ids
-                        .iter()
-                        .filter_map(|key| {
-                            self.items
-                                .iter()
-                                .find(|i| {
-                                    i.id == *key
-                                        || i.fingerprint == *key
-                                        || i.file_path.eq_ignore_ascii_case(key)
-                                })
-                                .map(|i| PathBuf::from(&i.file_path))
-                                .or_else(|| {
-                                    if key.starts_with("item-") {
-                                        let path = self.db.get_kv(&format!("playlist-path/{key}"))
-                                            .map_err(|e| tracing::warn!(%e, "Could not resolve playlist path"))
-                                            .ok()??;
-                                        if valor_core::network_history::is_network(&path) {
-                                            return Some(PathBuf::from(path));
-                                        }
-                                        return self.items.iter().find(|i| i.file_path == path)
-                                            .map(|i| PathBuf::from(&i.file_path))
-                                            .or_else(|| {
-                                                let p = PathBuf::from(&path);
-                                                p.is_file().then_some(p)
-                                            });
-                                    }
-                                    if valor_core::network_history::is_network(key) {
-                                        return Some(PathBuf::from(key));
-                                    }
-                                    let p = PathBuf::from(key);
-                                    p.is_file().then_some(p)
-                                })
-                        })
-                        .collect();
+                    let mut paths = self.playlist_media_paths(&coll.item_ids);
                     self.music.separate(&mut paths,false);
                     if !paths.is_empty() {
                         coll.last_played_at = Some(chrono::Utc::now());
@@ -10212,7 +10292,7 @@ impl TmdbPicker {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 3.;
                 ui.label(RichText::new("TMDB METADATA").size(10.5).strong().color(accent));
-                ui.label(RichText::new("Change TMDB match").size(20.).strong().color(Color32::WHITE));
+                ui.label(RichText::new("Change TMDB").size(20.).strong().color(Color32::WHITE));
                 let scope = if self.files.len() == 1 {
                     "Applies to 1 item".to_owned()
                 } else {

@@ -1132,7 +1132,8 @@ fn circle_action_button(
     active: bool,
     tint: Color32,
 ) -> bool {
-    let (r, resp) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::click());
+    let (_, r) = ui.allocate_space(vec2(40.0, 40.0));
+    let resp = ui.interact(r, id, Sense::click());
     let resp = crate::more::action_tip(resp.on_hover_cursor(CursorIcon::PointingHand), tooltip);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tooltip));
     if crate::more::netflix(ui.ctx()) {
@@ -1479,10 +1480,11 @@ mod tests {
             for down in [true, false] { frame(Some((pos2(20., 20.), down))); }
             frame(None);
             let (_, labels) = frame(None);
-            assert!(labels.contains_key("Fix match…"), "{labels:?}");
+            assert!(labels.contains_key("Change TMDB…"), "{labels:?}");
+            assert!(labels.contains_key("Remove from library"));
             assert_eq!(labels.contains_key("File info"), !series);
             assert_eq!(labels.keys().any(|s| s.starts_with("Show in ")), !series && !remote);
-            let at = labels[if series { "Fix match…" } else { "Mark as watched" }];
+            let at = labels[if series { "Change TMDB…" } else { "Mark as watched" }];
             frame(Some((at, true)));
             let (action, _) = frame(Some((at, false)));
             assert_eq!(action, if series { ShellAction::ChangeTmdb("menu".into()) }

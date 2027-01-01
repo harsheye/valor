@@ -420,7 +420,8 @@ impl EpisodeRow {
 
         let btn_w = if has_playable_file { 108.0 } else if !ep.is_unaired && !ep.unavailable { 126.0 } else { 0.0 };
         let rating_w = if ep.imdb_rating.is_some_and(|r| r > 0.0) { 64.0 } else { 0.0 };
-        let right_reserved = btn_w + rating_w + 36.0;
+        let queue_w = if crate::more::oled(ui.ctx()) && has_playable_file { 38. } else { 0. };
+        let right_reserved = btn_w + rating_w + 36.0 + queue_w;
 
         let text_x = ep_badge_x + 48.0;
         if let Some(g) = description {
@@ -497,7 +498,16 @@ impl EpisodeRow {
             );
         }
 
-        let right_edge = row_rect.right() - 14.0;
+        let right_edge = row_rect.right() - 14.0 - queue_w;
+        if let Some(path) = ep.local_file_path.filter(|_| queue_w > 0.) {
+            let add = Rect::from_center_size(Pos2::new(right_edge + 23., row_rect.top()+34.), Vec2::splat(32.));
+            let hit = ui.interact(add, row_resp.id.with("enqueue"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+            crate::icons::paint_asset(ui.painter(), add.shrink(6.), "queue", Color32::WHITE);
+            if crate::more::action_tip(hit, "Add to queue").clicked() {
+                *shell_action = ShellAction::EnqueueMedia(vec![PathBuf::from(path)]);
+                return outcome;
+            }
+        }
         let btn_rect = if btn_w > 0.0 {
             let r = Rect::from_min_size(
                 Pos2::new(right_edge - btn_w, row_rect.top() + 14.0),
