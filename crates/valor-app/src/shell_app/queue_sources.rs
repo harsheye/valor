@@ -1,10 +1,17 @@
 use super::*;
+mod library;
+mod dialog;
+#[cfg(test)]
+mod tests;
 
 #[derive(Default)]
 pub(super) struct QueuePicker {
     tab: usize,
     query: String,
     link: String,
+    library: library::Library,
+    playlist: Option<String>,
+    error: Option<&'static str>,
 }
 
 impl ValorShellApp {
@@ -15,6 +22,40 @@ impl ValorShellApp {
         let Some(mut picker) = self.network.queue_picker.take() else {
             return;
         };
+        if matches!(self.state.settings.skin_id.as_str(), "netflix" | "oled-black") {
+            match picker.dialog(ctx, &self.state, &mut self.textures) {
+                dialog::Action::Close => return,
+                dialog::Action::Files => {
+                    *files = true;
+                    return;
+                }
+                dialog::Action::Add if picker.tab == 2 => {
+                    tracing::debug!("Inspecting queue link");
+                    self.network.queue_link(picker.link.trim().to_owned());
+                    return;
+                }
+                dialog::Action::Add => {
+                    let paths = if picker.tab == 0 {
+                        picker.library.paths()
+                    } else {
+                        self.state.playlists.iter()
+                            .find(|list| Some(&list.id) == picker.playlist.as_ref())
+                            .map(|list| self.playlist_media_paths(&list.item_ids))
+                            .unwrap_or_default()
+                    };
+                    if !paths.is_empty() {
+                        tracing::debug!(count = paths.len(), tab = picker.tab, "Adding media to queue");
+                        self.apply_shell_action(ShellAction::EnqueueMedia(paths), ctx);
+                        return;
+                    }
+                    tracing::warn!(tab = picker.tab, "Queue selection has no available media");
+                    picker.error = Some("No available media in this selection");
+                }
+                dialog::Action::Keep => {}
+            }
+            self.network.queue_picker = Some(picker);
+            return;
+        }
         let mut paths = Vec::new();
         let mut inspect = false;
         let mut close = false;

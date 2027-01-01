@@ -5800,6 +5800,7 @@ impl eframe::App for ValorShellApp {
             self.player_ui.ambiance_glow = self.state.settings.ambiance_glow;
             self.player_ui.hdr_tm_enabled = self.state.settings.tone_mapping_mode != "clip";
             self.player_ui.vlc_subtitle_gap = self.state.settings.vlc_subtitle_gap.clamp(4, 44);
+            self.player_ui.oled_queue = self.state.settings.skin_id == "oled-black";
             self.player_ui.player_skin = if self.state.settings.skin_id.eq_ignore_ascii_case("netflix") {
                 "cinema".to_string()
             } else if self.state.settings.skin_id.eq_ignore_ascii_case("vlc") {
