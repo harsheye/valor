@@ -38,6 +38,7 @@ pub(super) fn probe_events(url: &str, range: &str, max_bytes: usize, read_only_i
         .get(url)
         .header("Accept-Encoding", "identity")
         .header("Range", range);
+    let req = crate::disk_cache::apply_reqwest_headers(req, url, url);
     let stop = stop.cloned().unwrap_or_default();
     let mut probe = Request::new(0, false);
     probe.stopped = stop.clone();
@@ -259,6 +260,7 @@ impl Archive {
             .get(&self.url)
             .header("Accept-Encoding", "identity")
             .header("Range", format!("bytes={start}-{end}"));
+        req = crate::disk_cache::apply_reqwest_headers(req, &self.url, &self.url);
         if let Some(tag) = &self.tag {
             if !tag.starts_with("W/") {
                 req = req.header("If-Range", tag);

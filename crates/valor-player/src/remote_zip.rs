@@ -437,7 +437,14 @@ fn inspect_direct_media(url: String, archive: &dyn Fn(), stop: PreviewCancel, se
             size_bytes: None,
         }));
     }
-    let startup_range = "bytes=0-";
+    // Drive can serve a confirmation page for open-ended ranges on large downloads.
+    let startup_range = if u.host_str() == Some("drive.usercontent.google.com")
+        && u.path() == "/download"
+    {
+        "bytes=0-31"
+    } else {
+        "bytes=0-"
+    };
     let mut last_error = CONNECTION;
     let started = std::time::Instant::now();
     for (attempt, delay) in [0u64, 250, 1000].into_iter().enumerate() {
