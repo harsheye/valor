@@ -254,7 +254,7 @@ impl Controls<'_> {
                 self.action = ArchiveAction::ChangeMatch(title.to_owned());
             }
         }
-        crate::media_pages::detail_popup(ui).show(|ui| {
+        crate::media_pages::detail_popup(ui, 224., 80., |ui| {
             crate::more::begin(ui, 224., 80.);
             if crate::more::row(ui, "plus", add_label) {
                 self.action = ArchiveAction::AddPart;

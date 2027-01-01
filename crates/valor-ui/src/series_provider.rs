@@ -200,12 +200,7 @@ fn append_unavailable_tmdb_episodes(
             number: *e_num,
             title,
             description: detail.overview.clone(),
-            thumbnail_url: detail
-                .still_path
-                .as_deref()
-                .and_then(crate::media_pages::still_path_for)
-                .map(|p| p.to_string_lossy().to_string())
-                .or_else(|| detail.still_path.clone()),
+            thumbnail_url: detail.still_path.clone(),
             duration: detail.runtime_mins.map(|m| m as f64 * 60.0).unwrap_or(0.0),
             resume_position: 0.0,
             watched_fraction: 0.0,
@@ -272,11 +267,8 @@ pub fn build_series_data(
             if let Some(name) = r.episode_title.as_ref().filter(|n| !n.is_empty()) {
                 title.clone_from(name);
             }
-            let thumb_url = tmdb_ep
-                .and_then(|d| d.still_path.as_deref())
-                .and_then(crate::media_pages::still_path_for)
-                .filter(|p| p.is_file())
-                .map(|p| p.to_string_lossy().to_string())
+            let thumb_url = tmdb_ep.and_then(|d| d.still_path.clone())
+                .filter(|url| !url.trim().is_empty())
                 .or_else(|| r.thumb_url.clone());
 
             by_season.entry(s_num).or_default().push(EpisodeInfo {
@@ -336,17 +328,10 @@ pub fn build_series_data(
             compute_progress(&item.fingerprint, item.duration, positions);
         let tmdb_ep = tmdb.and_then(|t| t.episode_details.get(&(s_num, e_num)));
         let (title, description) = episode_text(tmdb, s_num, e_num, &item.title);
-        let thumb_url = tmdb_ep
-            .and_then(|d| d.still_path.as_deref())
-            .and_then(crate::media_pages::still_path_for)
-            .filter(|p| p.is_file())
-            .or_else(|| crate::media_pages::thumbnail_path(&item.fingerprint))
-            .map(|p| p.to_string_lossy().to_string())
-            .or_else(|| {
-                tmdb_ep
-                    .and_then(|d| d.still_path.clone())
-                    .filter(|sp| !sp.trim().is_empty())
-            });
+        let thumb_url = tmdb_ep.and_then(|d| d.still_path.clone())
+            .filter(|url| !url.trim().is_empty())
+            .or_else(|| crate::media_pages::thumbnail_path(&item.fingerprint)
+                .map(|p| p.to_string_lossy().into_owned()));
 
         by_season.entry(s_num).or_default().push(EpisodeInfo {
             id: item.file_path.clone(),
@@ -421,7 +406,7 @@ fn finish_series(
 #[test]
 fn current_copy_wins_and_metadata_only_episodes_are_skipped() {
     let mut tmdb = TmdbSeriesInfo::default();
-    tmdb.episode_details.insert((1, 2), Default::default());
+    tmdb.episode_details.entry((1, 2)).or_default().still_path = Some("/uncached.jpg".into());
     let episode = |number, title: &str, is_current| EpisodeInfo {
         number, title: title.into(), is_current, is_available: true, ..Default::default()
     };
@@ -431,5 +416,6 @@ fn current_copy_wins_and_metadata_only_episodes_are_skipped() {
     assert_eq!(result.current_episode_title, "Playing");
     assert_eq!(result.seasons[0].episodes.len(), 3);
     assert!(!result.seasons[0].episodes[1].is_available);
+    assert_eq!(result.seasons[0].episodes[1].thumbnail_url.as_deref(), Some("/uncached.jpg"));
     assert_eq!(result.next_episode.unwrap().number, 3);
 }

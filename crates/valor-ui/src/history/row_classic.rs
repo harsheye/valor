@@ -130,8 +130,8 @@ pub fn render_history_row(
     let dots_rect = Rect::from_min_size(pos2(ax, act_y), vec2(dots_w, btn_h));
     let dots_resp = ui
         .interact(dots_rect, ui.scope_id().with(("dots", &item.session_id)), Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text("More options");
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    crate::more::action_help(&dots_resp, "More options");
     if dots_resp.hovered() {
         ui.painter().rect_filled(dots_rect, CornerRadius::same((8.0 * scale).round() as u8), pal.subtle_btn_bg);
     }

@@ -428,7 +428,9 @@ pub(super) fn icon_menu_item(
     let shortcut = if cfg!(target_os="macos") { hint.replace("Ctrl + ", "⌘") } else { hint.to_owned() };
     let right = if hint.is_empty() { OptionRight::None } else { OptionRight::Text(&shortcut) };
     let svg = icon.two_tone_svg_name().unwrap_or_else(|| icon.svg_name());
-    let clicked = menu_entry(ui, label, Some(svg), right, false).clicked();
+    let response = menu_entry(ui, label, Some(svg), right, false);
+    crate::more::action_help(&response, label);
+    let clicked = response.clicked();
     if clicked {
         ui.close();
     }
@@ -1497,8 +1499,8 @@ fn render_unified_control(
     };
     let resp = ui
         .interact(btn_rect, Id::unique(("vlc_ubar", idx, id)), Sense::click())
-        .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text(tip);
+        .on_hover_cursor(CursorIcon::PointingHand);
+    let resp = crate::more::action_tip(resp, tip);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tip));
     let hot = resp.hovered() || resp.has_focus();
     if is_play || hot || active {

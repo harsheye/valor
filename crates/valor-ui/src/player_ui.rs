@@ -1503,11 +1503,11 @@ pub fn show(
             if active {
                 ui.painter().circle_filled(b_rect.center(), 16.0, Color32::from_rgb(235, 140, 52));
             }
-            OverlayButton::bottom_bar(ui.scope_id().with(id), b_rect)
+            let response = OverlayButton::bottom_bar(ui.scope_id().with(id), b_rect)
                 .icon(icon_name)
                 .icon_size(18.0)
-                .show(ui, theme, icons)
-                .on_hover_text(tip)
+                .show(ui, theme, icons);
+            crate::more::action_tip(response, tip)
         };
         if top_btn(ui, "top_pip", rect.right() - 146.0, "transport.pip", "Mini view", false).clicked() {
             action.toggle_pip = true;
@@ -2629,11 +2629,14 @@ pub fn show(
             }
         }
         let more_btn_rect = Rect::from_center_size(Pos2::new(rect.right() - 200.0, control_y), Vec2::splat(40.0));
-        let more_resp = OverlayButton::bottom_bar(ui.scope_id().with("hud_more"), more_btn_rect)
-            .icon("action.dots_horizontal")
-            .icon_size(20.0)
-            .show(ui, theme, icons)
-            .on_hover_text("More options");
+        let netflix_more = crate::more::netflix(ui.ctx());
+        let more_resp = if netflix_more {
+            ui.interact(more_btn_rect, ui.scope_id().with("hud_more"), egui::Sense::click())
+        } else {
+            OverlayButton::bottom_bar(ui.scope_id().with("hud_more"), more_btn_rect)
+                .icon("action.dots_horizontal").icon_size(20.0).show(ui, theme, icons)
+        };
+        crate::more::action_help(&more_resp, "More options");
         if more_resp.clicked() {
             state.more_options_open = !state.more_options_open;
             if state.more_options_open {
@@ -2678,7 +2681,82 @@ pub fn show(
             action.toggle_fullscreen = Some(state.is_fullscreen);
         }
 
-        if state.more_options_open {
+        let legacy_open = state.more_options_open;
+        let mut outside = false;
+        let mut rows = |ui: &mut Ui| {
+            let item_btn=|ui:&mut Ui,label:&str| crate::more::row(ui,crate::more::icon(label),label.trim_start_matches("✓ "));
+            let zoom_label = if state.zoom_to_fill { "✓ Zoom to fill" } else { "Zoom to fill" };
+            if item_btn(ui, zoom_label) {
+                state.zoom_to_fill = !state.zoom_to_fill;
+                command_sender(PlayerCommand::SetZoomToFill {
+                    token: snapshot.token,
+                    enabled: state.zoom_to_fill,
+                });
+                state.more_options_open = false;
+            }
+            let audio_label = if state.audio_only { "✓ Audio only" } else { "Audio only" };
+            if item_btn(ui, audio_label) {
+                state.audio_only = !state.audio_only;
+                command_sender(PlayerCommand::SetAudioOnly {
+                    token: snapshot.token,
+                    enabled: state.audio_only,
+                });
+                state.more_options_open = false;
+            }
+            let auto_label = if state.auto_next { "✓ Auto-Next" } else { "Auto-Next" };
+            if item_btn(ui, auto_label) {
+                state.auto_next = !state.auto_next;
+                action.toggle_auto_next = true;
+                state.more_options_open = false;
+            }
+            let hdr_label = if snapshot.hdr_boost {
+                "✓ HDR Boost (On)"
+            } else if snapshot.is_hdr {
+                "HDR Boost (HDR Ready)"
+            } else {
+                "HDR Boost (SDR)"
+            };
+            if item_btn(ui, hdr_label) {
+                command_sender(PlayerCommand::SetHdrBoost {
+                    token: snapshot.token,
+                    enabled: !snapshot.hdr_boost,
+                });
+                state.more_options_open = false;
+            }
+            if item_btn(ui, "Picture / Color Grading") {
+                state.panel = Some(PlayerPanel::Picture);
+                state.more_options_open = false;
+                panel_just_opened = true;
+            }
+            if item_btn(ui, "Viewing Options") {
+                state.panel = Some(PlayerPanel::Viewing);
+                state.more_options_open = false;
+                panel_just_opened = true;
+            }
+            if item_btn(ui, &format!("Playback speed ({:.2}x)", snapshot.speed)) {
+                state.panel = Some(PlayerPanel::Speed);
+                state.more_options_open = false;
+                panel_just_opened = true;
+            }
+            if item_btn(ui, "Bookmarks") {
+                state.panel = Some(PlayerPanel::Bookmarks);
+                state.more_options_open = false;
+                panel_just_opened = true;
+            }
+            if item_btn(ui, "Queue") {
+                state.panel = Some(PlayerPanel::Queue);
+                state.more_options_open = false;
+                panel_just_opened = true;
+            }
+        };
+        if netflix_more {
+            let popup_id = egui::Popup::default_response_id(&more_resp);
+            if !legacy_open && !more_resp.clicked() && egui::Popup::is_id_open(ui.ctx(), popup_id) {
+                egui::Popup::close_id(ui.ctx(), popup_id);
+            }
+            crate::more::actions(ui, &more_resp, 232., 342., rows);
+            state.more_options_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
+        } else if legacy_open {
             let more_pop_w=248.;
             let more_pop_h=(rect.height()-110.).clamp(90.,354.);
             let more_pop_rect = Rect::from_min_max(
@@ -2688,7 +2766,7 @@ pub fn show(
             if ui.input(|i| i.pointer.any_click()) {
                 if let Some(pos_pt) = pointer_position {
                     if !more_pop_rect.contains(pos_pt) && !more_btn_rect.contains(pos_pt) {
-                        state.more_options_open = false;
+                        outside = true;
                     }
                 }
             }
@@ -2700,74 +2778,12 @@ pub fn show(
                     crate::more::menu_frame(ui.ctx()).show(ui, |ui| {
                             crate::more::begin(ui,more_pop_w-14.,more_pop_h);
                             egui::ScrollArea::vertical().max_height(more_pop_h-14.).show(ui,|ui|{
-                            let item_btn=|ui:&mut Ui,label:&str| crate::more::row(ui,crate::more::icon(label),label.trim_start_matches("✓ "));
-                            let zoom_label = if state.zoom_to_fill { "✓ Zoom to fill" } else { "Zoom to fill" };
-                            if item_btn(ui, zoom_label) {
-                                state.zoom_to_fill = !state.zoom_to_fill;
-                                command_sender(PlayerCommand::SetZoomToFill {
-                                    token: snapshot.token,
-                                    enabled: state.zoom_to_fill,
-                                });
-                                state.more_options_open = false;
-                            }
-                            let audio_label = if state.audio_only { "✓ Audio only" } else { "Audio only" };
-                            if item_btn(ui, audio_label) {
-                                state.audio_only = !state.audio_only;
-                                command_sender(PlayerCommand::SetAudioOnly {
-                                    token: snapshot.token,
-                                    enabled: state.audio_only,
-                                });
-                                state.more_options_open = false;
-                            }
-                            let auto_label = if state.auto_next { "✓ Auto-Next" } else { "Auto-Next" };
-                            if item_btn(ui, auto_label) {
-                                state.auto_next = !state.auto_next;
-                                action.toggle_auto_next = true;
-                                state.more_options_open = false;
-                            }
-                            let hdr_label = if snapshot.hdr_boost {
-                                "✓ HDR Boost (On)"
-                            } else if snapshot.is_hdr {
-                                "HDR Boost (HDR Ready)"
-                            } else {
-                                "HDR Boost (SDR)"
-                            };
-                            if item_btn(ui, hdr_label) {
-                                command_sender(PlayerCommand::SetHdrBoost {
-                                    token: snapshot.token,
-                                    enabled: !snapshot.hdr_boost,
-                                });
-                                state.more_options_open = false;
-                            }
-                            if item_btn(ui, "Picture / Color Grading") {
-                                state.panel = Some(PlayerPanel::Picture);
-                                state.more_options_open = false;
-                                panel_just_opened = true;
-                            }
-                            if item_btn(ui, "Viewing Options") {
-                                state.panel = Some(PlayerPanel::Viewing);
-                                state.more_options_open = false;
-                                panel_just_opened = true;
-                            }
-                            if item_btn(ui, &format!("Playback speed ({:.2}x)", snapshot.speed)) {
-                                state.panel = Some(PlayerPanel::Speed);
-                                state.more_options_open = false;
-                                panel_just_opened = true;
-                            }
-                            if item_btn(ui, "Bookmarks") {
-                                state.panel = Some(PlayerPanel::Bookmarks);
-                                state.more_options_open = false;
-                                panel_just_opened = true;
-                            }
-                            if item_btn(ui, "Queue") {
-                                state.panel = Some(PlayerPanel::Queue);
-                                state.more_options_open = false;
-                                panel_just_opened = true;
-                            }
-});
+                                rows(ui);
+                            });
                         });
                 });
         }
+        if outside { state.more_options_open = false; }
     }
 
     if tokens.skin.player_layout.show_edge_arrows {
@@ -3634,13 +3650,13 @@ pub fn show(
                                         let clear_btn = egui::Button::new(RichText::new("Clear").size(11.5).color(Color32::from_gray(215)))
                                             .fill(Color32::from_white_alpha(14))
                                             .corner_radius(CornerRadius::same(4));
-                                        if ui.add(clear_btn).clicked() {
+                                        if crate::more::action_tip(ui.add(clear_btn), "Clear Queue").clicked() {
                                             command_sender(PlayerCommand::ClearQueue { token: snapshot.token });
                                         }
                                         let add_q_btn = egui::Button::new(RichText::new("+ Add").size(11.5).strong().color(Color32::from_rgb(24, 20, 16)))
                                             .fill(Color32::from_rgb(245, 174, 108))
                                             .corner_radius(CornerRadius::same(6));
-                                        if ui.add(add_q_btn).clicked() {
+                                        if crate::more::action_tip(ui.add(add_q_btn), "Add Files to Queue").clicked() {
                                             action.add_to_queue = true;
                                         }
                                     });
@@ -3718,7 +3734,7 @@ pub fn show(
                                             ui.painter().line_segment([Pos2::new(xc.x - xr, xc.y - xr), Pos2::new(xc.x + xr, xc.y + xr)], Stroke::new(1.6, x_col));
                                             ui.painter().line_segment([Pos2::new(xc.x - xr, xc.y + xr), Pos2::new(xc.x + xr, xc.y - xr)], Stroke::new(1.6, x_col));
                                         }
-                                        if del_resp.clicked() {
+                                        if crate::more::action_tip(del_resp, "Remove from queue").clicked() {
                                             command_sender(PlayerCommand::RemoveQueueItem { token: snapshot.token, index });
                                         }
                                         btn_right -= 30.0;
@@ -3730,7 +3746,7 @@ pub fn show(
                                                 ui.painter().rect_filled(dn_rect, CornerRadius::same(4), Color32::from_white_alpha(35));
                                             }
                                             ui.painter().text(dn_rect.center(), Align2::CENTER_CENTER, "↓", FontId::proportional(13.0), Color32::WHITE);
-                                            if dn_resp.clicked() {
+                                            if crate::more::action_tip(dn_resp, "Move down").clicked() {
                                                 command_sender(PlayerCommand::MoveQueueItem { token: snapshot.token, from: index, to: index + 1 });
                                             }
                                             btn_right -= 28.0;
@@ -3743,7 +3759,7 @@ pub fn show(
                                                 ui.painter().rect_filled(up_rect, CornerRadius::same(4), Color32::from_white_alpha(35));
                                             }
                                             ui.painter().text(up_rect.center(), Align2::CENTER_CENTER, "↑", FontId::proportional(13.0), Color32::WHITE);
-                                            if up_resp.clicked() {
+                                            if crate::more::action_tip(up_resp, "Move up").clicked() {
                                                 command_sender(PlayerCommand::MoveQueueItem { token: snapshot.token, from: index, to: index - 1 });
                                             }
                                             btn_right -= 28.0;

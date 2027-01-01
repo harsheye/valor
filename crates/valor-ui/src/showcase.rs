@@ -13,6 +13,29 @@ pub(crate) fn art(
     key: Option<&str>,
     poster: bool,
 ) -> Option<TextureHandle> {
+    artwork(ui, state, cache, fp, key, poster, false)
+}
+
+pub(crate) fn hero_art(
+    ui: &Ui,
+    state: &ShellState,
+    cache: &mut LruTextureCache,
+    fp: &str,
+    key: Option<&str>,
+    poster: bool,
+) -> Option<TextureHandle> {
+    artwork(ui, state, cache, fp, key, poster, true)
+}
+
+fn artwork(
+    ui: &Ui,
+    state: &ShellState,
+    cache: &mut LruTextureCache,
+    fp: &str,
+    key: Option<&str>,
+    poster: bool,
+    hero: bool,
+) -> Option<TextureHandle> {
     let info = crate::title_art::info(state, fp, key);
     let wide = [info, state.tmdb_library_details.get(fp)]
         .into_iter().flatten()
@@ -27,11 +50,20 @@ pub(crate) fn art(
     } else {
         [wide, tall, local]
     };
-    paths.into_iter().flatten().find_map(|p| {
-        cache
-            .get_or_request(ui.ctx(), &p.to_string_lossy(), Some(&p))
-            .cloned()
-    })
+    for path in paths.into_iter().flatten() {
+        let key = if hero {
+            LruTextureCache::hero_key(&path)
+        } else {
+            path.to_string_lossy().into_owned()
+        };
+        if let Some(texture) = cache.get_or_request(ui.ctx(), &key, Some(&path)) {
+            return Some(texture.clone());
+        }
+        if cache.pending_for(&key) {
+            break;
+        }
+    }
+    None
 }
 
 pub fn ambient(ui: &Ui, tex: Option<&TextureHandle>, home: bool) {
@@ -92,7 +124,7 @@ pub fn feature(
     home: bool,
     preview: Option<&mut dyn crate::hero_preview::HeroPreviewSource>,
 ) -> bool {
-    let tex = art(ui, state, cache, &item.fingerprint, key, !home);
+    let tex = hero_art(ui, state, cache, &item.fingerprint, key, !home);
     let paper = state.settings.skin_id == "tissuepaper";
     if !paper { ambient(ui, tex.as_ref(), home); }
     let info = crate::title_art::info(state, &item.fingerprint, key);
@@ -906,6 +938,9 @@ pub fn previews(
             },
         );
         painter.circle_stroke(center, radius, Stroke::new(1., Color32::GRAY));
+        if n == 1 || n == 3 {
+            crate::more::action_help(&b, if n == 1 { "Add to playlist" } else { "Add to queue" });
+        }
         let saved = state.favourites.contains(&item.fingerprint);
         let icon = match n {
             0 => "play",

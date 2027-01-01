@@ -256,12 +256,8 @@ pub(super) fn servers(
                 |ui, slot| match slot {
                     CardSlot::HeaderActions => {
                         let id = egui::Id::unique("net_server_row_menu");
-                        let (r, clicked) = dots_menu_button(ui, t);
-                        if clicked {
-                            net_row_menu_toggle(ui, id, &srv.id, r);
-                        }
                         let options: &[&str] = &["Edit server", "Delete"];
-                        match net_row_menu_popover(ui, t, id, &srv.id, r, options, None).as_deref() {
+                        match network_actions(ui, t, id, &srv.id, options).as_deref() {
                             Some("Edit server") => edit = Some(srv.clone()),
                             Some("Delete") => *action = ShellAction::DeleteServer(srv.id.clone()),
                             _ => {}
@@ -437,11 +433,7 @@ pub(super) fn rules(
                         return;
                     }
                     let id = egui::Id::unique("net_share_row_menu");
-                    let (r, clicked) = dots_menu_button(ui, t);
-                    if clicked {
-                        net_row_menu_toggle(ui, id, &rule.id, r);
-                    }
-                    if net_row_menu_popover(ui, t, id, &rule.id, r, &["Remove"], None).is_some() {
+                    if network_actions(ui, t, id, &rule.id, &["Remove"]).is_some() {
                         *action = ShellAction::DeleteValorShareRule(rule.id.clone());
                     }
                     if !used && !expired {

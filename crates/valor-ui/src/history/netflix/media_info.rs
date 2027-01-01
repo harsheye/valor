@@ -84,6 +84,21 @@ pub(crate) fn media_info(
             }
         }
     }
+    if let Some(h) = history {
+        fields.push(("Sessions", h.plays.to_string()));
+        for (key, _) in &mut fields {
+            if *key == "Skips used (all sessions)" {
+                *key = "Skips";
+            }
+        }
+        fields.sort_by_key(|(key, _)| match *key {
+            "Duration" => 0,
+            "File size" => 1,
+            "Sessions" => 2,
+            "Skips" => 3,
+            _ => 4,
+        });
+    }
     let id = Id::unique("netflix_history_info");
     let mut close = false;
     let modal = Modal::new(id)
@@ -96,15 +111,17 @@ pub(crate) fn media_info(
                 .stroke(Stroke::new(1., Color32::from_gray(54))),
         )
         .show(ctx, |ui| {
-            ui.set_width((screen.width() - 68.).clamp(170., 520.));
+            ui.set_width((screen.width() - 68.).clamp(170., 620.));
             ui.set_max_height((screen.height() - 76.).max(116.));
             ui.spacing_mut().item_spacing = vec2(10., 12.);
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("WATCH HISTORY")
-                        .font(f(12., true))
-                        .color(ACCENT),
-                );
+                ui.add_sized(
+                    vec2((ui.available_width() - 44.).max(80.), 34.),
+                    Label::new(RichText::new(&title).font(f(26., true)).color(TEXT))
+                        .truncate()
+                        .halign(egui::Align::Min),
+                )
+                .on_hover_text(&title);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     close = ui
                         .add(
@@ -128,7 +145,6 @@ pub(crate) fn media_info(
                         );
                         return;
                     }
-                    ui.add(Label::new(RichText::new(title).font(f(25., true)).color(TEXT)).wrap());
                     if let Some(tag) = episode {
                         ui.horizontal_wrapped(|ui| {
                             Frame::new()
@@ -148,7 +164,7 @@ pub(crate) fn media_info(
                         });
                     }
                     if let Some(h) = history {
-                        panel(ui, |ui| {
+                        ui.vertical(|ui| {
                             let progress = if h.marked_done {
                                 1.
                             } else {
@@ -158,7 +174,7 @@ pub(crate) fn media_info(
                                 ui.label(
                                     RichText::new(format!("{:.0}% complete", progress * 100.))
                                         .color(TEXT)
-                                        .strong(),
+                                        .font(f(17., true)),
                                 );
                                 ui.label(
                                     RichText::new(format!(
@@ -167,26 +183,37 @@ pub(crate) fn media_info(
                                     ))
                                     .color(MUTED_DETAIL),
                                 );
+                                if h.duration_secs > 0 {
+                                    let left = if h.marked_done {
+                                        0
+                                    } else {
+                                        h.duration_secs.saturating_sub(h.paused_at_secs)
+                                    };
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} left",
+                                            format_duration_short(left)
+                                        ))
+                                        .color(MUTED_DETAIL),
+                                    );
+                                }
                             });
-                            ui.label(RichText::new(format!("{} session{}  ·  Position {}", h.plays,
-                                if h.plays == 1 { "" } else { "s" }, format_duration_short(h.paused_at_secs))).color(MUTED_DETAIL));
                             ui.add(
                                 egui::ProgressBar::new(progress)
                                     .fill(ACCENT)
                                     .desired_height(5.),
                             );
-                            ui.label(
-                                RichText::new(format!(
-                                    "Last watched  ·  {}",
-                                    h.last_watched.format("%d %b %Y, %I:%M %p")
-                                ))
-                                .color(MUTED_DETAIL),
-                            );
                         });
                     }
                     if !fields.is_empty() {
                         panel(ui, |ui| {
-                            let cols = if ui.available_width() >= 270. { 2 } else { 1 };
+                            let cols = if ui.available_width() >= 460. && fields.len() >= 4 {
+                                4
+                            } else if ui.available_width() >= 270. {
+                                2
+                            } else {
+                                1
+                            };
                             for row in fields.chunks(cols) {
                                 ui.columns(cols, |columns| {
                                     for (col, (key, value)) in columns.iter_mut().zip(row) {
@@ -198,7 +225,7 @@ pub(crate) fn media_info(
                                         );
                                         col.add(
                                             Label::new(
-                                                RichText::new(value).font(f(14., true)).color(TEXT),
+                                                RichText::new(value).font(f(17., true)).color(TEXT),
                                             )
                                             .wrap(),
                                         );
@@ -207,6 +234,20 @@ pub(crate) fn media_info(
                             }
                         });
                     }
+                    ui.horizontal_wrapped(|ui| {
+                        if !local && !path.is_empty() {
+                            ui.label(RichText::new("Remote stream   ·").color(TEXT));
+                        }
+                        if let Some(h) = history {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Last watched  {}",
+                                    h.last_watched.format("%d %b %Y, %I:%M %p")
+                                ))
+                                .color(MUTED_DETAIL),
+                            );
+                        }
+                    });
                     if local {
                         panel(ui, |ui| {
                             ui.label(RichText::new("File location").color(TEXT).strong());
@@ -241,8 +282,6 @@ pub(crate) fn media_info(
                                 ctx.request_repaint_after(std::time::Duration::from_secs(2));
                             }
                         });
-                    } else if !path.is_empty() {
-                        ui.label(RichText::new("Remote stream").color(MUTED_DETAIL));
                     }
                 });
         });

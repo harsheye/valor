@@ -101,6 +101,7 @@ pub fn menu_panel(
                             None,
                             6,
                         );
+                        crate::more::action_help(&resp, label);
                         if resp.clicked() {
                             clicked = Some(idx);
                         }

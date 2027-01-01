@@ -2,7 +2,7 @@ mod picker;
 use super::*;
 use crate::cnx_kit::{draw_cnx_icon, CnxIcon};
 use crate::history::row::{
-    paint_rounded_h_gradient, ACCENT, ACCENT_SURFACE, BG, BORDER, CARD, ELEVATED_SURFACE, HOVER,
+    paint_rounded_h_gradient, ACCENT, ACCENT_SURFACE, BG, CARD, ELEVATED_SURFACE, HOVER,
     SECONDARY_TEXT, TEXT, TRACK,
 };
 pub(super) use picker::{clear_picker, episode_title, picker};
@@ -221,9 +221,9 @@ pub(super) fn back(ui: &mut Ui) -> bool {
 pub(super) fn frame() -> egui::Frame {
     egui::Frame::new()
         .inner_margin(22)
-        .corner_radius(12)
-        .fill(CARD)
-        .stroke(Stroke::new(1., TRACK))
+        .corner_radius(20)
+        .fill(crate::more::LIST_BG)
+        .stroke(Stroke::NONE)
 }
 
 fn heading(ui: &mut Ui, title: &str) -> bool {
@@ -318,13 +318,13 @@ fn row(
     } else if selected {
         ACCENT_SURFACE
     } else {
-        ELEVATED_SURFACE
+        crate::more::LIST_BG
     };
     ui.painter().rect(
         r,
-        7,
+        12,
         fill,
-        Stroke::new(1., if selected { ACCENT } else { BORDER }),
+        if selected { Stroke::new(1., ACCENT) } else { Stroke::NONE },
         StrokeKind::Inside,
     );
     icon(
@@ -332,7 +332,7 @@ fn row(
         r.left_center() + vec2(23., 0.),
         symbol,
         21.,
-        if selected { ACCENT } else { TEXT },
+        if selected { ACCENT } else { crate::more::LIST_ICON },
     );
     let width = r.width() - if selectable || selected { 86. } else { 56. };
     line(ui, r.min + vec2(44., 8.), width, title, 15., TEXT);

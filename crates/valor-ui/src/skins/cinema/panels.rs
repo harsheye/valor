@@ -889,21 +889,14 @@ pub fn render_episodes_panel(
                                     CornerRadius::ZERO,
                                     fade_color(Color32::from_rgb(0x22, 0x22, 0x22), anim),
                                 );
-                                if let Some(tex_id) =
-                                    controller.visible_artwork(ui, thumb_rect, ep)
-                                {
-                                    ui.painter().image(
-                                        tex_id,
-                                        thumb_rect,
-                                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                        fade_color(Color32::WHITE, anim),
-                                    );
+                                if let Some(tex_id) = controller.visible_artwork(ui, thumb_rect, ep) {
+                                    let manager = ui.ctx().tex_manager();
+                                    let uv = manager.read().meta(tex_id).map(|meta| {
+                                        let [w, h] = meta.size;
+                                        super::next_ep::cover_uv(thumb_rect, Vec2::new(w as f32, h as f32))
+                                    }).unwrap_or(Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.)));
+                                    ui.painter().image(tex_id, thumb_rect, uv, fade_color(Color32::WHITE, anim));
                                 }
-                                ui.painter().rect_filled(
-                                    thumb_rect,
-                                    CornerRadius::ZERO,
-                                    fade_color(Color32::from_rgba_unmultiplied(0, 0, 0, 150), anim),
-                                );
                                 if ep.is_current {
                                     let label_galley = ui.painter().layout_no_wrap(
                                         "Now Playing".to_string(),
@@ -914,6 +907,10 @@ pub fn render_episodes_panel(
                                     let gap = tk.px(10.0);
                                     let total_w = eq_total_w + gap + label_galley.size().x;
                                     let start_x = thumb_rect.center().x - total_w * 0.5;
+                                    let badge = Rect::from_center_size(thumb_rect.center(),
+                                        Vec2::new(total_w + tk.px(26.), label_galley.size().y + tk.px(16.)));
+                                    ui.painter().rect_filled(badge, badge.height() * 0.5,
+                                        fade_color(Color32::from_black_alpha(185), anim));
                                     let eq_center = Pos2::new(start_x + eq_total_w * 0.5, thumb_rect.center().y);
                                     draw_now_playing_bars(
                                         ui.painter(),
