@@ -1,5 +1,6 @@
 pub(super) mod selector;
 mod direct;
+mod handoff_dialog;
 mod picker;
 
 fn formatted_size(size: u64) -> String {
@@ -163,6 +164,7 @@ struct BrowserHandoff {
 
 #[derive(Default)]
 pub(super) struct Network {
+    refresh_target: Option<(u64, PathBuf)>,
     browser_handoff: Option<BrowserHandoff>,
     incoming: std::collections::VecDeque<(String, BrowserHandoff)>,
     enqueue_handoff: bool,
@@ -358,6 +360,7 @@ impl Network {
         self.submit(input);
     }
     pub(super) fn dismiss_preview(&mut self) {
+        self.refresh_target = None;
         self.browser_handoff = None;
         self.enqueue_handoff = false;
         self.selected_queue_entries.clear();
@@ -372,6 +375,7 @@ impl Network {
         self.source_picker = None;
     }
     pub(super) fn submit(&mut self, input: String) {
+        self.refresh_target = None;
         self.browser_handoff = None;
         self.enqueue_handoff = false;
         self.selected_queue_entries.clear();
@@ -638,6 +642,28 @@ fn handoff_row(
         }
     }
     row
+}
+
+fn matches_active_handoff(current: &Item, link: &str, incoming: &BrowserHandoff) -> bool {
+    if current.server_kind != "network-direct" || remote_zip::url_hints_zip(link) {
+        return false;
+    }
+    let fallback = valor_player::display_name_from_url(link);
+    let name = incoming.filename.as_deref().unwrap_or(&fallback);
+    if name.to_ascii_lowercase().ends_with(".zip") { return false; }
+    let candidate = handoff_row(link, name, incoming.tmdb_id, incoming.title.clone(), incoming.media_type.as_deref());
+    if current.tmdb_id.zip(candidate.tmdb_id).is_some_and(|(a, b)| a != b)
+        || current.episode_number != candidate.episode_number
+        || current.season_number != candidate.season_number
+    {
+        return false;
+    }
+    current.stream_url == link
+        || (current.tmdb_id.is_some() && current.tmdb_id == candidate.tmdb_id
+            && current.kind == candidate.kind
+            && (current.kind == "movie" || current.episode_number.is_some()))
+        || (current.file_name.as_deref().is_some_and(|old| old.eq_ignore_ascii_case(name))
+            && browser_filename_identity(&candidate, name).is_some())
 }
 
 fn browser_filename_identity(row: &Item, filename: &str) -> Option<String> {
@@ -1644,6 +1670,20 @@ impl ValorShellApp {
                         let input = net.input.clone();
                         net.reject_saved_link(&input, error, &mut self.state);
                     }
+                    if let Some((token, previous)) = net.refresh_target.take() {
+                        let id = net.request_id;
+                        net.dismiss_preview();
+                        match outcome {
+                            Ok(NetOutcome::DirectPreview(media)) => {
+                                self.refresh_browser_link(token, previous, media);
+                            }
+                            _ => {
+                                tracing::warn!(id, token, "Browser refresh did not resolve to a direct stream");
+                                self.state.notify("Could not refresh link", "Current playback was left unchanged.");
+                            }
+                        }
+                        return;
+                    }
                     if let Some(mut handoff) = net.take_direct_handoff(&outcome) {
                         if let Ok(NetOutcome::DirectPreview(media)) = outcome {
                             net.events = None;
@@ -1756,7 +1796,7 @@ impl ValorShellApp {
             self.state.ensure_library_models(&self.items, &self.positions);
             return;
         }
-        if self.matcher.is_some() { return; }
+        if self.matcher.is_some() || net.refresh_target.is_some() { return; }
         if net.result.is_none() {
             if self.opening_media.is_some() {
                 if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
@@ -2140,65 +2180,69 @@ impl ValorShellApp {
         if self.network.busy() || self.matcher.is_some() { return; }
         let Some((link, incoming)) = self.network.incoming.front() else { return };
         let mut enqueue = false;
-        if playback_active(self.player.snapshot().read().state) {
-            let title = incoming.title.as_deref().or(incoming.filename.as_deref())
-                .filter(|name| !name.is_empty() && !name.contains("://")).unwrap_or("New media");
-            let host = link.split_once("://").and_then(|(_, rest)| rest.split(['/', '?', '#']).next())
-                .unwrap_or("Browser");
-            let source = if host == "drive.usercontent.google.com" || host == "drive.google.com" {
-                "Google Drive"
-            } else { host };
+        let (active, token, path) = {
+            let shared = self.player.snapshot();
+            let snapshot = shared.read();
+            (playback_active(snapshot.state), snapshot.token, snapshot.path.clone())
+        };
+        let refresh = path.filter(|path| active && self.state.all_remote_items.iter().any(|row|
+            row.stream_url == path.to_string_lossy() && matches_active_handoff(row, link, incoming)));
+        if active && refresh.is_none() {
             let poster = incoming.tmdb_id.and_then(|id| self.state.tmdb_library_details.values()
                 .chain(self.state.tmdb_series_cache.values())
                 .find(|info| info.tmdb_id == id && incoming.media_type.as_ref().is_none_or(|kind| *kind == info.media_type)))
                 .and_then(|info| info.poster_path.as_ref())
                 .and_then(|path| self.textures.get_or_request(ctx, &format!("handoff:{}", path.display()), Some(path)))
                 .map(|t| t.id());
-            let episode = incoming.filename.as_deref().map(identify)
-                .and_then(|ep| ep.season.zip(ep.episode))
-                .map(|(s,e)| format!("Season {s} · Episode {e}"));
-            let oled = self.state.settings.skin_id == "oled-black";
-            let accent = if oled { egui::Color32::WHITE } else { egui::Color32::from_rgb(205,14,53) };
-            let mut play = false;
-            let mut cancel = false;
-            let modal = egui::Modal::new(egui::Id::unique("browser-handoff-choice"))
-                .frame(egui::Frame::new().inner_margin(20).corner_radius(16).fill(if oled {
-                    egui::Color32::BLACK
-                } else { egui::Color32::from_rgb(16,16,20) }))
-                .show(ctx, |ui| {
-                    ui.set_width((ctx.content_rect().width() - 64.).clamp(190., 410.));
-                    ui.visuals_mut().override_text_color = Some(egui::Color32::WHITE);
-                    ui.horizontal(|ui| {
-                        if let Some(id) = poster {
-                            ui.add(egui::Image::new((id, egui::vec2(56.,84.))).corner_radius(6));
-                        }
-                        ui.vertical(|ui| {
-                            ui.weak(format!("From your browser · {source}"));
-                            ui.heading(title);
-                            if let Some(label) = episode { ui.label(label); }
-                        });
-                    });
-                    ui.add_space(12.);
-                    ui.horizontal_wrapped(|ui| {
-                        enqueue = ui.add(egui::Button::new(egui::RichText::new("Add to queue")
-                            .color(if oled { egui::Color32::BLACK } else { egui::Color32::WHITE })).fill(accent)).clicked();
-                        play = ui.button("Play now").clicked();
-                        cancel = ui.button("Cancel").clicked();
-                    });
-                });
-            if cancel || modal.should_close() {
-                self.network.incoming.pop_front();
-                ctx.request_repaint();
-                return;
+            use handoff_dialog::Choice;
+            match handoff_dialog::show(ctx, &self.state.settings.skin_id, link, incoming, poster) {
+                Choice::Wait => return,
+                Choice::Cancel => {
+                    self.network.incoming.pop_front();
+                    ctx.request_repaint();
+                    return;
+                }
+                Choice::Queue => enqueue = true,
+                Choice::Play => {}
             }
-            if !enqueue && !play { return; }
+            tracing::debug!(enqueue, "Browser handoff action selected");
         }
         let Some((url, handoff)) = self.network.incoming.pop_front() else { return };
         self.player_error = None;
         self.stream_bar = None;
         self.network.open_handoff(url, handoff);
+        self.network.refresh_target = refresh.map(|path| (token, path));
         self.network.enqueue_handoff = enqueue;
         ctx.request_repaint();
+    }
+
+    fn refresh_browser_link(&mut self, token: u64, previous: PathBuf, media: DirectMedia) {
+        let Some(row) = self.state.all_remote_items.iter_mut()
+            .find(|row| row.server_kind == "network-direct" && row.stream_url == previous.to_string_lossy())
+        else {
+            tracing::warn!(token, "Browser refresh lost its active library item");
+            return;
+        };
+        if !self.player.refresh_direct_link(token, &previous, &media.url) {
+            tracing::debug!(token, "Discarded stale browser refresh");
+            return;
+        }
+        let key = row.fingerprint.clone();
+        row.stream_url = media.url.clone();
+        let expiry = valor_ui::media_stats::inspect_url(&media.url).expires_at_unix;
+        if let Some(name) = self.remote_name_cache.remove(previous.to_string_lossy().as_ref()) {
+            self.remote_name_cache.insert(media.url.clone(), name);
+        }
+        self.state.file_share.select(Some(&media.url));
+        self.state.live_temp_links.insert(key.clone(), (media.url.clone(), expiry));
+        self.remote_stream_urls.insert(key, media.url);
+        Self::save_live_temp_links(&self.db, &mut self.state.live_temp_links, &mut self.remote_stream_urls);
+        let rows: Vec<_> = self.state.all_remote_items.iter()
+            .filter(|item| item.server_kind == "network-direct").cloned().collect();
+        self.save_direct_catalog(&rows);
+        self.state.bump_data_revision();
+        self.state.ensure_library_models(&self.items, &self.positions);
+        self.state.notify("Link refreshed", "Resuming from the current position.");
     }
 
     fn enqueue_browser_items(&mut self, paths: Vec<PathBuf>) {
@@ -2313,6 +2357,30 @@ fn should_expire_zip_stream(retention_minutes: i32, elapsed: std::time::Duration
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn browser_refresh_requires_a_matching_direct_item() {
+        let old = "https://old.example/file?sig=old";
+        let new = "https://new.example/file?sig=new";
+        let name = "Orbit.S01E02.mkv";
+        let row = handoff_row(old, name, None, None, None);
+        let incoming = |filename: &str| BrowserHandoff {
+            filename: Some(filename.into()), tmdb_id: None, title: None, media_type: None,
+        };
+        assert!(matches_active_handoff(&row, new, &incoming(name)));
+        assert!(!matches_active_handoff(&row, new, &incoming("Orbit.S01E03.mkv")));
+        assert!(!matches_active_handoff(&row, new, &incoming("Orbit.S02E02.mkv")));
+        assert!(!matches_active_handoff(&row, new, &incoming("Other.S01E02.mkv")));
+        assert!(!matches_active_handoff(&row, new, &incoming("Orbit.zip")));
+        let generic = handoff_row(old, "video.mp4", None, None, None);
+        assert!(!matches_active_handoff(&generic, new, &incoming("video.mp4")));
+        let episode = handoff_row(old, name, Some(42), None, Some("tv"));
+        let mut next = incoming("Orbit.S01E02.720p.mp4");
+        next.tmdb_id = Some(42);
+        assert!(matches_active_handoff(&episode, new, &next));
+        next.filename = Some("Orbit.S01E03.mp4".into());
+        assert!(!matches_active_handoff(&episode, new, &next));
+    }
+
     #[test]
     fn browser_handoff_choice_respects_playback_and_cancellation() {
         for state in [PlaybackState::Playing, PlaybackState::Paused, PlaybackState::Loading, PlaybackState::Buffering] {

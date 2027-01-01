@@ -35,6 +35,25 @@ fn rule(ui: &Ui, color: Color32) {
     );
 }
 
+pub(in crate::shell_app) fn queue_style(skin: &str) -> (ShellTokens, Frame) {
+    let mut t = ShellTokens::from_skin_id(skin);
+    if skin == "netflix" {
+        t.content_surface = cinema::ELEVATED_SURFACE;
+        t.field_fill = cinema::CARD;
+        t.accent = cinema::ACCENT;
+        t.text_on_accent = cinema::TEXT;
+        t.divider = cinema::TRACK;
+        t.field_border = cinema::PILL_BORDER;
+        t.text_secondary = cinema::SECONDARY;
+    }
+    let frame = Frame::new()
+        .inner_margin(PAD_24 as i8)
+        .corner_radius(radii::PANELS)
+        .fill(t.content_surface)
+        .stroke(Stroke::new(1., t.divider));
+    (t, frame)
+}
+
 impl QueuePicker {
     pub(super) fn dialog(
         &mut self,
@@ -43,24 +62,10 @@ impl QueuePicker {
         textures: &mut LruTextureCache,
     ) -> Action {
         let grid = state.settings.skin_id == "netflix";
-        let mut t = ShellTokens::from_skin_id(&state.settings.skin_id);
-        if grid {
-            t.content_surface = cinema::ELEVATED_SURFACE;
-            t.field_fill = cinema::CARD;
-            t.accent = cinema::ACCENT;
-            t.text_on_accent = cinema::TEXT;
-            t.divider = cinema::TRACK;
-            t.field_border = cinema::PILL_BORDER;
-            t.text_secondary = cinema::SECONDARY;
-        }
+        let (t, frame) = queue_style(&state.settings.skin_id);
         let screen = ctx.content_rect();
         let width = (screen.width() - 64.).clamp(252., 460.);
         let mut action = Action::Keep;
-        let frame = Frame::new()
-            .inner_margin(PAD_24 as i8)
-            .corner_radius(radii::PANELS)
-            .fill(t.content_surface)
-            .stroke(Stroke::new(1., t.divider));
         let modal = egui::Modal::new(egui::Id::unique("player-queue-sources")).frame(frame);
         let modal = modal.show(ctx, |ui| {
             ui.set_width(width);
@@ -93,14 +98,14 @@ impl QueuePicker {
             ui.add_space(PAD_4);
             rule(ui,t.divider);
             ui.add_space(PAD_16);
-            let height = (screen.height()-232.).clamp(96.,if self.tab==0 {404.} else {212.});
+            let body_limit = (screen.height() - 232.).clamp(96., 404.);
             let mut enter = false;
             let mut hint = String::new();
             let mut enabled = false;
-            ui.allocate_ui(vec2(width,height), |ui| {
-                ui.set_min_height(height);
+            ui.allocate_ui(vec2(width, body_limit), |ui| {
                 match self.tab {
                     0 => {
+                        ui.set_min_height(body_limit);
                         self.library.refresh(&state.library_cache.active_items);
                         self.browse(ui, state, textures, &t, grid);
                         let count = self.library.selected.len();
@@ -108,7 +113,8 @@ impl QueuePicker {
                         hint = if enabled {format!("{count} selected")} else {"Select episodes to add".into()};
                     }
                     1 => {
-                        ScrollArea::vertical().id_salt("queue-playlists").show(ui, |ui| {
+                        ScrollArea::vertical().id_salt("queue-playlists")
+                            .max_height(body_limit).auto_shrink([false, true]).show(ui, |ui| {
                             if state.playlists.is_empty() { ui.weak("No playlists yet"); }
                             for list in &state.playlists {
                                 let empty = list.item_ids.is_empty();
@@ -160,11 +166,13 @@ impl QueuePicker {
                     }
                 }
             });
+            if self.tab != 0 { ui.add_space(PAD_16); }
             rule(ui,t.divider);
             ui.add_space(PAD_16);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let footer_height = 38.;
+            ui.allocate_ui_with_layout(vec2(width, footer_height), Layout::right_to_left(Align::Center), |ui| {
                 let add = Button::new(RichText::new("Add to queue").font(bold(15.)).color(if enabled {t.text_on_accent} else {t.text_secondary}))
-                    .min_size(vec2(116.,38.)).corner_radius(radii::CONTROLS)
+                    .min_size(vec2(116.,footer_height)).corner_radius(radii::CONTROLS)
                     .fill(if enabled {t.accent} else {t.divider_strong});
                 if ui.add_enabled(enabled,add).clicked() || enabled && enter { action = Action::Add; }
                 if button(ui,"Cancel",t.text_primary).clicked() { action = Action::Close; }

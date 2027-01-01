@@ -1,6 +1,7 @@
 use super::*;
 mod library;
 mod dialog;
+pub(super) use dialog::queue_style;
 #[cfg(test)]
 mod tests;
 

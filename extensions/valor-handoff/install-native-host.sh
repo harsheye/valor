@@ -19,9 +19,9 @@ if [[ -z "$VALOR_BIN" ]]; then
   SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
   REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
   for candidate in \
+    "/Applications/Valor.app/Contents/MacOS/Valor" \
     "$REPO_ROOT/target/release/valor-app" \
-    "$REPO_ROOT/target/debug/valor-app" \
-    "/Applications/Valor.app/Contents/MacOS/Valor"; do
+    "$REPO_ROOT/target/debug/valor-app"; do
     if supports_handoff "$candidate"; then
       VALOR_BIN="$candidate"
       break

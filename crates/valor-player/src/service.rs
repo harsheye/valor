@@ -994,6 +994,37 @@ impl PlayerService {
         if let Some(mut core) = self.core.try_lock() { core.pump(); }
     }
 
+    pub fn refresh_direct_link(&self, token: u64, previous: &std::path::Path, url: &str) -> bool {
+        let mut core = self.core.lock();
+        if core.token != token || core.active_path.as_deref() != Some(previous)
+            || !is_remote_stream_path(previous) || core.server_started_stream
+            || crate::disk_cache::validate_handoff_url(url).is_err()
+        {
+            return false;
+        }
+        let path = PathBuf::from(url);
+        let (paused, speed) = {
+            let mut snapshot = core.snapshot.write();
+            if matches!(snapshot.state, PlaybackState::Idle | PlaybackState::Finished | PlaybackState::Error) {
+                return false;
+            }
+            snapshot.path = Some(path.clone());
+            (snapshot.state == PlaybackState::Paused, snapshot.speed)
+        };
+        let current = core.queue.current_id.clone();
+        if let Some(entry) = core.queue.items.iter_mut().find(|entry| Some(&entry.id) == current.as_ref()) {
+            entry.path = path.clone();
+        }
+        core.active_path = Some(path);
+        core.publish_queue();
+        core.remote.restore.get_or_insert((paused, speed));
+        core.pending_restart_secs = None;
+        core.retry_count = 0;
+        tracing::info!(token, "Reloading active browser stream with refreshed link");
+        core.retry_now(false);
+        true
+    }
+
     pub fn switch_quality(&self, path: PathBuf) -> bool {
         let mut core = self.core.lock();
         let Some(old) = core.active_path.as_ref() else {
@@ -6130,6 +6161,41 @@ mod tests {
         assert!(!is_network_source(Path::new(r"F:\Movies\Heat.mkv")));
         assert!(!is_network_source(Path::new("C:/Movies/Heat.mkv")));
         assert!(!is_network_source(Path::new("")));
+    }
+
+    #[test]
+    fn browser_refresh_preserves_queue_position_and_pause() {
+        use super::*;
+        use std::path::Path;
+        let player = PlayerService::spawn(None);
+        let old = PathBuf::from("https://old.example/episode?sig=a");
+        let new = "https://new.example/episode?sig=b";
+        {
+            let mut core = player.core.lock();
+            core.mpv = None;
+            core.token = 42;
+            core.active_path = Some(old.clone());
+            core.queue.replace(["first", "current", "next"].into_iter().map(|id| QueueItem {
+                id: id.into(), fingerprint: String::new(), title: id.into(),
+                path: if id == "current" { old.clone() } else { id.into() }, duration_secs: None,
+            }).collect(), 1);
+            let mut snapshot = core.snapshot.write();
+            snapshot.state = PlaybackState::Paused;
+            snapshot.speed = 1.5;
+            snapshot.position_secs = 39.25;
+        }
+        assert!(!player.refresh_direct_link(41, &old, new));
+        assert!(!player.refresh_direct_link(42, &old, "file:///tmp/test"));
+        assert!(player.refresh_direct_link(42, &old, new));
+        assert!(!player.refresh_direct_link(42, &old, new));
+        let core = player.core.lock();
+        let snap = core.snapshot.read();
+        assert_eq!(core.remote.restore, Some((true, 1.5)));
+        assert_eq!(core.pending_seek_secs, 39.25);
+        assert_eq!(snap.queue_index, 1);
+        assert_eq!(snap.queue[0].path, Path::new("first"));
+        assert_eq!(snap.queue[1].path, Path::new(new));
+        assert_eq!(snap.queue[2].path, Path::new("next"));
     }
 
     #[test]
