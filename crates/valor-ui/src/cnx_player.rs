@@ -1382,7 +1382,7 @@ pub fn show_cnx_player(
         match pk {
             PanelKind::Viewing => show_viewing_panel(ui, (p_rect, layout.is_sheet), snapshot, state, &mut action, command_sender, panel_just_opened),
             PanelKind::SubsAudio => show_subs_audio_panel(ui, (p_rect, layout.is_sheet), snapshot, state, &mut action, command_sender, panel_just_opened),
-            PanelKind::Queue => show_queue_panel(ui, p_rect, layout.is_sheet, snapshot, state, &mut action, command_sender, panel_just_opened),
+            PanelKind::Queue => show_queue_panel(ui, p_rect, layout.is_sheet, snapshot, state, &mut action, command_sender, panel_just_opened, tokens),
             PanelKind::Bookmarks => show_bookmarks_popover(ui, p_rect, snapshot, state, &mut action, command_sender, panel_just_opened),
         }
     }
@@ -1488,10 +1488,14 @@ pub fn show_cnx_player(
 }
 
 fn panel_contents(ui: &mut Ui, p_rect: Rect, is_sheet: bool, close: impl FnOnce()) -> (Ui, Rect) {
+    panel_with_fill(ui, p_rect, is_sheet, SURFACE_PANEL, close)
+}
+
+fn panel_with_fill(ui: &mut Ui, p_rect: Rect, is_sheet: bool, fill: Color32, close: impl FnOnce()) -> (Ui, Rect) {
     ui.set_clip_rect(p_rect);
     let (outer_r, _) = ui.allocate_exact_size(p_rect.size(), Sense::hover());
     ui.painter().add(panel_shadow().as_shape(outer_r, CornerRadius::same(R_PANEL)));
-    ui.painter().rect_filled(outer_r, CornerRadius::same(R_PANEL), SURFACE_PANEL);
+    ui.painter().rect_filled(outer_r, CornerRadius::same(R_PANEL), fill);
     ui.painter().rect_stroke(outer_r, CornerRadius::same(R_PANEL), Stroke::new(1.0, BORDER_HAIRLINE), StrokeKind::Inside);
 
     let inner = outer_r.shrink(S18);
@@ -2439,6 +2443,7 @@ fn show_queue_panel(
     action: &mut PlayerUiAction,
     command_sender: &mut dyn FnMut(PlayerCommand),
     just_opened: bool,
+    tokens: &crate::shell_tokens::ShellTokens,
 ) {
     if !just_opened && ui.input(|i| i.pointer.any_click()) {
         if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
@@ -2454,12 +2459,17 @@ fn show_queue_panel(
         .fixed_pos(p_rect.min)
         .constrain(false)
         .show(ui.ctx(), |ui| {
-            let (mut cui, _) = panel_contents(ui, p_rect, is_sheet, || { state.panel = None; });
+            let oled = state.oled_queue.then_some(tokens);
+            let fill = oled.as_ref().map_or(SURFACE_PANEL, |t| t.content_surface);
+            let primary = oled.as_ref().map_or(TEXT_PRIMARY, |t| t.text_primary);
+            let secondary = oled.as_ref().map_or(TEXT_SECONDARY, |t| t.text_secondary);
+            let accent = oled.as_ref().map_or(ACCENT, |t| t.accent);
+            let (mut cui, _) = panel_with_fill(ui, p_rect, is_sheet, fill, || { state.panel = None; });
 
             cui.horizontal(|ui| {
                 ui.set_height(36.0);
-                ui.label(RichText::new("Queue").font(font_outfit_semibold(16.0)).color(TEXT_PRIMARY));
-                ui.label(RichText::new(format!("({})", snapshot.queue.len())).font(font_mono(12.0)).color(TEXT_SECONDARY));
+                ui.label(RichText::new("Queue").font(font_outfit_semibold(16.0)).color(primary));
+                ui.label(RichText::new(format!("({})", snapshot.queue.len())).font(font_mono(12.0)).color(secondary));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let (pill_r, _) = ui.allocate_exact_size(vec2(66.0, 36.0), Sense::hover());
                     ui.painter().rect_filled(pill_r, CornerRadius::same(10), SURFACE_RAISED);
@@ -2468,31 +2478,49 @@ fn show_queue_panel(
                     if cnx_icon_button(ui, Id::unique("q_shuf"), shuf_r, CnxIcon::Shuffle, 15.0, snapshot.shuffle, false, 1.0, "Shuffle").clicked() {
                         command_sender(PlayerCommand::SetShuffle { token: snapshot.token, enabled: !snapshot.shuffle });
                     }
-                    let clr_resp = ui.allocate_rect(clr_r, Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-                    draw_cnx_icon(ui.painter(), Rect::from_center_size(clr_r.center(), vec2(14.0, 14.0)), CnxIcon::CloseX, ACCENT, 1.75);
-                    if clr_resp.clicked() { state.panel = None; }
+                    if cnx_icon_button(ui, Id::unique("q_close"), clr_r, CnxIcon::CloseX, 15.0, false, false, 1.0, "Close queue").clicked() {
+                        state.panel = None;
+                    }
                 });
             });
+            let total = snapshot.queue.len();
+            if oled.is_some() { cui.add_space(S8); }
             cui.horizontal(|ui| {
-                if ui.button("+ Add media").clicked() {
+                let width = (ui.available_width() - S8) / 2.;
+                ui.spacing_mut().item_spacing.x = S8;
+                let button = |name: &str, add: bool| {
+                    if let Some(t) = &oled {
+                        egui::Button::new(RichText::new(name).font(font_outfit_semibold(14.))
+                            .color(if add { t.text_on_accent } else { primary }))
+                            .min_size(vec2(width, 36.)).corner_radius(R_BTN)
+                            .fill(if add { accent } else { t.field_fill })
+                            .stroke(Stroke::new(1., if add { accent } else { t.divider_strong }))
+                            .truncate()
+                    } else {
+                        egui::Button::new(name.to_owned())
+                    }
+                };
+                if ui.add(button("+ Add media", true)).clicked() {
                     action.choose_queue_source = true;
                     state.panel = None;
                 }
-                if ui.button("Clear upcoming").clicked() {
+                if ui.add_enabled(total > 1, button("Clear upcoming", false)).clicked() {
                     command_sender(PlayerCommand::ClearQueue { token: snapshot.token });
                 }
             });
-            cui.add_space(8.0);
-
-            let total = snapshot.queue.len();
+            cui.add_space(S8);
+            if total == 0 {
+                cui.label(RichText::new("Queue is empty").font(font_outfit_regular(14.)).color(secondary));
+                return;
+            }
             egui::ScrollArea::vertical().max_height(cui.available_height()).auto_shrink([false, false]).show_rows(&mut cui, 68.0, total, |ui, range| {
                 for idx in range {
                     let item = &snapshot.queue[idx];
                     let is_cur = idx == snapshot.queue_index;
                     let (rr, r_resp) = ui.allocate_exact_size(vec2(ui.available_width(), 60.0), Sense::click());
                     if r_resp.hovered() { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
-                    if is_cur { ui.painter().rect_filled(rr, CornerRadius::same(R_ROW), ACCENT_TINT); }
-                    else if r_resp.hovered() { ui.painter().rect_filled(rr, CornerRadius::same(R_ROW), SURFACE_HOVER); }
+                    if is_cur { ui.painter().rect_filled(rr, CornerRadius::same(R_ROW), oled.as_ref().map_or(ACCENT_TINT, |t| t.selected_fill)); }
+                    else if r_resp.hovered() || r_resp.has_focus() { ui.painter().rect_filled(rr, CornerRadius::same(R_ROW), SURFACE_HOVER); }
 
                     let thumb_r = Rect::from_min_size(pos2(rr.left() + 6.0, rr.top() + 5.0), vec2(76.0, 50.0));
                     ui.painter().rect_filled(thumb_r, CornerRadius::same(6), SURFACE_RAISED);
@@ -2514,7 +2542,7 @@ fn show_queue_panel(
                     };
                     if is_cur && snapshot.duration_secs > 0.0 {
                         let p = (snapshot.position_secs / snapshot.duration_secs).clamp(0.0, 1.0) as f32;
-                        ui.painter().rect_filled(Rect::from_min_size(pos2(thumb_r.left(), thumb_r.bottom() - 2.0), vec2(thumb_r.width() * p, 2.0)), CornerRadius::ZERO, ACCENT);
+                        ui.painter().rect_filled(Rect::from_min_size(pos2(thumb_r.left(), thumb_r.bottom() - 2.0), vec2(thumb_r.width() * p, 2.0)), CornerRadius::ZERO, accent);
                     }
                     if dur_val > 0.0 {
                         let badge_r = Rect::from_min_max(pos2(thumb_r.right() - 42.0, thumb_r.bottom() - 16.0), pos2(thumb_r.right() - 3.0, thumb_r.bottom() - 3.0));
@@ -2523,15 +2551,17 @@ fn show_queue_panel(
                     }
 
                     let text_max_w = (rr.width() - 168.0).max(40.0);
-                    let g1 = layout_single_line(ui.ctx(), &item.title, font_outfit_semibold(13.0), TEXT_PRIMARY, text_max_w);
-                    ui.painter().with_clip_rect(rr).galley(pos2(thumb_r.right() + 12.0, rr.top() + 10.0), g1, TEXT_PRIMARY);
+                    let g1 = layout_single_line(ui.ctx(), &item.title, font_outfit_semibold(14.0), primary, text_max_w);
+                    ui.painter().with_clip_rect(rr).galley(pos2(thumb_r.right() + S12, rr.top() + 10.0), g1, primary);
                     let sub = if is_cur {
                         format!("Playing · {}", fmt_time_hms(snapshot.position_secs, false))
+                    } else if oled.is_some() {
+                        format!("{} of {total}", idx + 1)
                     } else {
                         item.path.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "Media".into())
                     };
-                    let g2 = layout_single_line(ui.ctx(), &sub, font_outfit_regular(12.0), if is_cur { ACCENT } else { TEXT_SECONDARY }, text_max_w);
-                    ui.painter().with_clip_rect(rr).galley(pos2(thumb_r.right() + 12.0, rr.top() + 33.0), g2, TEXT_SECONDARY);
+                    let g2 = layout_single_line(ui.ctx(), &sub, font_outfit_regular(12.0), if is_cur { accent } else { secondary }, text_max_w);
+                    ui.painter().with_clip_rect(rr).galley(pos2(thumb_r.right() + S12, rr.top() + 33.0), g2, secondary);
 
                     if let Some(cmd) = crate::player_ui::queue_row_controls(ui, rr, idx, snapshot, true) {
                         command_sender(cmd);
@@ -3825,6 +3855,59 @@ mod tests {
             assert!((streaming.right_pill.right() - local.right_pill.right()).abs() < 0.01);
             assert!(local.right_pill.left() > streaming.right_pill.left());
         }
+    }
+
+    #[test]
+    fn oled_queue_panel_uses_black_and_hides_folder_numbers() {
+        let ctx = egui::Context::default();
+        install_cnx_fonts(&ctx);
+        let tokens = crate::shell_tokens::ShellTokens::from_skin_id("oled-black");
+        let mut state = PlayerUiState::default();
+        state.oled_queue = true;
+        state.panel = Some(PlayerPanel::Queue);
+        let snapshot = PlayerSnapshot {
+            queue: (1..=2).map(|n| valor_player::PlayerQueueEntry {
+                path: format!("/0/episode{n}.mkv").into(),
+                title: format!("Series · S01E{n:02}"),
+                duration_secs: Some(600),
+            }).collect(),
+            queue_index: 0,
+            ..Default::default()
+        };
+        let panel = Rect::from_min_size(pos2(20., 20.), vec2(340., 400.));
+        let mut action = PlayerUiAction::default();
+        let mut add = None;
+        for (step, press) in [None, None, Some(true), Some(false)].into_iter().enumerate() {
+            let mut input = egui::RawInput::default();
+            input.time = Some(step as f64 * 0.5);
+            if let Some(pressed) = press {
+                let pos = add.expect("Add media visible");
+                input.events = vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                    pos, button: PointerButton::Primary, pressed, modifiers: Default::default(),
+                }];
+            }
+            let mut out = ctx.run_ui(input, |ui| {
+                show_queue_panel(ui, panel, false, &snapshot, &mut state, &mut action,
+                    &mut |_| panic!("Add media should not alter playback"), false, &tokens);
+            });
+            out.textures_delta.clear();
+            if press == Some(true) {
+                assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Rect(r)
+                    if r.rect.size() == panel.size() && r.fill == Color32::BLACK)));
+                assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t)
+                    if t.galley.text() == "2 of 2")));
+            }
+            for shape in &out.shapes {
+                if let Shape::Text(t) = &shape.shape {
+                    assert_ne!(t.galley.text(), "0");
+                    if t.galley.text() == "+ Add media" {
+                        add = Some(t.pos + t.galley.size() / 2.);
+                    }
+                }
+            }
+        }
+        assert!(action.choose_queue_source);
+        assert!(state.panel.is_none());
     }
 
     #[test]
