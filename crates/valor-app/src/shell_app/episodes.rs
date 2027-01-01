@@ -52,15 +52,20 @@ impl ValorShellApp {
         q[0] = opened;
         q
     }
-    pub(super) fn open_explicit_queue(&mut self, mut paths: Vec<PathBuf>) {
-        let resume = self.resume_secs_for(&paths[0]);
-        let (first, server_started) = self.valor_open_url(&paths[0], resume, None);
-        paths[0] = first;
+    pub(super) fn open_explicit_queue(&mut self, paths: Vec<PathBuf>) {
+        self.open_queue_at(paths, 0);
+    }
+
+    pub(super) fn open_queue_at(&mut self, mut paths: Vec<PathBuf>, index: usize) {
+        if index >= paths.len() { return; }
+        let resume = self.resume_secs_for(&paths[index]);
+        let (first, server_started) = self.valor_open_url(&paths[index], resume, None);
+        paths[index] = first;
         self.playback_started_at = chrono::Utc::now();
         self.state.mini_bar_dismissed_fingerprint = None;
         if let Err(e) = self.player.send(valor_player::PlayerCommand::Open {
             paths,
-            start_index: 0,
+            start_index: index,
             start_position_secs: resume,
             origin: Default::default(),
             server_started,

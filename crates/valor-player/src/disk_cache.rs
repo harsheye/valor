@@ -1312,11 +1312,14 @@ struct State {
     redirect: Option<String>,
     handshake_failed: bool,
     warm_manifest: Option<Manifest>,
+    refresh_at: Option<u64>,
     frontier: u64,
     owners: BTreeMap<u64, u64>,
 }
 #[derive(Default)]
 struct Shared {
+    queued: AtomicBool,
+    preview: Mutex<Option<ureq::http::Response<ureq::Body>>>,
     requested_limits: Mutex<Option<Limits>>,
     scrubbing: AtomicBool,
     meter: crate::transfer::Meter,
@@ -1356,6 +1359,39 @@ impl Session {
     }
 
     pub fn start_at(url: &str, config: NetworkCache, seconds: f64) -> Option<Self> {
+        Self::start_session(url, config, seconds, false, None)
+    }
+
+    pub(crate) fn queue_sequential(url: &str, config: NetworkCache) -> Option<Self> {
+        if !config.disk_enabled { return None; }
+        Self::start_session(url, config, 0., true, None)
+    }
+
+    pub(crate) fn promote(&self, config: NetworkCache) {
+        self.shared.queued.store(false, Ordering::Release);
+        self.set_config(config);
+    }
+
+    pub(crate) fn refreshed(&self, url: &str, config: NetworkCache, seconds: f64) -> Option<Self> {
+        Self::start_session(url, config, seconds, false, Some(self))
+    }
+
+    pub(crate) fn is_refreshed(&self) -> bool {
+        self.shared.state.lock().refresh_at.is_some()
+    }
+
+    pub(crate) fn has_cache(&self) -> bool {
+        self.shared.state.lock().store.as_ref().is_some_and(|store| !store.sizes.is_empty())
+    }
+
+    fn start_session(url: &str, config: NetworkCache, seconds: f64, queued: bool, previous: Option<&Self>) -> Option<Self> {
+        let preview = if queued {
+            let mut slot = PREVIEW.lock();
+            if !slot.as_ref().is_some_and(|(key, time, response)| {
+                key == url && time.elapsed() < Duration::from_secs(300) && response.status().as_u16() == 200
+            }) { return None; }
+            slot.take().map(|(_, _, response)| response)
+        } else { None };
         let resuming = seconds > 0.0;
         if url.starts_with("http://127.0.0.1:")
             && (url.contains("/valor-zip/") || url.contains("/valor-torrent/"))
@@ -1383,6 +1419,8 @@ impl Session {
         let route = format!("/{}", blake3::hash(&secret).to_hex());
         let local = format!("http://{}{route}", listener.local_addr().ok()?);
         let shared = Arc::new(Shared::default());
+        shared.queued.store(queued, Ordering::Release);
+        *shared.preview.lock() = preview;
         let url_hash = blake3::hash(url.as_bytes()).to_hex().to_string();
         let dir = root();
         let meta = meta_path(&dir, &url_hash);
@@ -1392,7 +1430,29 @@ impl Session {
             if resuming {
                 s.resume_deadline = Some(Instant::now() + Duration::from_secs(70));
             }
-            if let Some(manifest) = config.disk_enabled.then(|| Manifest::load(&meta)).flatten()
+            if let Some(old) = previous {
+                // Move the live store (including RAM pages and the directory lock).
+                // Dropping and reopening it would purge zero-retention sessions.
+                let mut prior = old.shared.state.lock();
+                let store = prior.store.as_ref()?;
+                let manifest = Manifest::load(store.meta_path.as_ref()?)?;
+                if manifest.key != store.key || manifest.size != prior.size { return None; }
+                let offset = prior.offset.min(prior.size);
+                let mut gap = store.next_gap(offset).min(prior.size);
+                if gap == prior.size { gap = store.next_gap(0).min(prior.size); }
+                s.size = prior.size;
+                s.offset = offset;
+                s.resume_start = Some(offset);
+                s.refresh_at = Some(gap);
+                s.frontier = store.next_gap(0);
+                s.duration_secs = prior.duration_secs;
+                s.outro_secs = prior.outro_secs;
+                s.ranges = prior.ranges;
+                s.warm_manifest = Some(manifest);
+                old.shared.stopped.store(true, Ordering::Release);
+                s.store = prior.store.take();
+                old.shared.wake.notify_all();
+            } else if let Some(manifest) = config.disk_enabled.then(|| Manifest::load(&meta)).flatten()
                 .filter(|m| m.key == cache_key(url, m.size, &m.etag, &m.last_modified))
             {
                 if let Ok(mut store) = Store::open_media(dir.clone(), manifest.key.clone(), limits, manifest.size) {
@@ -1458,6 +1518,13 @@ impl Session {
                         break;
                     }
                     let mut s = shared.state.lock();
+                    if s.refresh_at.is_some() {
+                        s.issue.get_or_insert("VAL-121");
+                        s.handshake_failed = true;
+                        s.failed = true;
+                        shared.wake.notify_all();
+                        break;
+                    }
                     let retry = s.warm_manifest.is_some() && s.store.is_some();
                     if retry || s.store.is_some() {
                         s.handshake_failed = true;
@@ -3328,7 +3395,7 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
         };
         let reject = |code| {
             let mut state = shared.state.lock();
-            if state.store.is_none() || matches!(code, "VAL-115" | "VAL-116") {
+            if state.refresh_at.is_some() || state.store.is_none() || matches!(code, "VAL-115" | "VAL-116") {
                 state.issue = Some(code);
             }
             io::Error::from(io::ErrorKind::Unsupported)
@@ -3391,12 +3458,74 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
         (warm, at)
     };
 
-    let preview = {
+    let refresh_at = shared.state.lock().refresh_at;
+    if let (Some(at), Some(m)) = (refresh_at, warm.as_ref()) {
+        // Never substitute a byte-zero preview or a new URL-keyed store on rotation.
+        if at >= m.size {
+            heartbeat_until_stopped(shared);
+            return Ok(());
+        }
+        let response = open(at, true)?;
+        let header = |name: &str| response.headers().get(name)
+            .and_then(|v| v.to_str().ok()).unwrap_or_default();
+        if response.status().as_u16() != 206 {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        if parse_content_range_size(header("content-range"), at) != Some(m.size)
+            || !matches!(header("content-encoding"), "" | "identity")
+            || (!m.etag.is_empty() && header("etag") != m.etag)
+            || (m.etag.is_empty() && !m.last_modified.is_empty()
+                && header("last-modified") != m.last_modified)
+        {
+            shared.state.lock().issue = Some("VAL-122");
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        // Without a strong validator, compare a cached sample before joining streams.
+        if m.etag.is_empty() || m.etag.starts_with("W/") {
+            let (start, expected) = {
+                let s = shared.state.lock();
+                let store = s.store.as_ref().ok_or(io::ErrorKind::Interrupted)?;
+                let (&index, &length) = store.sizes.range(..=at.saturating_sub(1)/BLOCK).next_back()
+                    .or_else(|| store.sizes.first_key_value()).ok_or(io::ErrorKind::InvalidData)?;
+                let n = length.min(256);
+                let start = index * BLOCK + length - n;
+                let mut expected = vec![0; n as usize];
+                if n == 0 || store.read(start, &mut expected)? != expected.len() {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                (start, expected)
+            };
+            let range = format!("bytes={start}-{}", start + expected.len() as u64 - 1);
+            let req = agent.get(url).header("Accept-Encoding", "identity").header("Range", &range);
+            let mut sample = apply_ureq_headers(req, url, url).call().map_err(io::Error::other)?;
+            if sample.status().as_u16() != 206 || sample.headers().get("content-range")
+                .and_then(|v| v.to_str().ok()).and_then(|v| parse_content_range_size(v,start)) != Some(m.size) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let mut bytes = vec![0; expected.len()];
+            sample.body_mut().as_reader().read_exact(&mut bytes)?;
+            if bytes != expected {
+                shared.state.lock().issue = Some("VAL-122");
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+        }
+        let mut s = shared.state.lock();
+        s.warm_manifest = None;
+        s.ranges = true;
+        if let Some(store) = &mut s.store { store.sequential = false; }
+        if response.get_uri().to_string() != url { s.redirect = Some(response.get_uri().to_string()); }
+        drop(s);
+        drop(response);
+        shared.wake.notify_all();
+        return run_range_pool(shared, url, &m.etag, m.size, limits);
+    }
+
+    let preview = shared.preview.lock().take().or_else(|| {
         let mut slot = PREVIEW.lock();
         if disk && slot.as_ref().is_some_and(|(key, time, _)| key == url && time.elapsed() < Duration::from_secs(300)) {
             slot.take().map(|(_, _, response)| response)
         } else { None }
-    };
+    });
     let mut from_preview = preview.is_some();
     if !from_preview && disk && !is_gofile(url) && initial_at == 0 {
         if let Some(seed) = take_direct_seed(url) {
@@ -3509,7 +3638,7 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
         Some(response.get_uri().to_string())
     };
     if let Some(target) = final_url.filter(|target| target != url) {
-        if response.status().as_u16() == 200 {
+        if response.status().as_u16() == 200 && !shared.queued.load(Ordering::Acquire) {
             // A redirect can drop Range even when the final media endpoint supports it.
             let end = if cold && initial_at == 0 { STARTUP_BYTES as u64 - 1 } else { initial_at };
             let range = format!("bytes={initial_at}-{end}");
@@ -3710,7 +3839,9 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
             continue;
         }
         let now = Instant::now();
-        let rate = if discarding {
+        let rate = if shared.queued.load(Ordering::Acquire) {
+            Some(1024.)
+        } else if discarding {
             None
         } else {
             pacer.rate(now, anchor, gap.saturating_sub(anchor), capacity, bitrate, paused)
@@ -3728,6 +3859,10 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
         let write_at = if connected { at } else { gap };
         drop(s);
         if !connected {
+            if shared.queued.load(Ordering::Acquire) {
+                tracing::warn!(offset = at, "Queued sequential connection closed before playback");
+                return Err(io::ErrorKind::ConnectionAborted.into());
+            }
             match open(write_at, false) {
                 Ok(resp) => {
                     let header = |name: &str| resp.headers().get(name)?.to_str().ok();
@@ -4741,6 +4876,140 @@ mod tests {
         assert!(store.sizes.contains_key(&19), "newest block must be kept");
         drop(store);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn link_refresh_keeps_live_pages_and_requests_first_uncached_byte() {
+        use std::io::{BufRead, BufReader};
+        let _guard = shared_root_lock();
+        for mode in ["ok", "ignored", "changed", "complete", "sample"] {
+            let origin = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let url = format!("http://{}/movie?new", origin.local_addr().unwrap());
+            let config = NetworkCache {
+                disk_enabled: true,
+                retention_minutes: 0,
+                ..native_range_config()
+            };
+            let size = 8192u64;
+            let cached = if mode == "complete" { size } else { 3507 };
+            let etag = if mode == "sample" { "" } else { "\"file-a\"" };
+            let key = cache_key("old", size, etag, "");
+            let dir = root();
+            let meta = meta_path(&dir, &blake3::hash(b"old").to_hex());
+            let mut store = Store::open_media(dir, key.clone(), Limits::from(config), size).unwrap();
+            store.meta_path = Some(meta.clone());
+            store.append(0, &vec![42; cached as usize]).unwrap();
+            Manifest {
+                size,
+                key,
+                etag: etag.into(),
+                ranges: true,
+                last_modified: String::new(),
+            }
+            .save(&meta)
+            .unwrap();
+            let old = Session {
+                shared: Arc::default(),
+                url: String::new(),
+            };
+            {
+                let mut state = old.shared.state.lock();
+                state.offset = 1300;
+                state.ranges = true;
+                state.size = size;
+                state.store = Some(store);
+            }
+            let session = old.refreshed(&url, config, 12.).unwrap();
+            drop(old);
+            if mode == "complete" {
+                origin.set_nonblocking(true).unwrap();
+                assert_eq!(
+                    ureq::get(&session.url)
+                        .call()
+                        .unwrap()
+                        .into_body()
+                        .read_to_vec()
+                        .unwrap(),
+                    vec![42; size as usize]
+                );
+                assert!(origin.accept().is_err());
+                continue;
+            }
+            let server = thread::spawn(move || {
+                let mut starts = vec![];
+                let requests = match mode {
+                    "ok" => 2,
+                    "sample" => 3,
+                    _ => 1,
+                };
+                for _ in 0..requests {
+                    let (mut socket, _) = origin.accept().unwrap();
+                    let headers = BufReader::new(&socket)
+                        .lines()
+                        .map(Result::unwrap)
+                        .take_while(|l| !l.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let (start, end) = parse_http_range(&headers, size as usize).unwrap();
+                    starts.push(start);
+                    if mode == "ignored" {
+                        write!(
+                            socket,
+                            "HTTP/1.1 200 OK\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n"
+                        )
+                        .unwrap();
+                        break;
+                    }
+                    let tag = if mode == "changed" {
+                        "\"file-b\""
+                    } else {
+                        etag
+                    };
+                    let n = end - start + 1;
+                    write!(socket,"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{size}\r\nContent-Length: {n}\r\nETag: {tag}\r\nConnection: close\r\n\r\n").unwrap();
+                    let _ = socket.write_all(&vec![if start < cached as usize { 42 } else { 73 }; n]);
+                }
+                starts
+            });
+            let ready = matches!(mode, "ok" | "sample");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while session.issue().is_none()
+                && session
+                    .shared
+                    .state
+                    .lock()
+                    .store
+                    .as_ref()
+                    .unwrap()
+                    .next_gap(0)
+                    < size
+            {
+                assert!(Instant::now() < deadline, "timeout: {mode}");
+                thread::sleep(Duration::from_millis(10));
+            }
+            let starts = server.join().unwrap();
+            assert_eq!(starts[0], cached as usize);
+            assert!(!starts.contains(&0));
+            let state = session.shared.state.lock();
+            let store = state.store.as_ref().unwrap();
+            assert_eq!(store.next_gap(0), if ready { size } else { cached });
+            assert_eq!(
+                state.issue,
+                if ready {
+                    None
+                } else if mode == "changed" {
+                    Some("VAL-122")
+                } else {
+                    Some("VAL-121")
+                }
+            );
+            let mut bytes = vec![0; size as usize];
+            store.read(0, &mut bytes).unwrap();
+            assert!(bytes[..cached as usize].iter().all(|&b| b == 42));
+            if ready {
+                assert!(bytes[cached as usize..].iter().all(|&b| b == 73));
+            }
+        }
     }
 
     #[test]

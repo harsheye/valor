@@ -1,6 +1,7 @@
 mod prefetch;
 mod scheduler;
 mod origin;
+pub mod drive;
 use valor_core::path_utils::extract_episode_code as episode;
 use scheduler::{Request, CANCELLED};
 mod opening;
@@ -371,6 +372,9 @@ fn check_probe(p: &origin::ProbeResponse) -> Result<()> {
 
 pub fn provider_page(input: &str) -> Option<String> {
     let u = url::Url::parse(input.trim()).ok()?;
+    if let Some(id) = drive::file_id(input) {
+        return Some(format!("https://drive.google.com/file/d/{id}/view"));
+    }
     let (base, id) = match u.host_str()? {
         "pixeldrain.com" | "www.pixeldrain.com" | "pixeldrain.dev" => (
             "https://pixeldrain.com/u/",
@@ -460,7 +464,7 @@ fn inspect_direct_media(url: String, archive: &dyn Fn(), stop: PreviewCancel, se
             startup_range,
             8,
             false,
-            8,
+            if drive::file_id(&url).is_some() { 16384 } else { 8 },
             Some(&stop), Some(send.clone()),
         ) {
             if stop.is_cancelled() { return Err(CANCELLED); }
@@ -470,6 +474,7 @@ fn inspect_direct_media(url: String, archive: &dyn Fn(), stop: PreviewCancel, se
             }
             let checked = check_probe(&p);
             if checked == Err(WEB_PAGE) {
+                if drive::confirmation(&url, &p).is_some() { return Err(drive::WARNING); }
                 if let Some(candidate) = crate::disk_cache::direct_candidate(&url) {
                     let direct = origin::probe_events(
                         &candidate, startup_range, 8, false, 8, Some(&stop), Some(send.clone()),

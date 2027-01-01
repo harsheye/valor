@@ -1120,10 +1120,18 @@ impl<'a> ShellRenderer<'a> {
     }
 
     pub fn show_notices(&self, ui: &Ui, state: &mut ShellState) {
+        self.show_notices_in_view(ui, state, false);
+    }
+
+    pub fn show_notices_in_view(&self, ui: &Ui, state: &mut ShellState, playing: bool) {
         state.notices.retain(|(title, _, at)| {
             at.elapsed().as_secs() < if *title == "Update available" { 12 } else { 5 }
         });
-        let bounds = ui.ctx().content_rect();
+        let mut bounds = ui.ctx().content_rect();
+        // Leave the player's top row clear even when controls fade back in.
+        if playing {
+            bounds.min.y += (bounds.height() - 180.).clamp(0., 72.);
+        }
         if state.status_toast.is_some() {
             state.notices.clear();
             self.render_notification(ui, bounds, state);
@@ -1136,8 +1144,10 @@ impl<'a> ShellRenderer<'a> {
             return;
         }
         let top = bounds.top() + if self.tokens.skin.id == "netflix" { 88. } else { 64. };
-        let playback_top = bounds.top() + 100.;
+        let playback_top = bounds.top() + if playing { 56. } else { 100. };
         let playback_accent = match *title {
+            "Added to queue" | "Link refreshed" if playing && self.tokens.skin.id == "netflix" =>
+                Some(self.tokens.accent),
             "Playing from link" => Some(if self.tokens.skin.id == "netflix" {
                 Color32::from_rgb(0xE5, 0x09, 0x14)
             } else {
@@ -1191,7 +1201,7 @@ impl<'a> ShellRenderer<'a> {
                 let icon = Rect::from_center_size(rect.left_center() + vec2(32., 0.), vec2(32., 32.));
                 let glyph = match *title {
                     "Update available" => "settings.download",
-                    "Server connected" | "App connected" => "check",
+                    "Server connected" | "App connected" | "Added to queue" | "Link refreshed" => "check",
                     _ => "info",
                 };
                 self.notice_icon(ui, icon, glyph);
@@ -1212,7 +1222,8 @@ impl<'a> ShellRenderer<'a> {
         body: &str,
         _at: std::time::Instant,
     ) {
-        let tk = crate::skins::vlc::palette(ui).tokens;
+        let tk = crate::playback_dialog::vlc_theme(ui.ctx())
+            .unwrap_or_else(|| crate::skins::vlc::palette(ui).tokens);
         let width = (bounds.width() - 40.).clamp(180., 360.);
         let max_text_w = (width - 76.).max(60.);
         let title_font = crate::skins::vlc::fonts::inter_medium(14.);
@@ -1238,6 +1249,7 @@ impl<'a> ShellRenderer<'a> {
             }
             "Marked unwatched" => ("info", tk.fg_a1),
             "Update available" => ("download", tk.accent_main),
+            "Added to queue" | "Link refreshed" => ("check-active", tk.accent_main),
             "Playing from link" => ("streaming", tk.accent_main),
             _ => ("info", tk.fg_a1),
         };
@@ -8194,6 +8206,36 @@ mod redesign_tests {
         let gap = labels["Wide"].x - labels["Trip"].x;
         let wide_gap = labels["Zoom"].x - labels["Wide"].x;
         assert!(gap > 0. && (gap - wide_gap).abs() < 2., "{labels:?}");
+    }
+
+    #[test]
+    fn queue_feedback_clears_player_header() {
+        for skin in ["netflix", "vlc", "oled-black", "tissuepaper", "cnx"] {
+            let ctx = egui::Context::default();
+            if skin == "vlc" {
+                crate::skins::vlc::fonts::install_vlc_fonts(&ctx);
+            } else {
+                crate::cnx_theme::install_cnx_fonts(&ctx);
+            }
+            let tokens = ShellTokens::from_skin_id(skin);
+            let icons = IconRegistry::new();
+            let renderer = ShellRenderer::new(&tokens, &icons);
+            let mut state = ShellState::new();
+            state.notify("Added to queue", "Current playback will continue.");
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(360., 400.));
+            for frame in 0..3 {
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), ..Default::default()
+                }, |ui| renderer.show_notices_in_view(ui, &mut state, true));
+                out.textures_delta.clear();
+                if frame == 2 {
+                    assert!(out.shapes.iter().any(|s| matches!(&s.shape,
+                        egui::Shape::Text(t) if t.galley.text() == "Added to queue"
+                            && t.pos.y >= 120. && screen.contains_rect(Rect::from_min_size(t.pos, t.galley.size()))
+                    )), "{skin}");
+                }
+            }
+        }
     }
 
     #[test]

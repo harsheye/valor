@@ -1,5 +1,5 @@
 use super::{identify, queue_sources, BrowserHandoff};
-use egui::{vec2, Align, Button, Context, Label, Layout, RichText, Stroke, TextureId};
+use egui::{vec2, Button, Context, Label, RichText, Stroke, TextureId};
 use valor_ui::{
     cnx_theme::{font_outfit_regular as regular, font_outfit_semibold as bold},
     shell_tokens::{radii, spacing::*},
@@ -21,12 +21,30 @@ fn display_text(value: &str) -> Option<&str> {
 
 pub(super) fn show(
     ctx: &Context,
-    skin: &str,
+    tokens: &valor_ui::shell_tokens::ShellTokens,
     link: &str,
     incoming: &BrowserHandoff,
     poster: Option<TextureId>,
 ) -> Choice {
-    let (t, frame) = queue_sources::queue_style(skin);
+    let cinema = tokens.skin.id == "netflix";
+    let vlc = valor_ui::playback_dialog::vlc_theme(ctx);
+    let (mut t, _) = queue_sources::queue_style(&tokens.skin.id);
+    if !cinema {
+        t = tokens.clone();
+    }
+    if let Some(v) = vlc {
+        t.content_surface = v.bg_a3;
+        t.text_primary = v.fg_1;
+        t.text_secondary = v.fg_2;
+        t.accent = v.accent_main;
+        t.field_fill = v.bg_a1;
+        t.divider = v.divider_bright;
+    }
+    let frame = egui::Frame::new()
+        .inner_margin(22)
+        .corner_radius(if vlc.is_some() { 8 } else { 16 })
+        .fill(t.content_surface)
+        .stroke(Stroke::new(1., t.divider));
     let url = url::Url::parse(link).ok();
     let source = match url.as_ref().and_then(url::Url::host_str) {
         Some("drive.usercontent.google.com" | "drive.google.com") => "Google Drive",
@@ -67,6 +85,8 @@ pub(super) fn show(
         .show(ctx, |ui| {
             ui.set_width(width);
             ui.spacing_mut().item_spacing = vec2(PAD_16, PAD_4);
+            let close =
+                egui::Rect::from_min_size(ui.cursor().min + vec2(width - 26., -6.), vec2(30., 30.));
             ui.horizontal(|ui| {
                 if width >= 352. {
                     if let Some(id) = poster {
@@ -87,10 +107,10 @@ pub(super) fn show(
                     }
                 }
                 ui.vertical(|ui| {
-                    ui.set_width(ui.available_width());
+                    ui.set_width((ui.available_width() - 32.).max(100.));
                     ui.add(
                         Label::new(
-                            RichText::new(format!("From your browser · {source}"))
+                            RichText::new(format!("From {source}"))
                                 .font(regular(14.))
                                 .color(t.text_secondary),
                         )
@@ -98,7 +118,7 @@ pub(super) fn show(
                     )
                     .on_hover_text(source);
                     let heading = ui.add(
-                        Label::new(RichText::new(title).font(bold(24.)).color(t.text_primary))
+                        Label::new(RichText::new(title).font(bold(22.)).color(t.text_primary))
                             .truncate(),
                     );
                     heading.on_hover_text(filename.unwrap_or(title));
@@ -114,43 +134,65 @@ pub(super) fn show(
                     }
                 });
             });
-            ui.add_space(PAD_16);
-            ui.visuals_mut().widgets.noninteractive.bg_stroke = Stroke::new(1., t.divider);
-            ui.separator();
+            let cancel = ui
+                .interact(close, ui.scope_id().with("cancel"), egui::Sense::click())
+                .on_hover_text("Cancel");
+            ui.painter().text(
+                close.center(),
+                egui::Align2::CENTER_CENTER,
+                "×",
+                egui::FontId::proportional(20.),
+                if cancel.hovered() {
+                    t.text_primary
+                } else {
+                    t.text_secondary
+                },
+            );
+            if cancel.clicked() {
+                choice = Choice::Cancel;
+            }
             ui.add_space(PAD_12);
-            let stacked = width < 352.;
+            ui.label(
+                RichText::new("Add to the queue to keep watching, or switch now.")
+                    .font(regular(14.))
+                    .color(t.text_secondary),
+            );
+            ui.add_space(PAD_8);
+            let stacked = width < 304.;
+            let size = if stacked { width } else { (width - 12.) / 2. };
             let layout = if stacked {
-                Layout::top_down(Align::Center)
+                egui::Layout::top_down(egui::Align::Center)
             } else {
-                Layout::right_to_left(Align::Center)
+                egui::Layout::left_to_right(egui::Align::Center)
             };
-            ui.allocate_ui_with_layout(vec2(width, 40.), layout, |ui| {
-                ui.spacing_mut().item_spacing = vec2(PAD_12, PAD_8);
-                for (action, label, size) in [
-                    (Choice::Queue, "Add to queue", 132.),
-                    (Choice::Play, "Play now", 104.),
-                    (Choice::Cancel, "Cancel", 76.),
-                ] {
-                    let color = if action == Choice::Queue {
-                        t.text_on_accent
-                    } else {
-                        t.text_primary
-                    };
-                    let button = Button::new(RichText::new(label).font(bold(15.)).color(color))
-                        .corner_radius(radii::CONTROLS)
-                        .min_size(vec2(if stacked { width } else { size }, 40.));
-                    let button = match action {
-                        Choice::Queue => button.fill(t.accent),
-                        Choice::Play => button
-                            .fill(t.field_fill)
-                            .stroke(Stroke::new(1., t.divider_strong)),
-                        _ => button.frame_when_inactive(false),
-                    };
-                    if ui.add(button).clicked() {
-                        choice = action;
+            ui.allocate_ui_with_layout(
+                vec2(width, if stacked { 92. } else { 42. }),
+                layout,
+                |ui| {
+                    ui.spacing_mut().item_spacing = vec2(12., 8.);
+                    for (action, label) in
+                        [(Choice::Queue, "Add to queue"), (Choice::Play, "Play now")]
+                    {
+                        let primary = action == Choice::Queue;
+                        let (fill, ink) = match (cinema, primary) {
+                            (true, true) => (egui::Color32::WHITE, egui::Color32::BLACK),
+                            (_, true) => (t.accent, t.text_on_accent),
+                            (_, false) => (t.field_fill, t.text_primary),
+                        };
+                        let button = if let Some(v) = vlc {
+                            valor_ui::playback_dialog::vlc_button(v, label, primary)
+                        } else {
+                            Button::new(RichText::new(label).font(bold(15.)).color(ink))
+                                .fill(fill)
+                                .stroke(Stroke::NONE)
+                                .corner_radius(if cinema { 21 } else { 8 })
+                        };
+                        if ui.add_sized(vec2(size, 42.), button).clicked() {
+                            choice = action;
+                        }
                     }
-                }
-            });
+                },
+            );
         });
     if modal.should_close() {
         Choice::Cancel
@@ -196,7 +238,7 @@ mod tests {
                     |ui| {
                         result = show(
                             ui.ctx(),
-                            skin,
+                            &valor_ui::shell_tokens::ShellTokens::from_skin_id(skin),
                             "https://drive.usercontent.google.com/download?token=private",
                             &incoming,
                             None,
@@ -206,6 +248,7 @@ mod tests {
                 out.textures_delta.clear();
                 (result, out.shapes)
             };
+            render(vec![]);
             render(vec![]);
             let (initial, shapes) = render(vec![]);
             assert_eq!(initial, Choice::Wait);
@@ -218,13 +261,13 @@ mod tests {
                 }
             }
             assert!(labels.contains_key("The Twin"));
-            assert!(labels.contains_key("From your browser · Google Drive"));
+            assert!(labels.contains_key("From Google Drive"));
             assert!(labels
                 .keys()
                 .any(|s| s.contains("Season 1") && s.contains("ZIP archive")));
             let primary = labels["Add to queue"];
             let accent = if skin == "netflix" {
-                valor_ui::history::row::ACCENT
+                egui::Color32::WHITE
             } else {
                 crate::shell_app::ShellTokens::from_skin_id(skin).accent
             };
@@ -239,7 +282,7 @@ mod tests {
             for (name, expected) in [
                 ("Play now", Choice::Play),
                 ("Add to queue", Choice::Queue),
-                ("Cancel", Choice::Cancel),
+                ("×", Choice::Cancel),
             ] {
                 let pos = labels[name];
                 assert!(panel.contains(pos));

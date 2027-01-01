@@ -312,6 +312,17 @@ impl Network {
         self.stream_idle_since = None;
     }
 
+    pub(super) fn keep_queue_archives(&mut self, paths: &[PathBuf], state: &mut ShellState) {
+        let needed = |stream: &Stream| stream.urls.iter().any(|url| paths.iter().any(|p| p == std::path::Path::new(url)));
+        self.queued_archives.retain(&needed);
+        if let Some(stream) = self.stream.take_if(|s| needed(s)) {
+            stream.pause_prefetch();
+            self.queued_archives.push(stream);
+            self.stream_idle_since = None;
+        }
+        self.refresh_availability(state);
+    }
+
     pub(super) fn release_queued_archives(&mut self, state: &mut ShellState) {
         if !self.queued_archives.is_empty() {
             self.queued_archives.clear();
@@ -440,11 +451,25 @@ impl Network {
 
     fn take_direct_handoff(&mut self, outcome: &Outcome) -> Option<BrowserHandoff> {
         if outcome.is_err() { return None; }
-        let handoff = self.browser_handoff.take()?;
-        matches!(outcome, Ok(NetOutcome::DirectPreview(_))).then_some(handoff)
+        let handoff = self.browser_handoff.take();
+        if !matches!(outcome, Ok(NetOutcome::DirectPreview(_))) { return None; }
+        // A replacement URL can lose the browser metadata. Keep the queue intent
+        // so the direct result never reaches the interactive details renderer.
+        handoff.or_else(|| self.enqueue_handoff.then_some(BrowserHandoff {
+            filename: None, tmdb_id: None, title: None, media_type: None,
+        }))
     }
 
     fn accept_probe(&mut self, outcome: Outcome) {
+        if self.enqueue_handoff && self.resume.is_none() {
+            if let Ok(NetOutcome::List(collection)) = &outcome {
+                let mut playable = collection.entries.iter().filter(|e| e.supported);
+                if let Some(entry) = playable.next().filter(|_| playable.next().is_none()) {
+                    // Reuse the saved-entry selection path when no picker is needed.
+                    self.resume = Some((item(&entry.name, entry.size, String::new()).fingerprint, 0.));
+                }
+            }
+        }
         if matches!(outcome, Ok(NetOutcome::DirectPreview(_))) {
             self.resume = None;
             self.opening = false;
@@ -500,6 +525,10 @@ impl Network {
             *stream = rx.try_recv().ok()?;
         }
         Some(stream.as_ref()?.url.clone().into())
+    }
+
+    fn background_inspection(&self) -> bool {
+        self.refresh_target.is_some() || (self.enqueue_handoff && self.pending.is_some() && self.result.is_none())
     }
 
     pub(super) fn busy(&self) -> bool {
@@ -1604,7 +1633,7 @@ impl ValorShellApp {
                 }
             }
         }
-        if !net.loading_zip && !self.tmdb_token.trim().is_empty() {
+        if !net.background_inspection() && !net.loading_zip && !self.tmdb_token.trim().is_empty() {
             if let Some(preview) = &net.zip_preview {
                 let info = &preview.info;
                 if !net.lookup_title.eq_ignore_ascii_case(&info.title) {
@@ -1757,7 +1786,7 @@ impl ValorShellApp {
             if self.state.settings.network_cache.retention_minutes > 0 {
                 checkpoint_zip(&self.db, &net.input, &stream);
             }
-            if std::mem::take(&mut net.enqueue_handoff) && playback_active(self.player.snapshot().read().state) {
+            if std::mem::take(&mut net.enqueue_handoff) && (self.state.settings.skin_id == "netflix" || playback_active(self.player.snapshot().read().state)) {
                 net.resume = None;
                 net.opening = false;
                 let playing = net.stream.replace(stream);
@@ -1796,7 +1825,7 @@ impl ValorShellApp {
             self.state.ensure_library_models(&self.items, &self.positions);
             return;
         }
-        if self.matcher.is_some() || net.refresh_target.is_some() { return; }
+        if self.matcher.is_some() || net.background_inspection() { return; }
         if net.result.is_none() {
             if self.opening_media.is_some() {
                 if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
@@ -1827,6 +1856,7 @@ impl ValorShellApp {
         let mut pick = None;
         let mut retry_open = false;
         let mut edit = false;
+        let mut confirm_drive = false;
         let mut paste_retry = false;
         let mut search_tmdb = None;
         let mut apply_tmdb: Option<selector::TmdbMatchItem> = None;
@@ -1949,6 +1979,14 @@ impl ValorShellApp {
                             .map(|line| valor_ui::media_stats::inspect_url(line).host)
                             .unwrap_or_default();
                         let (retry, paste_new, change, dismiss) = stream_ui::error_dialog(ui, e, &failed_host);
+                        if *e == remote_zip::drive::WARNING {
+                            ui.vertical_centered(|ui| {
+                                let button = if let Some(t) = valor_ui::playback_dialog::vlc_theme(ctx) {
+                                    valor_ui::playback_dialog::vlc_button(t,"Stream anyway",true)
+                                } else { stream_ui::primary("Stream anyway", 196., 38.) };
+                                confirm_drive = ui.add(button).clicked();
+                            });
+                        }
                         if let Some(page) = remote_zip::provider_page(&net.input) {
                             ui.hyperlink_to("Open file page in browser", page);
                         }
@@ -2056,6 +2094,18 @@ impl ValorShellApp {
             }
         }
         let net = &mut self.network;
+        if confirm_drive {
+            let input = net.input.clone();
+            let stop = net.stop.clone();
+            net.run(move || {
+                let url = remote_zip::drive::confirmed_url(&input, &stop)?;
+                match remote_zip::inspect_events(url, || {}, stop, Arc::new(|_| {}))? {
+                    InspectedSource::Direct(media) => Ok(NetOutcome::DirectPreview(media)),
+                    InspectedSource::List(collection) => Ok(NetOutcome::List(collection)),
+                }
+            });
+            return;
+        }
         if retry_open {
             let enqueue = net.enqueue_handoff;
             let handoff = net.browser_handoff.take();
@@ -2066,6 +2116,7 @@ impl ValorShellApp {
         }
         if paste_retry {
             match clipboard::read() {
+                Ok(link) if net.enqueue_handoff => net.queue_link(link),
                 Ok(link) => net.submit(link),
                 Err(code) => {
                     let (_, _, help) = valor_ui::playback_dialog::explain(code);
@@ -2161,7 +2212,13 @@ impl ValorShellApp {
                 self.state.notify("Could not queue media", error);
             }
         } else {
-            self.open_explicit_queue(ready);
+            if self.state.settings.skin_id == "netflix" {
+                self.library_queue.append(ready);
+                self.state.netflix_detail = None;
+                self.state.selected_series = None;
+            } else {
+                self.open_explicit_queue(ready);
+            }
         }
     }
 
@@ -2195,7 +2252,7 @@ impl ValorShellApp {
                 .and_then(|path| self.textures.get_or_request(ctx, &format!("handoff:{}", path.display()), Some(path)))
                 .map(|t| t.id());
             use handoff_dialog::Choice;
-            match handoff_dialog::show(ctx, &self.state.settings.skin_id, link, incoming, poster) {
+            match handoff_dialog::show(ctx, &self.tokens, link, incoming, poster) {
                 Choice::Wait => return,
                 Choice::Cancel => {
                     self.network.incoming.pop_front();
@@ -2217,25 +2274,24 @@ impl ValorShellApp {
     }
 
     fn refresh_browser_link(&mut self, token: u64, previous: PathBuf, media: DirectMedia) {
+        if self.player.refresh_direct_link(token, &previous, &media.url) {
+            self.record_link_refresh(&previous, media.url);
+        }
+    }
+
+    pub(super) fn record_link_refresh(&mut self, previous: &std::path::Path, url: String) {
         let Some(row) = self.state.all_remote_items.iter_mut()
             .find(|row| row.server_kind == "network-direct" && row.stream_url == previous.to_string_lossy())
-        else {
-            tracing::warn!(token, "Browser refresh lost its active library item");
-            return;
-        };
-        if !self.player.refresh_direct_link(token, &previous, &media.url) {
-            tracing::debug!(token, "Discarded stale browser refresh");
-            return;
-        }
+        else { return };
         let key = row.fingerprint.clone();
-        row.stream_url = media.url.clone();
-        let expiry = valor_ui::media_stats::inspect_url(&media.url).expires_at_unix;
+        row.stream_url = url.clone();
+        let expiry = valor_ui::media_stats::inspect_url(&url).expires_at_unix;
         if let Some(name) = self.remote_name_cache.remove(previous.to_string_lossy().as_ref()) {
-            self.remote_name_cache.insert(media.url.clone(), name);
+            self.remote_name_cache.insert(url.clone(), name);
         }
-        self.state.file_share.select(Some(&media.url));
-        self.state.live_temp_links.insert(key.clone(), (media.url.clone(), expiry));
-        self.remote_stream_urls.insert(key, media.url);
+        self.state.file_share.select(Some(&url));
+        self.state.live_temp_links.insert(key.clone(), (url.clone(), expiry));
+        self.remote_stream_urls.insert(key, url);
         Self::save_live_temp_links(&self.db, &mut self.state.live_temp_links, &mut self.remote_stream_urls);
         let rows: Vec<_> = self.state.all_remote_items.iter()
             .filter(|item| item.server_kind == "network-direct").cloned().collect();
@@ -2246,6 +2302,10 @@ impl ValorShellApp {
     }
 
     fn enqueue_browser_items(&mut self, paths: Vec<PathBuf>) {
+        if self.state.settings.skin_id == "netflix" && !playback_active(self.player.snapshot().read().state) {
+            self.library_queue.append(paths);
+            return;
+        }
         let token = self.player.snapshot().read().token;
         match self.player.send(PlayerCommand::Enqueue { token, paths }) {
             Ok(()) => self.state.notify("Added to queue", "Current playback will continue."),
@@ -2285,7 +2345,7 @@ impl ValorShellApp {
         self.save_direct_catalog(&rows);
         self.state.bump_data_revision();
         self.state.ensure_library_models(&self.items, &self.positions);
-        if std::mem::take(&mut self.network.enqueue_handoff) && playback_active(self.player.snapshot().read().state) {
+        if std::mem::take(&mut self.network.enqueue_handoff) && (self.state.settings.skin_id == "netflix" || playback_active(self.player.snapshot().read().state)) {
             self.enqueue_browser_items(vec![PathBuf::from(&url)]);
             return;
         }
@@ -2382,6 +2442,39 @@ mod tests {
     }
 
     #[test]
+    fn queue_handoff_bypasses_details_even_without_browser_metadata() {
+        for browser in [true, false] {
+            let mut net = Network::default();
+            net.enqueue_handoff = true;
+            net.browser_handoff = browser.then(sample_handoff);
+            let result = Ok(NetOutcome::DirectPreview(DirectMedia {
+                url: "https://example.org/movie.mkv".into(),
+                raw_name: None, file_name: None, size_bytes: None,
+            }));
+            let handoff = net.take_direct_handoff(&result).expect("must bypass details");
+            assert_eq!(handoff.tmdb_id, browser.then_some(123));
+            assert!(net.result.is_none() && net.archive.is_none());
+            assert!(Network::default().take_direct_handoff(&result).is_none());
+        }
+    }
+
+    #[test]
+    fn queue_inspection_keeps_loading_modal_off_player() {
+        let mut net = Network::default();
+        let (tx, rx) = mpsc::channel();
+        net.pending = Some(rx);
+        assert!(!net.background_inspection());
+        net.enqueue_handoff = true;
+        assert!(net.background_inspection());
+        tx.send(Err("Inspection failed")).unwrap();
+        let result = net.pending.take().unwrap().try_recv().unwrap();
+        net.accept_probe(result);
+        assert!(!net.background_inspection());
+        net.dismiss_preview();
+        assert!(!net.background_inspection());
+    }
+
+    #[test]
     fn browser_handoff_choice_respects_playback_and_cancellation() {
         for state in [PlaybackState::Playing, PlaybackState::Paused, PlaybackState::Loading, PlaybackState::Buffering] {
             assert!(playback_active(state));
@@ -2447,12 +2540,18 @@ mod tests {
         });
         let mut net = Network::default();
         net.open_handoff(url, sample_handoff());
+        net.enqueue_handoff = true;
         let result = net.pending.take().unwrap().recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         assert!(net.take_direct_handoff(&result).is_none());
         net.accept_probe(result);
-        let NetOutcome::List(list) = net.result.unwrap().unwrap() else { panic!("expected picker") };
+        assert!(!net.background_inspection());
+        assert!(net.resume.is_none());
+        let NetOutcome::List(mut list) = net.result.take().unwrap().unwrap() else { panic!("expected picker") };
         assert_eq!(list.entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
             ["Series.S01E01.mkv", "Series.S01E02.mkv"]);
+        list.entries.truncate(1);
+        net.accept_probe(Ok(NetOutcome::List(list)));
+        assert!(net.resume.is_some(), "single playable entry skips the details picker");
         server.join().unwrap();
     }
 
