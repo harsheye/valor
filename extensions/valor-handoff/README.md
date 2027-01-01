@@ -1,6 +1,6 @@
 # Valor Handoff for macOS
 
-Start a ZIP or video link in Valor from Chrome, Brave or Chromium. You need Valor 1.3.1 open in its normal window and permission to download the file. This is an unpacked Chromium extension with a local helper. The supplied helper installer is for macOS only.
+Start a ZIP or video link in Valor from Chrome, Brave or Chromium. Use the native helper and desktop player from the same build as this extension. Keep Valor open in its normal window and permission to download the file. This is an unpacked Chromium extension with a local helper. The supplied helper installer is for macOS only.
 
 ## Connect once
 
@@ -13,20 +13,26 @@ Start a ZIP or video link in Valor from Chrome, Brave or Chromium. You need Valo
    bash ./install-native-host.sh "$EXTENSION_ID" "/Applications/Valor.app/Contents/MacOS/Valor"
    ```
 
-4. Reload the extension, refresh your open media tabs, then open Valor. Allow access to the sites where you want the chooser, then click a ZIP or video link. Check the extension popup for the result.
+4. Reload the extension, refresh your open media tabs, then open Valor. Allow site access for direct links. Check the extension popup for the result.
 
-## Choose when Valor takes over
+## Choose how to open media
 
-Click a ZIP, video, or marked download link on an HTTP or HTTPS page to open the chooser. **Play in Valor** sends the link to the running player. **Download in browser** starts a browser download. Cancel or press Escape to dismiss the chooser. If playback handoff fails, the chooser stays open so you can retry or select Download.
+Supported HTTP and HTTPS video, audio and ZIP links open Valor Handoff on the page. Choose **Play in Valor** to send the link or **Download in browser** to save the file. Right-click a link and choose **Open with Valor Handoff…** to open the same chooser manually.
 
-For an embedded video or a link with an opaque address, right-click and choose **Open with Valor Handoff…**.
+For redirects and script-generated media downloads, Valor opens the chooser on the originating page. Once the page accepts the chooser, Valor cancels the initial transfer. A canceled entry may remain in browser history. Closing the chooser leaves it canceled. **Download in browser** starts a fresh request. If the source tab cannot be identified or the page cannot display the chooser, the original download continues.
 
-For a download started outside a supported link click, such as through the browser context menu, **Send latest download** in the extension popup can also open a detected file in Valor. The browser download continues in that case.
+Private windows, browser-flagged unsafe downloads, extension-initiated downloads and browser-local blob URLs are excluded from download interception. Sites that require a login, a one-use link or a POST request may require manual handling. If the extension was reloaded, refresh the site before trying again.
+
+The chooser fills **Media filename** from the download or link. For an opaque URL, enter a recognizable filename before playing. **Match on TMDB** suggests a search title from the filename. Search, select a result, then click **Play in Valor**. Episode filenames such as `Show.S02E04.mkv` use TV search and retain the season and episode. TMDB search uses the local helper and Valor’s TMDB settings.
+
+With playback progress enabled, reopening the same meaningful filename restores its saved position across changed URLs. Select the same TMDB match on both handoffs to resume across different release filenames.
+
+**Send latest download** in the extension popup retries a detected download without stopping the browser transfer.
 
 If the popup says the host is unavailable, recheck the ID and app location, rerun the installer, and restart the browser. If the latest item disappeared after the browser worker went idle, trigger the download again. If a site returns an HTML page, an expired link or an account restriction, recheck access in the browser.
 
 ## What leaves the browser
 
-The downloads permission exposes download events. The extension filters for HTTP and HTTPS ZIP and media downloads and uses web requests and cookies to supply the URL, Cookie, Referer, Origin and User-Agent when available. Native messaging sends these to the local Valor process. The extension keeps captured headers in worker memory for reuse for up to five minutes. Valor limits its header cache to 32 entries with a one-hour lifetime. Treat URLs and headers as private. Never paste them into public issues.
+The downloads permission exposes download events. The extension filters for HTTP and HTTPS ZIP and media downloads and uses web requests and cookies to supply the URL, Cookie, Referer, Origin and User-Agent when available. Native messaging sends these, the filename, and the selected title and TMDB ID to the local Valor process. Clicking Search sends the entered title to Valor’s configured TMDB lookup service. The extension keeps captured headers in worker memory for reuse for up to five minutes. Valor limits its header cache to 32 entries with a one-hour lifetime. Treat URLs and headers as private. Never paste them into public issues.
 
 To disconnect, remove the extension and delete the `io.valor.handoff.json` files at the paths printed by the installer. If no other browser uses the helper, remove `~/.valor/native-host/valor-handoff` too.

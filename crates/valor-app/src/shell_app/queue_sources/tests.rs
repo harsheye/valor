@@ -56,6 +56,72 @@ fn grouped_selection_survives_search_and_rechecks_availability() {
 }
 
 #[test]
+fn queue_dialog_fits_network_and_playlist_content() {
+    for skin in ["netflix", "oled-black"] {
+        let ctx = egui::Context::default();
+        valor_ui::cnx_theme::install_cnx_fonts(&ctx);
+        let mut state = ShellState::new();
+        state.settings.skin_id = skin.into();
+        let mut picker = QueuePicker::default();
+        let mut textures = valor_ui::LruTextureCache::new();
+        let mut time = 0.;
+        let mut measure = |tab, state: &ShellState, height| {
+            picker.tab = tab;
+            let mut footer = None;
+            for _ in 0..3 {
+                time += 0.5;
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(960., height),
+                    )),
+                    time: Some(time),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    picker.dialog(ui.ctx(), state, &mut textures);
+                });
+                out.textures_delta.clear();
+                footer = out.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) if t.galley.text() == "Cancel" => {
+                        Some(t.pos.y + t.galley.size().y / 2.)
+                    }
+                    _ => None,
+                });
+            }
+            let rect = ctx
+                .memory(|m| m.area_rect(egui::Id::unique("player-queue-sources")))
+                .unwrap();
+            assert!((32.0..=56.0).contains(&(rect.bottom() - footer.unwrap())));
+            assert!(rect.top() >= 0. && rect.bottom() <= height);
+            rect.height()
+        };
+        let library = measure(0, &state, 800.);
+        let network = measure(2, &state, 800.);
+        let empty = measure(1, &state, 800.);
+        assert!(empty < network && network < 380. && network < library);
+        for i in 0..12 {
+            state.playlists.push(valor_core::models::Collection {
+                id: i.to_string(),
+                name: format!("Playlist {i}"),
+                collection_type: "playlist".into(),
+                item_ids: vec!["Movie".into()],
+                current_index: 0,
+                last_played_at: None,
+                is_pinned: false,
+            });
+            if i == 0 {
+                let single = measure(1, &state, 800.);
+                assert!(single > empty && single < 360.);
+            }
+        }
+        let many = measure(1, &state, 800.);
+        assert!(many > network && many <= library + 20.);
+        assert!(measure(1, &state, 480.) < many);
+    }
+}
+
+#[test]
 fn queue_dialog_theme_layout_and_source_actions() {
     use dialog::Action;
     use egui::{Event, PointerButton, RawInput};
