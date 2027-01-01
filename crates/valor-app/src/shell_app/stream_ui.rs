@@ -657,3 +657,200 @@ pub(super) fn confirm_quit(ctx: &Context) -> Option<bool> {
     });
     modal.inner.or_else(|| modal.should_close().then_some(false))
 }
+
+pub(super) enum FailedAction {
+    Retry,
+    Next,
+    Replace(String),
+    Back,
+}
+
+#[derive(Default)]
+pub(super) struct LinkEdit {
+    pub target: Option<(u64, std::path::PathBuf)>,
+    pub(super) url: String,
+    pub rejected: bool,
+    drive_check: Option<std::sync::mpsc::Receiver<Option<String>>>,
+    drive_url: Option<String>,
+    drive_checked: bool,
+}
+
+pub(super) fn failed_item(
+    ctx: &Context,
+    tokens: &valor_ui::shell_tokens::ShellTokens,
+    raw: &str,
+    remote: bool,
+    next: bool,
+    browser: Option<&str>,
+    edit: &mut LinkEdit,
+) -> Option<FailedAction> {
+    let (code, title, help) = valor_ui::playback_dialog::explain(raw);
+    use valor_player::remote_zip::{drive, PreviewCancel};
+    let drive_link = browser.filter(|url| drive::file_id(url).is_some());
+    if let Some(url) = drive_link.filter(|_| !edit.drive_checked && matches!(code,"VAL-105"|"VAL-114")) {
+        edit.drive_checked = true;
+        let url = url.to_owned();
+        let (tx,rx) = std::sync::mpsc::channel();
+        edit.drive_check = Some(rx);
+        let repaint = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(drive::confirmed_url(&url, &PreviewCancel::new()).ok());
+            repaint.request_repaint();
+        });
+    }
+    if let Some(rx) = &edit.drive_check {
+        if let Ok(result) = rx.try_recv() {
+            edit.drive_url = result;
+            edit.drive_check = None;
+        }
+    }
+    let (title,help) = if edit.drive_url.is_some() {
+        ("Google Drive couldn’t scan this file", drive::WARNING)
+    } else if edit.drive_check.is_some() {
+        ("Checking Google Drive…", "Checking whether the file needs confirmation.")
+    } else if drive_link.is_some() && matches!(code,"VAL-105"|"VAL-114") {
+        ("Google Drive couldn’t provide playable media", "Open the file in your browser to check access, or paste a fresh download link.")
+    } else { (title,help) };
+    let mut action = None;
+    let vlc = vlc_theme(ctx);
+    let cinema = tokens.skin.id == "netflix";
+    let (panel, border, ink, muted, field, accent) = if let Some(t) = vlc {
+        (
+            t.bg_a3,
+            t.divider_bright,
+            t.fg_1,
+            t.fg_2,
+            t.bg_b1,
+            t.accent_main,
+        )
+    } else if cinema {
+        (
+            Color32::from_gray(24),
+            Color32::from_gray(52),
+            Color32::WHITE,
+            SECONDARY,
+            Color32::from_gray(40),
+            RED,
+        )
+    } else {
+        (
+            tokens.nav_surface,
+            tokens.divider_strong,
+            tokens.text_primary,
+            tokens.text_secondary,
+            tokens.field_fill,
+            tokens.accent,
+        )
+    };
+    let button = |label: &'static str, primary: bool| {
+        if let Some(t) = vlc {
+            return vlc_button(t, label, primary);
+        }
+        let (fill, text) = match (cinema, primary) {
+            (true, true) => (Color32::WHITE, Color32::BLACK),
+            (true, false) => (Color32::from_gray(54), ink),
+            (false, true) => (accent, tokens.text_on_accent),
+            (false, false) => (tokens.hover_fill, ink),
+        };
+        Button::new(RichText::new(label).size(14.).color(text).strong())
+            .fill(fill)
+            .stroke(Stroke::NONE)
+            .corner_radius(if cinema { 20 } else { 8 })
+            .min_size(vec2(104., 36.))
+    };
+    let frame = Frame::new()
+        .fill(panel)
+        .stroke(Stroke::new(1., border))
+        .corner_radius(if vlc.is_some() { 8 } else { 14 })
+        .inner_margin(20);
+    let modal = Modal::new(Id::unique("failed_queue_item"))
+        .frame(frame).backdrop_color(Color32::from_black_alpha(if cinema { 210 } else { 150 }))
+        .show(ctx, |ui| {
+            ui.set_width((ctx.content_rect().width() - 66.).clamp(160., 410.));
+            ui.spacing_mut().item_spacing = vec2(10., 10.);
+            ui.spacing_mut().button_padding = vec2(14., 6.);
+            let visuals = ui.visuals_mut();
+            visuals.override_text_color = Some(ink);
+            visuals.extreme_bg_color = field;
+            visuals.selection.stroke.color = accent;
+            visuals.widgets.noninteractive.bg_stroke.color = border;
+            visuals.widgets.inactive.bg_stroke.color = border;
+            visuals.widgets.hovered.bg_stroke.color = accent;
+            egui::ScrollArea::vertical().max_height((ctx.content_rect().height() - 68.).max(100.)).show(ui, |ui| {
+                ui.label(RichText::new(title).size(if cinema { 24. } else { 20. }).strong().color(ink));
+                ui.colored_label(muted, help);
+                ui.label(RichText::new(format!("Error code {code}")).size(12.).color(muted));
+                if let Some(url) = &edit.drive_url {
+                    if ui.add(button("Stream anyway", true)).clicked() {
+                        action = Some(FailedAction::Replace(url.clone()));
+                    }
+                }
+                if remote {
+                    ui.separator();
+                    ui.label("Has the link expired? Paste a fresh direct link for this item.");
+                    let input = ui.add(egui::TextEdit::singleline(&mut edit.url)
+                        .text_color(ink).hint_text(RichText::new("https://…").color(muted)).desired_width(f32::INFINITY).password(true));
+                    if input.changed() { edit.rejected = false; }
+                    if edit.rejected {
+                        ui.colored_label(if vlc.is_some() { accent } else { tokens.danger_text },
+                            "Couldn’t replace this link. Check the HTTP or HTTPS address or reopen the source.");
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.add_enabled(!edit.url.trim().is_empty(), button("Refresh link", true)).clicked() {
+                            action = Some(FailedAction::Replace(edit.url.trim().to_owned()));
+                        }
+                        if let Some(url) = browser {
+                            if ui.add(button("Open in browser", false)).clicked() {
+                                let page = valor_player::remote_zip::provider_page(url);
+                                let _ = super::open_url_in_browser(page.as_deref().unwrap_or(url));
+                            }
+                        }
+                    });
+                }
+                ui.separator();
+                if next { ui.label("Would you like to play the next item?"); }
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add(button("Try again", true)).clicked() { action = Some(FailedAction::Retry); }
+                    if next && ui.add(button("Play next", false)).clicked() { action = Some(FailedAction::Next); }
+                    if ui.add(button("Go back", false)).clicked() { action = Some(FailedAction::Back); }
+                });
+            });
+        });
+    action.or_else(|| modal.should_close().then_some(FailedAction::Back))
+}
+
+#[test]
+fn queue_feedback_follows_skin_and_available_actions() {
+    for skin in ["netflix", "vlc", "cnx", "tissuepaper", "oled-black"] {
+        let tokens = valor_ui::shell_tokens::ShellTokens::from_skin_id(skin);
+        for (remote, next) in [(true, true), (false, true), (true, false)] {
+            let ctx = Context::default();
+            let vlc = (skin == "vlc").then(|| {
+                valor_ui::skins::vlc::tokens::VlcPalette::resolve(&ctx, "light", Color32::GOLD).tokens
+            });
+            ctx.data_mut(|d| d.insert_temp(Id::unique("vlc_dialog_theme"), vlc));
+            let mut edit = LinkEdit::default();
+            for frame in 0..3 {
+                let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(520., 520.));
+                let mut out = ctx.run_ui(egui::RawInput {
+                    time: Some(frame as f64), screen_rect: Some(screen), ..Default::default()
+                }, |ui| {
+                    assert!(failed_item(ui.ctx(), &tokens, "VAL-105", remote, next, None, &mut edit).is_none());
+                });
+                out.textures_delta.clear();
+                if frame == 2 {
+                    let shown = |label: &str| out.shapes.iter().any(|s| matches!(&s.shape,
+                        egui::Shape::Text(t) if t.galley.text() == label && screen.contains_rect(Rect::from_min_size(t.pos, t.galley.size()))));
+                    assert_eq!(shown("Refresh link"), remote, "{skin}");
+                    assert_eq!(shown("Play next"), next, "{skin}");
+                    assert!(shown("Try again") && shown("Go back"), "{skin}");
+                    let panel = vlc.map(|v| v.bg_a3).unwrap_or_else(|| if skin == "netflix" {
+                        Color32::from_gray(24)
+                    } else { tokens.nav_surface });
+                    assert!(out.shapes.iter().any(|s| matches!(&s.shape,
+                        egui::Shape::Rect(r) if r.fill == panel)), "{skin}");
+                }
+            }
+        }
+    }
+}

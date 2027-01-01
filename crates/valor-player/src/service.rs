@@ -290,6 +290,7 @@ struct PlayerCore {
     snapshot: SharedSnapshot,
     event_tx: Sender<PlayerEvent>,
     queue: PlaybackQueue,
+    queued_downloads: Vec<(String, crate::disk_cache::Session)>,
     active_path: Option<PathBuf>,
     token: u64,
     pending_seek_secs: f64,
@@ -531,6 +532,7 @@ impl PlayerService {
             snapshot: Arc::clone(&snapshot),
             event_tx,
             queue: PlaybackQueue::default(),
+            queued_downloads: Vec::new(),
             active_path: None,
             token: 0,
             pending_seek_secs: 0.0,
@@ -1003,14 +1005,24 @@ impl PlayerService {
             return false;
         }
         let path = PathBuf::from(url);
-        let (paused, speed) = {
-            let mut snapshot = core.snapshot.write();
-            if matches!(snapshot.state, PlaybackState::Idle | PlaybackState::Finished | PlaybackState::Error) {
+        let (paused, speed, position) = {
+            let snapshot = core.snapshot.read();
+            if matches!(snapshot.state, PlaybackState::Idle | PlaybackState::Finished) {
                 return false;
             }
-            snapshot.path = Some(path.clone());
-            (snapshot.state == PlaybackState::Paused, snapshot.speed)
+            (snapshot.state == PlaybackState::Paused, snapshot.speed, snapshot.position_secs)
         };
+        let refreshed = if let Some(disk) = core.remote.disk.as_ref().filter(|d| d.has_cache()) {
+            let drive_id = crate::remote_zip::drive::file_id;
+            if let (Some(old), Some(new)) = (previous.to_str().and_then(drive_id), drive_id(url)) {
+                if old != new { return false; }
+            }
+            let Some(session) = disk.refreshed(url, *core.network_cache.read(), position) else {
+                return false;
+            };
+            Some(session)
+        } else { None };
+        core.snapshot.write().path = Some(path.clone());
         let current = core.queue.current_id.clone();
         if let Some(entry) = core.queue.items.iter_mut().find(|entry| Some(&entry.id) == current.as_ref()) {
             entry.path = path.clone();
@@ -1021,7 +1033,7 @@ impl PlayerService {
         core.pending_restart_secs = None;
         core.retry_count = 0;
         tracing::info!(token, "Reloading active browser stream with refreshed link");
-        core.retry_now(false);
+        core.retry_with_cache(false, refreshed);
         true
     }
 
@@ -1219,6 +1231,7 @@ impl PlayerCore {
             _=>{}
         }
         if matches!(command, PlayerCommand::Open { .. } | PlayerCommand::Stop { .. }) {
+            self.queued_downloads.clear();
             self.retire_standby();
         }
         let queue_changed = matches!(
@@ -1336,6 +1349,7 @@ impl PlayerCore {
                             self.video_preferences.as_ref(),
                             active_path,
                             remote,
+                            None,
                             *self.network_cache.read(),
                             snapshot,
                             event_tx,
@@ -1993,6 +2007,18 @@ impl PlayerCore {
                         title,
                         duration_secs: None,
                     });
+                    let entry = &self.queue.items[next_idx];
+                    if next_idx > 0 && self.queued_downloads.len() < 2
+                        && self.video_preferences.as_ref().is_none_or(|prefs| prefs.http_proxy.is_empty())
+                        && !self.queue.items[..next_idx].iter().any(|other| other.path == entry.path)
+                    {
+                        if let Some(session) = entry.path.to_str().and_then(|url|
+                            crate::disk_cache::Session::queue_sequential(url, *self.network_cache.read()))
+                        {
+                            tracing::info!(token, index = next_idx, "Keeping queued sequential download open");
+                            self.queued_downloads.push((entry.id.clone(), session));
+                        }
+                    }
                 }
             }
             PlayerCommand::ClearQueue { token } if token == active_token => {
@@ -2059,6 +2085,7 @@ impl PlayerCore {
             PlayerCommand::Shutdown => {}
         }
         if queue_changed {
+            self.queued_downloads.retain(|(id, _)| self.queue.items.iter().any(|entry| entry.id == *id));
             self.publish_queue();
         }
         Ok(())
@@ -2265,6 +2292,13 @@ impl PlayerCore {
     }
 
     fn retry_now(&mut self, manual: bool) {
+        let refreshed = self.remote.disk.as_ref().filter(|disk| disk.is_refreshed() && disk.has_cache())
+            .and_then(|disk| disk.refreshed(self.active_path.as_ref()?.to_str()?,
+                *self.network_cache.read(), self.snapshot.read().position_secs));
+        self.retry_with_cache(manual, refreshed);
+    }
+
+    fn retry_with_cache(&mut self, manual: bool, refreshed: Option<crate::disk_cache::Session>) {
         let Some(current) = self.active_path.clone() else { return };
         self.next_retry_at = None;
         self.load_started_at = Instant::now();
@@ -2335,6 +2369,7 @@ impl PlayerCore {
                 retry_prefs.as_ref(),
                 active_path,
                 remote,
+                refreshed,
                 *self.network_cache.read(),
                 snapshot,
                 event_tx,
@@ -2545,6 +2580,8 @@ impl PlayerCore {
             if let Some(prepared) = standby {
                 if self.activate(prepared, &path, token) { return Ok(()); }
             }
+            let queued = self.queued_downloads.iter().position(|(id, _)| self.queue.current_id.as_ref() == Some(id))
+                .map(|index| self.queued_downloads.swap_remove(index).1);
             let PlayerCore {
                 mpv,
                 active_path,
@@ -2559,6 +2596,7 @@ impl PlayerCore {
                 self.video_preferences.as_ref(),
                 active_path,
                 remote,
+                queued,
                 *self.network_cache.read(),
                 snapshot,
                 event_tx,
@@ -2572,6 +2610,7 @@ impl PlayerCore {
             )?;
         } else {
             self.retire_standby();
+            self.queued_downloads.clear();
             self.active_path = None;
             self.remote.disk = None;
             {
@@ -2627,6 +2666,11 @@ impl PlayerCore {
         if let Some(cache) = &self.remote.disk {
             let scrubbing = self.seek_slot.0.lock().is_ok_and(|slot| slot.delay().is_some());
             cache.set_scrubbing(scrubbing);
+        }
+        if !self.queued_downloads.is_empty() && (!self.network_cache.read().disk_enabled
+            || self.video_preferences.as_ref().is_some_and(|prefs| !prefs.http_proxy.is_empty()))
+        {
+            self.queued_downloads.clear();
         }
         if let Some(previous) = self.remote.direct_config {
             let config = *self.network_cache.read();
@@ -2838,6 +2882,7 @@ impl PlayerCore {
                     }
                     let _ = self.event_tx.send(PlayerEvent::StateChanged { token: self.token, state });
                 }
+                Event::EndFile(0) if self.snapshot.read().state == PlaybackState::Error => {}
                 Event::EndFile(0) => {
                     if let Some(path) = self.active_path.clone() {
                         let state = self.snapshot.read().clone();
@@ -3462,6 +3507,7 @@ impl PlayerCore {
     }
 
     fn shutdown(&mut self) {
+        self.queued_downloads.clear();
         self.standby.take();
         self.retired.clear();
         self.remote.disk = None;
@@ -4777,6 +4823,7 @@ fn load_path(
     preferences: Option<&VideoPreferences>,
     active_path: &mut Option<PathBuf>,
     remote: &mut crate::remote::Remote,
+    queued: Option<crate::disk_cache::Session>,
     config: NetworkCache,
     snapshot: &SharedSnapshot,
     events: &Sender<PlayerEvent>,
@@ -4805,9 +4852,15 @@ fn load_path(
     }
     if is_remote {
         if !proxied {
-            remote.disk = crate::disk_cache::Session::start_at(
-                &path.to_string_lossy(), config, resume_secs,
-            );
+            remote.disk = if let Some(session) = queued.filter(|session| session.is_refreshed() || (config.disk_enabled && session.issue().is_none())) {
+                if !session.is_refreshed() {
+                    session.promote(config);
+                    tracing::info!(token, "Promoted queued sequential download");
+                }
+                Some(session)
+            } else {
+                crate::disk_cache::Session::start_at(&path.to_string_lossy(), config, resume_secs)
+            };
         }
         configure_stream_buffer(mpv, config, remote, &path);
     } else {
@@ -5155,6 +5208,125 @@ mod tests {
     }
 
     #[test]
+    fn queued_sequential_limits_connections_and_releases_on_clear() {
+        use super::*;
+        let _guard = crate::disk_cache::test_root_lock();
+        let player = PlayerService::spawn(None);
+        let mut core = player.core.lock();
+        core.handle_command(PlayerCommand::Enqueue { token: 0, paths: vec!["current".into()] }).unwrap();
+        for index in 0..3 {
+            let url = format!("https://example.invalid/queued-{index}.mp4");
+            let response = ureq::http::Response::builder()
+                .header("content-length", "65536")
+                .body(ureq::Body::builder().reader(std::io::Cursor::new(vec![42u8; 65536]))).unwrap();
+            let stop = tokio_util::sync::CancellationToken::new();
+            crate::disk_cache::save_preview(url.clone(), response, stop.clone());
+            core.handle_command(PlayerCommand::Enqueue { token: 0, paths: vec![url.into()] }).unwrap();
+            stop.cancel();
+        }
+        assert_eq!(core.queued_downloads.len(), 2);
+        core.handle_command(PlayerCommand::RemoveQueueItem { token: 0, index: 1 }).unwrap();
+        assert_eq!(core.queued_downloads.len(), 1);
+        core.handle_command(PlayerCommand::ClearQueue { token: 0 }).unwrap();
+        assert!(core.queued_downloads.is_empty());
+    }
+
+    #[test]
+    fn expired_queue_download_waits_for_user_choice() {
+        use super::*;
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/expired.mkv", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            if let Ok((mut socket, _)) = listener.accept() {
+                let _ = socket.read(&mut [0; 2048]);
+                let _ = socket.write_all(b"HTTP/1.1 410 Gone\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        });
+        let player = PlayerService::spawn(None);
+        let mut core = player.core.lock();
+        core.handle_command(PlayerCommand::Enqueue {
+            token: 0, paths: vec!["first".into(), url.clone().into(), "third".into()],
+        }).unwrap();
+        core.handle_command(PlayerCommand::Next { token: 0 }).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while core.snapshot.read().state != PlaybackState::Error && Instant::now() < deadline {
+            core.pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        core.pump();
+        let snap = core.snapshot.read();
+        assert_eq!(snap.queue_index, 1);
+        assert_eq!(snap.path.as_deref(), Some(std::path::Path::new(&url)));
+        assert_eq!(snap.state, PlaybackState::Error);
+        assert!(snap.error_message.is_some());
+        drop(snap);
+        drop(core);
+        assert!(player.refresh_direct_link(0, std::path::Path::new(&url), "https://example.org/fresh.mkv"));
+        let core = player.core.lock();
+        let snap = core.snapshot.read();
+        assert_eq!(snap.queue_index, 1);
+        assert_eq!(snap.queue[1].path, PathBuf::from("https://example.org/fresh.mkv"));
+        assert_eq!(snap.queue[2].path, PathBuf::from("third"));
+    }
+
+    #[test]
+    fn queued_sequential_promotes_single_use_download() {
+        use super::*;
+        use std::io::{BufRead, BufReader, Write};
+        let _guard = crate::disk_cache::test_root_lock();
+        let origin = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/single.wav", origin.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut client, _) = origin.accept().unwrap();
+            drop(origin);
+            let mut lines = BufReader::new(&client).lines();
+            while !lines.next().unwrap().unwrap().is_empty() {}
+            let mut wav = b"RIFF".to_vec();
+            wav.extend(320036u32.to_le_bytes());
+            wav.extend(b"WAVEfmt ");
+            wav.extend(16u32.to_le_bytes());
+            wav.extend([1,0,1,0]);
+            wav.extend(8000u32.to_le_bytes());
+            wav.extend(16000u32.to_le_bytes());
+            wav.extend([2,0,16,0]);
+            wav.extend(b"data");
+            wav.extend(320000u32.to_le_bytes());
+            wav.resize(320044, 0);
+            write!(client, "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", wav.len()).unwrap();
+            client.write_all(&wav).unwrap();
+        });
+        crate::remote_zip::inspect_source(url.clone()).unwrap();
+        server.join().unwrap();
+        let player = PlayerService::spawn(None);
+        player.set_network_cache(NetworkCache { disk_enabled: true, retention_minutes: 0, ..Default::default() });
+        let mut core = player.core.lock();
+        core.handle_command(PlayerCommand::Enqueue { token: 0, paths: vec!["first".into(), url.clone().into()] }).unwrap();
+        assert_eq!(core.queued_downloads.len(), 1);
+        let session = &core.queued_downloads[0].1;
+        let endpoint = session.url.clone();
+        let start = Instant::now();
+        while session.transfer().unwrap().bytes < 384 {
+            assert!(start.elapsed() < Duration::from_secs(3));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(session.transfer().unwrap().bytes as f64 <= start.elapsed().as_secs_f64() * 1024. + 256.);
+        core.handle_command(PlayerCommand::Next { token: 0 }).unwrap();
+        assert!(core.queued_downloads.is_empty());
+        assert_eq!(core.remote.disk.as_ref().unwrap().url, endpoint);
+        let deadline = Instant::now() + Duration::from_secs(6);
+        loop {
+            core.pump();
+            let s = core.snapshot.read();
+            assert_eq!(s.queue_index, 1);
+            if s.state == PlaybackState::Playing && s.position_secs > 0.1 { break; }
+            assert!(Instant::now() < deadline, "{:?} {:?}", s.state, s.error_message);
+            drop(s);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
     fn queue_transition_discards_pending_seeks_and_uses_new_stream_offset() {
         use super::*;
         let player = PlayerService::spawn(None);
@@ -5217,7 +5389,10 @@ mod tests {
         use super::*;
         let player = PlayerService::spawn(None);
         let mut core = player.core.lock();
-        core.active_path = Some("https://example.invalid/bad.mkv".into());
+        core.handle_command(PlayerCommand::Enqueue {
+            token: 0, paths: vec!["bad.mkv".into(), "next.mkv".into()],
+        }).unwrap();
+        core.active_path = Some("bad.mkv".into());
         core.mpv().unwrap().command("loadfile", &["memory://invalid-media", "replace"]).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline && core.snapshot.read().state != PlaybackState::Error {
@@ -5227,8 +5402,13 @@ mod tests {
         let snap = core.snapshot.read();
         assert_eq!(snap.error_message, Some(friendly_load_error(-17, "")));
         assert_eq!(snap.retry_count, 0);
+        assert_eq!(snap.queue_index, 0);
+        drop(snap);
         assert!(core.next_retry_at.is_none());
         assert!(!player.events().try_iter().any(|e| matches!(e, PlayerEvent::Fatal(_))));
+        let _ = core.handle_command(PlayerCommand::JumpToQueue { token: 0, index: 1 });
+        assert_eq!(core.snapshot.read().queue_index, 1);
+        assert_eq!(core.active_path, Some("next.mkv".into()));
     }
 
     #[test]

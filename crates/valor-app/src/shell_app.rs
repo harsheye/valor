@@ -10,6 +10,7 @@ mod network_titles;
 mod trakt_watch;
 mod network;
 mod queue_sources;
+mod library_queue;
 mod focus_click;
 mod torrent_ui;
 mod mounts;
@@ -241,6 +242,8 @@ pub struct ValorShellApp {
     sound: sound::SoundPreferences,
     file_preferences: Option<file_preferences::Active>,
     player_error: Option<String>,
+    library_queue: library_queue::LibraryQueue,
+    link_edit: stream_ui::LinkEdit,
     player_render_error: std::sync::Arc<parking_lot::Mutex<Option<String>>>,
     scan_tx: Sender<ScanUiEvent>,
     scan_rx: Receiver<ScanUiEvent>,
@@ -1110,6 +1113,8 @@ impl ValorShellApp {
             sound: Default::default(),
             file_preferences: None,
             player_error: None,
+            library_queue: Default::default(),
+            link_edit: Default::default(),
             player_render_error: std::sync::Arc::new(parking_lot::Mutex::new(None)),
             scan_tx,
             scan_rx,
@@ -1642,7 +1647,7 @@ impl ValorShellApp {
             snapshot.state,
             PlaybackState::Loading | PlaybackState::Buffering | PlaybackState::Seeking | PlaybackState::Error
         );
-        self.network.release_queued_archives(&mut self.state);
+        self.retain_library_queue(snapshot);
         if self.state.settings.network_cache.retention_minutes == 0 {
             self.network.stream = None;
             self.network.refresh_availability(&mut self.state);
@@ -3878,7 +3883,68 @@ impl eframe::App for ValorShellApp {
         if let Some(message) = self.capture.poll(ui.ctx(), active_token) {
             self.player_ui.playback_notice = Some((message.into(), std::time::Instant::now() + std::time::Duration::from_secs(3)));
         }
-        ShellRenderer::new(&self.tokens, &self.icons).show_notices(ui, &mut self.state);
+        let ctx = ui.ctx().clone();
+        let os_is_light = matches!(ctx.system_theme(), Some(egui::Theme::Light));
+        let tok_sig = (
+            self.state.settings.skin_id.clone(),
+            self.state.settings.custom_skin_path.clone(),
+            self.state.settings.theme_accent.clone(),
+            self.state.settings.theme_mode.clone(),
+            self.state.settings.accent_color.clone(),
+            self.state.settings.theme_background.clone(),
+            os_is_light,
+        );
+        let tok_cache_id = egui::Id::unique("valor_cached_target_tokens");
+        type ThemeSignature = (String, String, String, String, String, String, bool);
+        let cached: Option<(ThemeSignature, valor_ui::shell_tokens::ShellTokens)> = ctx.data(|d| d.get_temp(tok_cache_id));
+        let target_tokens = if let Some((_prev_sig, prev_tok)) = cached.filter(|(s, _)| s == &tok_sig) {
+            prev_tok
+        } else {
+            let mut tt = if !self.state.settings.custom_skin_path.trim().is_empty()
+                || !matches!(
+                    self.state.settings.skin_id.as_str(),
+                    "" | "amber-dark" | "cnx"
+                )
+            {
+                ShellTokens::from_skin_and_path(
+                    &self.state.settings.skin_id,
+                    &self.state.settings.custom_skin_path,
+                )
+            } else {
+                ShellTokens::from_accent_and_mode(
+                    &self.state.settings.theme_accent,
+                    &self.state.settings.theme_mode,
+                    os_is_light,
+                )
+            };
+            let fixed_palette = matches!(self.state.settings.skin_id.as_str(), "netflix" | "oled-black" | "tissuepaper");
+            if !fixed_palette
+                && self.state.settings.theme_background.is_ascii()
+            {
+                if let Some(base) = valor_ui::skin::parse_hex_color(&self.state.settings.theme_background) {
+                    tt.apply_background(base);
+                }
+            }
+            if !fixed_palette
+                && !self.state.settings.accent_color.trim().is_empty()
+            {
+                tt.apply_accent_hex(&self.state.settings.accent_color);
+            }
+            ctx.data_mut(|d| d.insert_temp(tok_cache_id, (tok_sig, tt.clone())));
+            tt
+        };
+        self.tokens = target_tokens;
+        let dialog_theme = (self.state.settings.skin_id == "vlc").then(|| {
+            use valor_ui::skins::vlc::tokens::{VlcPalette,raw};
+            let accent = self.state.settings.vlc_player_accent.map(|[r,g,b]| egui::Color32::from_rgb(r,g,b)).unwrap_or(raw::DARK_ACCENT_MAIN);
+            VlcPalette::custom(&ctx,&self.state.settings.vlc_appearance,accent,&self.state.settings.vlc_skin).tokens
+        });
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("vlc_dialog_theme"),dialog_theme));
+        let playback = self.player.snapshot().read().state;
+        if playback != PlaybackState::Error {
+            ShellRenderer::new(&self.tokens, &self.icons).show_notices_in_view(
+                ui, &mut self.state, playback != PlaybackState::Idle);
+        }
         if self.updates.show(ui.ctx(), &mut self.state) {
             self.request_quit(ui.ctx());
             return;
@@ -3894,7 +3960,6 @@ impl eframe::App for ValorShellApp {
             s.interaction.tooltip_delay = 3.;
             s.interaction.tooltip_grace_time = 0.;
         });
-        let ctx = ui.ctx().clone();
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             let handled = if egui::Popup::is_any_open(&ctx) {
                 egui::Popup::close_all(&ctx);
@@ -4033,12 +4098,6 @@ impl eframe::App for ValorShellApp {
             }
         }
 
-        let dialog_theme = (self.state.settings.skin_id == "vlc").then(|| {
-            use valor_ui::skins::vlc::tokens::{VlcPalette,raw};
-            let accent = self.state.settings.vlc_player_accent.map(|[r,g,b]| egui::Color32::from_rgb(r,g,b)).unwrap_or(raw::DARK_ACCENT_MAIN);
-            VlcPalette::custom(&ctx,&self.state.settings.vlc_appearance,accent,&self.state.settings.vlc_skin).tokens
-        });
-        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("vlc_dialog_theme"),dialog_theme));
         self.poll_clipboard(&ctx);
         self.poll_network(ui);
         let archive_overlay = self.network.archive.is_some()
@@ -4574,7 +4633,7 @@ impl eframe::App for ValorShellApp {
                     }
                 }
                 PlayerEvent::Toast(message) => {
-                    if self.state.settings.skin_id == "vlc" && message.starts_with("Stream failed to load — retrying") {
+                    if matches!(self.state.settings.skin_id.as_str(), "netflix" | "vlc") && message.starts_with("Stream failed to load — retrying") {
                         tracing::debug!("Stream retry in progress");
                         continue;
                     }
@@ -4948,7 +5007,11 @@ impl eframe::App for ValorShellApp {
                 .filter(|code| snapshot.state == PlaybackState::Error && matches!(*code, "VAL-102" | "VAL-114" | "VAL-116"))
                 .zip(snapshot.path.as_deref().and_then(|path| path.to_str()))
                 .filter(|(_, url)| clipboard::browser_target(url));
-            if render_error.is_some() || timed_out || web_issue.is_some() {
+            let next_index = snapshot.queue_index + 1;
+            let has_next = next_index < snapshot.queue.len();
+            let failed = snapshot.state == PlaybackState::Error && (is_remote || has_next);
+            if !failed { self.link_edit = Default::default(); }
+            if render_error.is_some() || timed_out || failed {
                 if !matches!(
                     snapshot.state,
                     PlaybackState::Idle | PlaybackState::Paused | PlaybackState::Error
@@ -4967,19 +5030,51 @@ impl eframe::App for ValorShellApp {
         self.pending_leave_confirm = None;
                 let message=render_error.as_deref().unwrap_or("VAL-107");
                 let cinema = self.state.settings.skin_id.eq_ignore_ascii_case("netflix");
-                let choice = if let Some((code, url)) = web_issue {
-                    let page = valor_player::remote_zip::provider_page(url);
-                    stream_ui::remote_issue(ui, stream_reduced, code, stream_ui::Recovery::Browser(&mut || {
-                        if let Err(err) = open_url_in_browser(page.as_deref().unwrap_or(url)) {
-                            tracing::warn!("Could not launch the browser: {err}");
+                let choice = if failed && render_error.is_none() {
+                    use stream_ui::FailedAction;
+                    let token = snapshot.token;
+                    let target = snapshot.path.clone().map(|path| (token, path));
+                    if self.link_edit.target != target {
+                        self.link_edit = Default::default();
+                        self.link_edit.target = target;
+                    }
+                    let raw = snapshot.error_message.as_deref().or(self.player_error.as_deref()).unwrap_or("VAL-105");
+                    match stream_ui::failed_item(&ctx, &self.tokens, raw, is_remote, has_next,
+                        web_issue.map(|(_, url)| url).or_else(|| snapshot.path.as_deref()?.to_str()
+                            .filter(|url| valor_player::remote_zip::drive::file_id(url).is_some())), &mut self.link_edit) {
+                        Some(FailedAction::Replace(url)) => {
+                            if let Some(path) = snapshot.path.as_deref() {
+                                if self.player.refresh_direct_link(token, path, &url) {
+                                    self.record_link_refresh(path, url);
+                                    self.player_error = None;
+                                    self.link_edit = Default::default();
+                                } else {
+                                    self.link_edit.rejected = true;
+                                }
+                            }
+                            None
                         }
-                    }))
+                        Some(FailedAction::Retry) => {
+                            if let (Some(stream), Some(url)) = (&self.network.stream, snapshot.path.as_deref().and_then(|p| p.to_str())) {
+                                stream.retry_access(url);
+                            }
+                            self.player_error = self.player.send(PlayerCommand::Retry { token }).err();
+                            None
+                        }
+                        Some(FailedAction::Next) => {
+                            self.player_error = self.player.send(PlayerCommand::JumpToQueue { token, index: next_index }).err();
+                            None
+                        }
+                        Some(FailedAction::Back) => Some(valor_ui::playback_dialog::Choice::Back),
+                        None => None,
+                    }
                 } else if is_remote && render_error.is_none() {
                     stream_ui::remote_issue(ui, stream_reduced, message, stream_ui::Recovery::Back)
                 } else {
                     valor_ui::playback_dialog::terminal(&ctx, message, cinema)
                 };
                 if choice.is_some() {
+                    self.retain_library_queue(&snapshot);
                     let _=self.player.send(PlayerCommand::Stop{token:snapshot.token});
                     *self.player_render_error.lock()=None;
                     self.player_error=None;
@@ -5953,8 +6048,6 @@ impl eframe::App for ValorShellApp {
                         .map(|texture| texture.id()));
                 texture
             };
-            let remote_error = player_error_display.as_deref()
-                .filter(|_| is_remote && snapshot.state == PlaybackState::Error);
             if vlc_player && snapshot.path.is_some() {
                 file_preferences::Active::begin(&mut self.file_preferences, &self.db, &ctx,
                     &snapshot, &mut self.player_ui, player, &self.state.settings);
@@ -5970,11 +6063,11 @@ impl eframe::App for ValorShellApp {
                 icons,
                 Some(video_shape),
                 &mut self.player_ui,
-                player_error_display.as_deref().filter(|_| remote_error.is_none()),
+                player_error_display.as_deref(),
                 &mut send,
                 Some(&mut artwork),
             );
-            if waiting && remote_error.is_none() && snapshot.video_width > 0 && player_error_display.is_none() {
+            if waiting && snapshot.video_width > 0 && player_error_display.is_none() {
                 let art = self.opening_art.as_ref().and_then(|fp| self.state.tmdb_library_details.get(fp));
                 if let Some(path) = art.and_then(|info| info.backdrop_path.as_ref().or(info.poster_path.as_ref())) {
                     if let Some(tex) = self.textures.hero(&ctx, path) {
@@ -5984,22 +6077,6 @@ impl eframe::App for ValorShellApp {
                 ui.painter().rect_filled(video_rect, 0, egui::Color32::from_black_alpha(155));
                 valor_ui::spinner::playback_spinner(ui, video_rect.center(),
                     valor_ui::spinner::cinema_radius(video_rect), stream_ui::RED, stream_reduced);
-            }
-            if let Some(raw) = remote_error {
-                use valor_ui::playback_dialog::Choice;
-                match stream_ui::remote_issue(ui, stream_reduced, raw, stream_ui::Recovery::Retry) {
-                    Some(Choice::Retry) => {
-                        if let Some(stream) = &self.network.stream {
-                            if let Some(url) = snapshot.path.as_deref().and_then(|p| p.to_str()) {
-                                stream.retry_access(url);
-                            }
-                        }
-                        send(PlayerCommand::Retry { token: snapshot.token });
-                        action.retry_playback = true;
-                    }
-                    Some(Choice::Back) => action.leave = true,
-                    None => {}
-                }
             }
             if cur_path_str.starts_with("http://127.0.0.1:") && cur_path_str.contains("/valor-zip/") {
                 let marker = self.player_ui.zip_auto_skip(&snapshot, &mut |cmd| {
@@ -6623,7 +6700,6 @@ impl eframe::App for ValorShellApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
             }
         }
-        let os_is_light = matches!(ctx.system_theme(), Some(egui::Theme::Light));
         let share_stats_ts_id = egui::Id::unique("valor_share_stats_ts");
         let refresh_share_stats = ctx.data_mut(|d| {
             let now = std::time::Instant::now();
@@ -6643,55 +6719,6 @@ impl eframe::App for ValorShellApp {
             self.state.share_outgoing_mbps = share_stats.outgoing_mbps;
             self.state.share_stream_detail = share_stats.active_stream_detail;
         }
-        let tok_sig = (
-            self.state.settings.skin_id.clone(),
-            self.state.settings.custom_skin_path.clone(),
-            self.state.settings.theme_accent.clone(),
-            self.state.settings.theme_mode.clone(),
-            self.state.settings.accent_color.clone(),
-            self.state.settings.theme_background.clone(),
-            os_is_light,
-        );
-        let tok_cache_id = egui::Id::unique("valor_cached_target_tokens");
-        type ThemeSignature = (String, String, String, String, String, String, bool);
-        let cached: Option<(ThemeSignature, valor_ui::shell_tokens::ShellTokens)> = ctx.data(|d| d.get_temp(tok_cache_id));
-        let target_tokens = if let Some((_prev_sig, prev_tok)) = cached.filter(|(s, _)| s == &tok_sig) {
-            prev_tok
-        } else {
-            let mut tt = if !self.state.settings.custom_skin_path.trim().is_empty()
-                || !matches!(
-                    self.state.settings.skin_id.as_str(),
-                    "" | "amber-dark" | "cnx"
-                )
-            {
-                ShellTokens::from_skin_and_path(
-                    &self.state.settings.skin_id,
-                    &self.state.settings.custom_skin_path,
-                )
-            } else {
-                ShellTokens::from_accent_and_mode(
-                    &self.state.settings.theme_accent,
-                    &self.state.settings.theme_mode,
-                    os_is_light,
-                )
-            };
-            let fixed_palette = matches!(self.state.settings.skin_id.as_str(), "netflix" | "oled-black" | "tissuepaper");
-            if !fixed_palette
-                && self.state.settings.theme_background.is_ascii()
-            {
-                if let Some(base) = valor_ui::skin::parse_hex_color(&self.state.settings.theme_background) {
-                    tt.apply_background(base);
-                }
-            }
-            if !fixed_palette
-                && !self.state.settings.accent_color.trim().is_empty()
-            {
-                tt.apply_accent_hex(&self.state.settings.accent_color);
-            }
-            ctx.data_mut(|d| d.insert_temp(tok_cache_id, (tok_sig, tt.clone())));
-            tt
-        };
-        self.tokens = target_tokens;
         if self.state.settings.skin_id == "vlc" {
             let scale = vlc_library_zoom(&ctx, self.state.settings.text_scale_pct);
             if scale != self.state.settings.text_scale_pct {
@@ -7035,6 +7062,10 @@ impl eframe::App for ValorShellApp {
             ShellAction::ConnectNewServer
         } else { action };
         self.apply_shell_action(action, &ctx);
+        if snapshot.state == PlaybackState::Idle && !self.state.in_settings() && !self.network.busy()
+            && self.stream_bar.is_none() && self.file_dialog.is_none() && self.matcher.is_none() {
+            self.library_queue_panel(&ctx);
+        }
 
         if let Some(mut bar) = self.stream_bar.take() {
             match bar.show_themed(&ctx, &self.tokens) {

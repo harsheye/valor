@@ -14,6 +14,9 @@ pub fn explain(raw: &str) -> (&'static str, &'static str, &'static str) {
         ("VAL-118", "Invalid link or path", "Check the address or file path. Paste one complete link per line for a multipart ZIP.")
     } else if has(&["val-119"]) {
         ("VAL-119", "Unsupported link type", "Use an HTTP, HTTPS, RTSP or RTMP media link, a magnet or a ZIP link.")
+    } else if has(&["val-122"]) {
+        ("VAL-122", "The refreshed link doesn’t match",
+         "Valor kept your cached data. Paste a fresh link to the same file to continue.")
     } else if has(&["val-121"]) {
         ("VAL-121", "The server couldn’t resume this download",
          "Valor stopped to avoid downloading the file again. Try another source. Retrying this link may transfer the file from the beginning.")
