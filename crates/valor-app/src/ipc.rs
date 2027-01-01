@@ -283,8 +283,22 @@ pub enum IpcMessage {
     Open(Vec<PathBuf>),
     OpenRemote {
         url: String,
+        filename: Option<String>,
+        tmdb_id: Option<u64>,
+        title: Option<String>,
+        media_type: Option<String>,
         headers: valor_player::disk_cache::RequestHeaders,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedRemoteHandoff {
+    pub url: String,
+    pub headers: valor_player::disk_cache::RequestHeaders,
+    pub filename: Option<String>,
+    pub tmdb_id: Option<u64>,
+    pub title: Option<String>,
+    pub media_type: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
@@ -292,6 +306,10 @@ struct RemoteHandoffPayload {
     #[serde(rename = "type")]
     kind: String,
     url: String,
+    filename: Option<String>,
+    tmdb_id: Option<u64>,
+    title: Option<String>,
+    media_type: Option<String>,
     #[serde(default)]
     headers: RemoteHandoffHeaders,
 }
@@ -310,7 +328,7 @@ struct RemoteHandoffHeaders {
 
 pub fn parse_remote_handoff(
     text: &str,
-) -> Result<Option<(String, valor_player::disk_cache::RequestHeaders)>, &'static str> {
+) -> Result<Option<ParsedRemoteHandoff>, &'static str> {
     let trimmed = text.trim();
     if !trimmed.starts_with('{') {
         return Ok(None);
@@ -327,7 +345,31 @@ pub fn parse_remote_handoff(
         user_agent: payload.headers.user_agent,
     }
     .sanitized()?;
-    Ok(Some((url, headers)))
+    let filename = payload
+        .filename
+        .map(|s| s.trim().to_owned())
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 1024
+                && !s.contains(['/', '\\'])
+                && !s.chars().any(char::is_control)
+        });
+    let title = payload
+        .title
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && s.len() <= 1024 && !s.chars().any(char::is_control));
+    let media_type = payload
+        .media_type
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| matches!(s.as_str(), "movie" | "tv"));
+    Ok(Some(ParsedRemoteHandoff {
+        url,
+        headers,
+        filename,
+        tmdb_id: payload.tmdb_id.filter(|id| *id > 0),
+        title,
+        media_type,
+    }))
 }
 
 pub fn forward_raw_payload(payload_bytes: &[u8]) -> Result<bool, String> {
@@ -455,8 +497,20 @@ pub fn run_native_messaging_host() {
         );
         return;
     };
-    let (url, headers) = match parse_remote_handoff(text) {
-        Ok(Some(pair)) => pair,
+    if let Ok(message) = serde_json::from_str::<serde_json::Value>(text) {
+        if message["type"] == "search_title" {
+            let query = message["query"].as_str().unwrap_or("").trim();
+            let reply = if query.is_empty() || query.len() > 1024 {
+                serde_json::json!({"error": "Enter a title"})
+            } else {
+                crate::shell_app::browser_tmdb_search(query, message["episode"].as_bool().unwrap_or(false))
+            };
+            write_native_message(&mut stdout, &reply);
+            return;
+        }
+    }
+    let parsed = match parse_remote_handoff(text) {
+        Ok(Some(parsed)) => parsed,
         Ok(None) => {
             write_native_message(
                 &mut stdout,
@@ -474,12 +528,16 @@ pub fn run_native_messaging_host() {
     };
     let encoded = serde_json::json!({
         "type": "open_remote",
-        "url": url,
+        "url": parsed.url,
+        "filename": parsed.filename,
+        "tmdb_id": parsed.tmdb_id,
+        "title": parsed.title,
+        "media_type": parsed.media_type,
         "headers": {
-            "cookie": headers.cookie,
-            "referer": headers.referer,
-            "origin": headers.origin,
-            "user_agent": headers.user_agent,
+            "cookie": parsed.headers.cookie,
+            "referer": parsed.headers.referer,
+            "origin": parsed.headers.origin,
+            "user_agent": parsed.headers.user_agent,
         }
     });
     let mut line = match serde_json::to_vec(&encoded) {
@@ -508,14 +566,21 @@ pub fn run_native_messaging_host() {
 
 pub fn dispatch_ipc_payload(text: &str, tx: &Sender<IpcMessage>) {
     match parse_remote_handoff(text) {
-        Ok(Some((url, headers))) => {
-            let names = headers.header_names();
-            let host = url::Url::parse(&url)
+        Ok(Some(parsed)) => {
+            let names = parsed.headers.header_names();
+            let host = url::Url::parse(&parsed.url)
                 .ok()
                 .and_then(|u| u.host_str().map(str::to_owned))
                 .unwrap_or_default();
             info!(host = %host, headers = ?names, "IPC received browser handoff");
-            let _ = tx.send(IpcMessage::OpenRemote { url, headers });
+            let _ = tx.send(IpcMessage::OpenRemote {
+                url: parsed.url,
+                headers: parsed.headers,
+                filename: parsed.filename,
+                tmdb_id: parsed.tmdb_id,
+                title: parsed.title,
+                media_type: parsed.media_type,
+            });
             return;
         }
         Ok(None) => {}
@@ -1180,7 +1245,7 @@ mod tests {
         let (tx, rx) = channel();
         dispatch_ipc_payload(valid, &tx);
         match rx.try_recv().unwrap() {
-            IpcMessage::OpenRemote { url, headers } => {
+            IpcMessage::OpenRemote { url, headers, .. } => {
                 assert_eq!(
                     url,
                     "https://store-example.gofile.io/download/web/id/file.mkv"
@@ -1198,6 +1263,46 @@ mod tests {
         let bad_header = r#"{"type":"open_remote","url":"https://example.com/a.mkv","headers":{"cookie":"a=b\r\nX-Evil: 1"}}"#;
         dispatch_ipc_payload(bad_header, &tx);
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn remote_handoff_payload_trims_and_validates_metadata() {
+        let valid = r#"{"type":"open_remote","url":"https://example.com/dl","filename":"  Show.S01E03.1080p.mkv  ","tmdb_id":1396,"title":"  Breaking Bad  ","media_type":" TV ","headers":{}}"#;
+        let (tx, rx) = channel();
+        dispatch_ipc_payload(valid, &tx);
+        match rx.try_recv().unwrap() {
+            IpcMessage::OpenRemote {
+                filename,
+                tmdb_id,
+                title,
+                media_type,
+                ..
+            } => {
+                assert_eq!(filename.as_deref(), Some("Show.S01E03.1080p.mkv"));
+                assert_eq!(tmdb_id, Some(1396));
+                assert_eq!(title.as_deref(), Some("Breaking Bad"));
+                assert_eq!(media_type.as_deref(), Some("tv"));
+            }
+            other => panic!("unexpected message: {other:?}"),
+        }
+
+        let bad_meta = r#"{"type":"open_remote","url":"https://example.com/dl","filename":"../evil.mkv","tmdb_id":0,"title":"   ","media_type":"music","headers":{}}"#;
+        dispatch_ipc_payload(bad_meta, &tx);
+        match rx.try_recv().unwrap() {
+            IpcMessage::OpenRemote {
+                filename,
+                tmdb_id,
+                title,
+                media_type,
+                ..
+            } => {
+                assert_eq!(filename, None);
+                assert_eq!(tmdb_id, None);
+                assert_eq!(title, None);
+                assert_eq!(media_type, None);
+            }
+            other => panic!("unexpected message: {other:?}"),
+        }
     }
 
     #[test]

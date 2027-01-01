@@ -154,8 +154,16 @@ struct SourcePicker {
     probe_rx: Option<mpsc::Receiver<ProbeResult>>,
 }
 
+struct BrowserHandoff {
+    filename: Option<String>,
+    tmdb_id: Option<u64>,
+    title: Option<String>,
+    media_type: Option<String>,
+}
+
 #[derive(Default)]
 pub(super) struct Network {
+    browser_handoff: Option<BrowserHandoff>,
     request_id: u64,
     lookup_title: String,
     lookup: Option<mpsc::Receiver<valor_ui::shell_state::TmdbSeriesInfo>>,
@@ -326,6 +334,7 @@ impl Network {
         self.submit(input);
     }
     pub(super) fn dismiss_preview(&mut self) {
+        self.browser_handoff = None;
         self.stop.cancel();
         self.lookup = None;
         self.details = None;
@@ -337,6 +346,7 @@ impl Network {
         self.source_picker = None;
     }
     pub(super) fn submit(&mut self, input: String) {
+        self.browser_handoff = None;
         self.stop.cancel();
         self.lookup = None;
         self.details = None;
@@ -385,6 +395,17 @@ impl Network {
             })
         });
     }
+    fn open_handoff(&mut self, url: String, handoff: BrowserHandoff) {
+        // Drive and other download endpoints can hide archives behind opaque URLs.
+        self.open(url);
+        self.browser_handoff = Some(handoff);
+    }
+
+    fn take_direct_handoff(&mut self, outcome: &Outcome) -> Option<BrowserHandoff> {
+        let handoff = self.browser_handoff.take()?;
+        matches!(outcome, Ok(NetOutcome::DirectPreview(_))).then_some(handoff)
+    }
+
     fn accept_probe(&mut self, outcome: Outcome) {
         if matches!(outcome, Ok(NetOutcome::DirectPreview(_))) {
             self.resume = None;
@@ -543,6 +564,73 @@ fn direct_item(
     r.stream_url = media.url.clone();
     r.size_bytes = media.size_bytes.unwrap_or(0);
     r
+}
+
+fn handoff_row(
+    url: &str,
+    filename: &str,
+    tmdb_id: Option<u64>,
+    title: Option<String>,
+    media_type: Option<&str>,
+) -> Item {
+    let media = DirectMedia {
+        url: url.to_owned(),
+        raw_name: Some(filename.to_owned()),
+        file_name: None,
+        size_bytes: None,
+    };
+    let mut row = direct_item(&media, None, tmdb_id);
+    if let Some(title) = title.filter(|_| tmdb_id.is_some()) {
+        if row.series_name.is_some() {
+            row.series_name = Some(title.clone());
+        }
+        row.title = title;
+    }
+    if tmdb_id.is_some() {
+        match media_type {
+            Some("tv") => {
+                row.kind = "episode".into();
+                row.media_kind = Some("series".into());
+                row.series_name.get_or_insert_with(|| row.title.clone());
+            }
+            Some("movie") => {
+                row.kind = "movie".into();
+                row.media_kind = Some("movie".into());
+                row.series_name = None;
+                row.season_number = None;
+                row.episode_number = None;
+            }
+            _ => {}
+        }
+    }
+    row
+}
+
+fn browser_filename_identity(row: &Item, filename: &str) -> Option<String> {
+    let norm = ValorShellApp::normalize_media_title(&row.title);
+    if valor_player::is_generic_or_opaque_remote_title(&row.title)
+        || !ValorShellApp::is_meaningful_media_title(&norm)
+    {
+        return None;
+    }
+    Some(format!(
+        "temporary-stream:handoff-{}",
+        hex::encode(ring::digest::digest(
+            &ring::digest::SHA256,
+            format!("filename:{}", filename.to_lowercase()).as_bytes(),
+        ))
+    ))
+}
+
+fn browser_identity(row: &Item, filename: &str) -> Option<String> {
+    if let Some(id) = row.tmdb_id {
+        let identity = format!("{}:{id}:{:?}:{:?}", row.kind, row.season_number, row.episode_number);
+        return Some(format!(
+            "temporary-stream:handoff-{}",
+            hex::encode(ring::digest::digest(&ring::digest::SHA256, identity.as_bytes()))
+        ));
+    }
+    browser_filename_identity(row, filename)
 }
 
 fn matched_item(row: &Item, index: usize, matched: &selector::TmdbMatchItem,
@@ -1516,6 +1604,15 @@ impl ValorShellApp {
                         let input = net.input.clone();
                         net.reject_saved_link(&input, error, &mut self.state);
                     }
+                    if let Some(handoff) = net.take_direct_handoff(&outcome) {
+                        if let Ok(NetOutcome::DirectPreview(media)) = outcome {
+                            net.events = None;
+                            net.zip_preview = None;
+                            net.lookup = None;
+                            self.play_browser_media(media.url, handoff);
+                            return;
+                        }
+                    }
                     net.accept_probe(outcome);
                 }
             }
@@ -1921,6 +2018,67 @@ impl ValorShellApp {
         }
     }
 
+    pub(super) fn open_browser_handoff(
+        &mut self,
+        url: String,
+        filename: Option<String>,
+        tmdb_id: Option<u64>,
+        title: Option<String>,
+        media_type: Option<String>,
+    ) {
+        self.player_error = None;
+        self.stream_bar = None;
+        self.network.open_handoff(url, BrowserHandoff { filename, tmdb_id, title, media_type });
+    }
+
+    fn play_browser_media(&mut self, url: String, handoff: BrowserHandoff) {
+        let BrowserHandoff { filename, tmdb_id, title, media_type } = handoff;
+        let path = std::path::Path::new(&url);
+        let Some(filename) = filename.or_else(|| title.clone()) else {
+            let seconds = self.resume_secs_for(path);
+            self.playback_started_at = chrono::Utc::now();
+            self.player_error = None;
+            self.open_remote_media(url, seconds, None);
+            return;
+        };
+        let mut row = handoff_row(&url, &filename, tmdb_id, title, media_type.as_deref());
+        let key = browser_identity(&row, &filename);
+        if let Some(ref key) = key {
+            self.remote_stream_urls.retain(|fp, u| !(fp.starts_with("temporary-stream:handoff-") && u == &url && fp != key));
+            self.state.live_temp_links.retain(|fp, (u, _)| !(fp.starts_with("temporary-stream:handoff-") && u == &url && fp != key));
+            let expiry = valor_ui::media_stats::inspect_url(&url).expires_at_unix;
+            self.state.live_temp_links.insert(key.clone(), (url.clone(), expiry));
+            self.remote_stream_urls.insert(key.clone(), url.clone());
+            Self::save_live_temp_links(&self.db, &mut self.state.live_temp_links, &mut self.remote_stream_urls);
+            row.fingerprint = key.clone();
+            row.id = row.fingerprint.clone();
+            let cache_name = if tmdb_id.is_some() { row.playback_title() } else { filename.clone() };
+            self.remote_name_cache.insert(url.clone(), Some(cache_name.clone()));
+            self.remote_name_cache.insert(row.fingerprint.clone(), Some(cache_name));
+        } else {
+            self.remote_stream_urls.retain(|fp, u| !(fp.starts_with("temporary-stream:handoff-") && u == &url));
+            self.state.live_temp_links.retain(|fp, (u, _)| !(fp.starts_with("temporary-stream:handoff-") && u == &url));
+            Self::save_live_temp_links(&self.db, &mut self.state.live_temp_links, &mut self.remote_stream_urls);
+        }
+        self.state.all_remote_items.retain(|item| item.fingerprint != row.fingerprint && !item.matches_stream(&url));
+        self.state.all_remote_items.insert(0, row.clone());
+        self.state.bump_data_revision();
+        let mut seconds = self.resume_secs_for(path);
+        if seconds <= 0.0 && tmdb_id.is_some() && self.state.settings.save_playback_progress {
+            let without_tmdb = handoff_row(&url, &filename, None, None, None);
+            if let Some(alt_key) = browser_filename_identity(&without_tmdb, &filename) {
+                if let Some(pos) = self.positions.get(&alt_key).filter(|p| !p.completed) {
+                    seconds = pos.position_secs;
+                }
+            }
+        }
+        self.player_error = None;
+        self.playback_started_at = chrono::Utc::now();
+        self.begin_opening(row.playback_title());
+        self.opening_art = Some(row.fingerprint.clone());
+        self.open_remote_media(url, seconds, Some(row));
+    }
+
     fn play_direct(&mut self, media: DirectMedia, resume_secs: f64) {
         tracing::info!(resume = resume_secs > 0.0, "remote play");
         let reg = self.register_direct_item(&media);
@@ -1969,6 +2127,84 @@ fn should_expire_zip_stream(retention_minutes: i32, elapsed: std::time::Duration
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn sample_handoff() -> BrowserHandoff {
+        BrowserHandoff {
+            filename: Some("download".into()),
+            tmdb_id: Some(123),
+            title: Some("Series".into()),
+            media_type: Some("tv".into()),
+        }
+    }
+
+    #[test]
+    fn opaque_browser_archive_reaches_network_episode_picker() {
+        use std::io::{BufRead, BufReader, Write};
+        use valor_player::disk_cache::{set_request_headers, RequestHeaders};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/download?id=test", listener.local_addr().unwrap());
+        set_request_headers(&url, RequestHeaders {
+            user_agent: Some("ValorTestBrowser".into()),
+            ..Default::default()
+        }).unwrap();
+        let server = std::thread::spawn(move || {
+            let zip = include_bytes!("fixtures/episodes.zip");
+            // Short prefix forces a second request for the archive directory.
+            for len in [32, zip.len()] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let headers = BufReader::new(&socket).lines().map(Result::unwrap)
+                    .take_while(|line| !line.is_empty()).collect::<Vec<_>>();
+                assert!(headers.iter().any(|h| h.eq_ignore_ascii_case("user-agent: ValorTestBrowser")));
+                write!(socket, "HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes 0-{}/{}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n", len - 1, zip.len()).unwrap();
+                socket.write_all(&zip[..len]).unwrap();
+            }
+        });
+        let mut net = Network::default();
+        net.open_handoff(url, sample_handoff());
+        let result = net.pending.take().unwrap().recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert!(net.take_direct_handoff(&result).is_none());
+        net.accept_probe(result);
+        let NetOutcome::List(list) = net.result.unwrap().unwrap() else { panic!("expected picker") };
+        assert_eq!(list.entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+            ["Series.S01E01.mkv", "Series.S01E02.mkv"]);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn direct_browser_media_keeps_metadata_until_replaced() {
+        let mut net = Network::default();
+        net.open_handoff("https://example.org/live.m3u8".into(), sample_handoff());
+        let result = net.pending.take().unwrap().recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        assert_eq!(net.take_direct_handoff(&result).unwrap().tmdb_id, Some(123));
+        net.open_handoff("https://example.org/live.m3u8".into(), sample_handoff());
+        net.open("https://example.org/other.m3u8".into());
+        assert!(net.browser_handoff.is_none());
+    }
+
+    #[test]
+    fn remote_handoff_reuses_progress_after_url_rotation() {
+        let key = |url: &str, name: &str, tmdb| {
+            let media = DirectMedia { url: url.into(), raw_name: Some(name.into()), file_name: None, size_bytes: None };
+            browser_identity(&direct_item(&media, None, tmdb), name)
+        };
+        let old = "https://old.example/123?sig=a";
+        let new = "https://new.example/456?sig=b";
+        let name = "Show.S01E03.1080p.mkv";
+        let positions = HashMap::from([(key(old, name, Some(55)).unwrap(), 93)]);
+        assert_eq!(positions.get(&key(new, "Show.S01E03.720p.mp4", Some(55)).unwrap()), Some(&93));
+        assert!(!positions.contains_key(&key(new, "Show.S01E04.mkv", Some(55)).unwrap()));
+        assert_eq!(key(old, name, None).unwrap(), key(new, name, None).unwrap());
+        assert_eq!(key(new, "video.mp4", None), None);
+        assert_eq!(key(new, "download!.mkv", None), None);
+
+        let tv_opaque = handoff_row(new, "Pilot.mkv", Some(1396), Some("Breaking Bad".into()), Some("tv"));
+        assert_eq!(tv_opaque.kind, "episode");
+        assert_eq!(tv_opaque.series_name.as_deref(), Some("Breaking Bad"));
+        assert_eq!(
+            browser_identity(&tv_opaque, "Pilot.mkv"),
+            browser_identity(&handoff_row(old, "video.mp4", Some(1396), Some("Breaking Bad".into()), Some("tv")), "video.mp4")
+        );
+    }
+
     #[test]
     fn zip_background_validation_preserves_only_matching_offsets() {
         let db = valor_core::db::Database::in_memory().unwrap();

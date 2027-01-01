@@ -1964,6 +1964,10 @@ impl ValorShellApp {
 
     fn fingerprint_for_path(&self, path: &std::path::Path) -> Option<String> {
         let path_str = path.to_string_lossy();
+        if let Some((fp, _)) = self.remote_stream_urls.iter().find(|(fp, url)|
+            fp.starts_with("temporary-stream:handoff-") && url.as_str() == path_str.as_ref()) {
+            return Some(fp.clone());
+        }
         if let Some(item) = self.items.iter().find(|i| {
             std::path::Path::new(&i.file_path) == path
                 || i.file_path.eq_ignore_ascii_case(&path_str)
@@ -2091,6 +2095,24 @@ impl ValorShellApp {
                 return Some(stat.canonical_key.clone());
             }
         }
+        if let Some(m) = self
+            .state
+            .history_metadata
+            .get(fp)
+            .or_else(|| self.state.network_tiles.get(fp))
+        {
+            let title = m.series_id.as_deref().unwrap_or(&m.title);
+            let tmdb_id = m
+                .peer_metadata
+                .and_then(|p| p.tmdb_id)
+                .or_else(|| self.state.media_telemetry.get(fp).and_then(|t| t.tmdb_id))
+                .or_else(|| self.state.tmdb_library_details.get(fp).map(|d| d.tmdb_id));
+            if let Some(key) =
+                Self::format_canonical_key(tmdb_id, title, m.season_number, m.episode_number)
+            {
+                return Some(key);
+            }
+        }
         if valor_player::is_network_source(path) {
             let candidate = self
                 .remote_name_cache
@@ -2148,7 +2170,97 @@ impl ValorShellApp {
                 siblings.insert(stat.fingerprint.clone());
             }
         }
+        for (item_fp, m) in self
+            .state
+            .history_metadata
+            .iter()
+            .chain(self.state.network_tiles.iter())
+        {
+            if item_fp == fp {
+                continue;
+            }
+            let title = m.series_id.as_deref().unwrap_or(&m.title);
+            let tmdb_id = m
+                .peer_metadata
+                .and_then(|p| p.tmdb_id)
+                .or_else(|| self.state.media_telemetry.get(item_fp).and_then(|t| t.tmdb_id))
+                .or_else(|| self.state.tmdb_library_details.get(item_fp).map(|d| d.tmdb_id));
+            if Self::format_canonical_key(tmdb_id, title, m.season_number, m.episode_number)
+                .as_deref()
+                == Some(canonical_key.as_str())
+            {
+                siblings.insert(item_fp.clone());
+            }
+        }
         siblings.into_iter().collect()
+    }
+
+    fn drive_resume_position<'a>(
+        url: &str,
+        positions: &'a HashMap<String, PlaybackPosition>,
+        live_urls: &HashMap<String, String>,
+    ) -> Option<&'a PlaybackPosition> {
+        fn file_id(link: &str) -> Option<String> {
+            let parsed = url::Url::parse(link).ok()?;
+            if parsed.scheme() != "https"
+                || parsed.port().is_some()
+                || !parsed.username().is_empty()
+                || parsed.password().is_some()
+            {
+                return None;
+            }
+            let host = parsed.host_str()?;
+            let is_drive = (host == "drive.usercontent.google.com" && parsed.path() == "/download")
+                || (host == "drive.google.com"
+                    && parsed.path() == "/uc"
+                    && parsed.query_pairs().any(|(k, v)| k == "export" && v == "download"));
+            if !is_drive {
+                return None;
+            }
+            parsed
+                .query_pairs()
+                .find(|(k, _)| k == "id")
+                .map(|(_, v)| v.into_owned())
+                .filter(|id| {
+                    !id.is_empty()
+                        && id.len() <= 128
+                        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                })
+        }
+        let id = file_id(url)?;
+        positions
+            .iter()
+            .filter_map(|(key, position)| {
+                let source = live_urls.get(key).unwrap_or(key);
+                (file_id(source).as_ref() == Some(&id)).then_some(position)
+            })
+            .max_by_key(|position| position.updated_at)
+    }
+
+    fn gofile_resume_position<'a>(
+        url: &str,
+        positions: &'a HashMap<String, PlaybackPosition>,
+        live_urls: &HashMap<String, String>,
+    ) -> Option<&'a PlaybackPosition> {
+        fn file_id(link: &str) -> Option<String> {
+            if !link.contains("/download/web/") {
+                return None;
+            }
+            let parsed = url::Url::parse(link).ok()?;
+            if parsed.scheme() != "https" || parsed.port().is_some()
+                || !parsed.username().is_empty() || parsed.password().is_some()
+                || !parsed.path().starts_with("/download/web/")
+            {
+                return None;
+            }
+            valor_player::remote_zip::provider_page(link)
+                .filter(|page| page.starts_with("https://gofile.io/d/"))
+        }
+        let id = file_id(url)?;
+        positions.iter().filter_map(|(key, position)| {
+            let source = live_urls.get(key).unwrap_or(key);
+            (file_id(source).as_ref() == Some(&id)).then_some(position)
+        }).max_by_key(|position| position.updated_at)
     }
 
     fn resume_secs_for(&self, path: &std::path::Path) -> f64 {
@@ -2159,6 +2271,20 @@ impl ValorShellApp {
             return 0.0;
         };
         let mut latest = self.positions.get(&fp);
+        if fp.starts_with("temporary-stream:handoff-") {
+            let legacy = valor_core::network_history::key(&path.to_string_lossy());
+            if let Some(pos) = self.positions.get(&legacy) {
+                if latest.is_none_or(|current| pos.updated_at > current.updated_at) { latest = Some(pos); }
+            }
+        }
+        if let Some(pos) = path.to_str().and_then(|url| {
+            Self::gofile_resume_position(url, &self.positions, &self.remote_stream_urls)
+                .or_else(|| Self::drive_resume_position(url, &self.positions, &self.remote_stream_urls))
+        }) {
+            if latest.is_none_or(|cur| pos.updated_at > cur.updated_at) {
+                latest = Some(pos);
+            }
+        }
         for sibling_fp in self.sibling_fingerprints_for(path, &fp) {
             if let Some(pos) = self.positions.get(&sibling_fp) {
                 let is_newer = latest.is_none_or(|cur| pos.updated_at > cur.updated_at);
@@ -2492,7 +2618,9 @@ impl ValorShellApp {
 
     fn remember_history_media(&mut self, fp:&str) {
         let Some(mut saved)=self.items.iter().chain(self.state.library_cache.active_items.iter())
-            .find(|m|m.fingerprint==fp).cloned() else{return};
+            .find(|m|m.fingerprint==fp).cloned()
+            .or_else(||self.state.all_remote_items.iter().find(|r|r.fingerprint==fp).map(valor_ui::shell_state::ServerMediaItem::media_item))
+            else{return};
         saved.file_path.clear();
         saved.is_missing=true;
         if self.state.history_metadata.get(fp)==Some(&saved){return}
@@ -2552,7 +2680,7 @@ impl ValorShellApp {
             .iter()
             .find(|r| !r.fingerprint.is_empty() && r.fingerprint == fingerprint)
         {
-            title = r.title.clone();
+            title = r.playback_title();
         } else {
             let actual_url = path.to_string_lossy();
             if is_remote && !valor_core::network_history::reusable(&fingerprint) {
@@ -3092,12 +3220,12 @@ impl ValorShellApp {
                         self.state.selected_folder = None;
                     }
                 }
-                crate::ipc::IpcMessage::OpenRemote { url, headers } => {
+                crate::ipc::IpcMessage::OpenRemote { url, headers, filename, tmdb_id, title, media_type } => {
                     if let Err(reason) = valor_player::disk_cache::set_request_headers(&url, headers) {
                         tracing::warn!(reason, "Rejected browser handoff headers");
                         continue;
                     }
-                    self.open_remote_media(url, 0.0, None);
+                    self.open_browser_handoff(url, filename, tmdb_id, title, media_type);
                 }
                 crate::ipc::IpcMessage::Activate => {}
             }
@@ -4578,8 +4706,9 @@ impl eframe::App for ValorShellApp {
             self.lastfm.submit(track, &ctx);
         }
         self.update_playback_power(snapshot.state);
-        let peer_index = snapshot.path.as_deref().and_then(|p| p.to_str())
-            .filter(|url| url.contains("/api/valor/stream/") || url.contains("/valor-zip/") || url.contains("/valor-torrent/"))
+        let peer_index = snapshot.path.as_deref()
+            .filter(|p| valor_player::is_network_source(p))
+            .and_then(|p| p.to_str())
             .and_then(|url| self.state.all_remote_items.iter().position(|r| r.matches_stream(url)));
         if let Some(item) = peer_index.and_then(|i| self.state.all_remote_items.get(i)) {
             snapshot.duration_secs = snapshot.duration_secs.max(item.duration_secs);
@@ -4969,6 +5098,7 @@ impl eframe::App for ValorShellApp {
                     let title = matched_item
                         .as_ref()
                         .map(|i| i.title.clone())
+                        .or_else(|| peer.map(|p| p.series_name.as_deref().unwrap_or(&p.title).to_owned()))
                         .or_else(|| {
                             snapshot.path.as_ref().and_then(|p| {
                                 p.file_stem().map(|s| s.to_string_lossy().to_string())
@@ -4984,6 +5114,7 @@ impl eframe::App for ValorShellApp {
                     let search = peer.is_none() && !direct;
                     let art = self.telemetry_tx.clone();
                     let cached = details.is_some_and(|d| d.poster_path.as_ref().is_some_and(|p| p.is_file()) && !d.overview.is_empty());
+                    let wants_artwork = (direct || peer.is_some_and(|p| p.server_kind == "network-direct")) && !cached && !tmdb_token.is_empty();
                     if direct {
                         lookup.tmdb = lookup.tmdb.or_else(|| details.map(|d| d.tmdb_id));
                     }
@@ -4994,7 +5125,7 @@ impl eframe::App for ValorShellApp {
                         }
                         let artwork_id = lookup
                             .tmdb
-                            .filter(|_| direct && !cached && !tmdb_token.is_empty());
+                            .filter(|_| wants_artwork);
 
                         let res = fetch_web_db_and_tidb_bookmarks(
                             &fp,
@@ -10446,6 +10577,24 @@ fn tmdb_search(
     )
 }
 
+pub(crate) fn browser_tmdb_search(query: &str, episode: bool) -> serde_json::Value {
+    let settings = valor_core::settings::Settings::load().unwrap_or_default();
+    if !settings.tmdb_enabled {
+        return serde_json::json!({"error": "Enable TMDB in Valor settings"});
+    }
+    let token = load_tmdb_token(&settings.tmdb_api_key);
+    let kind = if episode { TmdbSearchKind::Tv } else { TmdbSearchKind::All };
+    match tmdb_candidates(&token, kind, query) {
+        Some(results) => {
+            let hits: Vec<_> = results.into_iter().take(10).map(|hit| serde_json::json!({
+                "id": hit.id, "title": hit.title, "year": hit.year, "media_type": hit.media_type
+            })).collect();
+            serde_json::json!({"hits": hits})
+        }
+        None => serde_json::json!({"error": "TMDB unavailable. Check Valor’s TMDB settings."}),
+    }
+}
+
 fn tmdb_candidates(token: &str, kind: TmdbSearchKind, query: &str) -> Option<TmdbHits> {
     let hits = tmdb_search(kind, query, ["movie", "tv"], |url| tmdb_get_json(token, url))?;
     Some(hits.map(|(hit, _)| hit).collect())
@@ -11693,6 +11842,54 @@ mod tmdb_metadata_tests {
         assert_eq!(info.cast[0].profile_url.as_deref(), Some("/portrait.jpg"));
         assert!(info.cast[0].photo_path.is_none());
         assert_eq!(load_tmdb_token(" Bearer a.b.c "), "a.b.c");
+    }
+
+    #[test]
+    fn gofile_resume_matches_refreshed_download_without_reusing_credentials() {
+        let old = "https://store-a.gofile.io/download/web/id-7/video.mkv?token=old";
+        let key = valor_core::network_history::key(old);
+        let live = HashMap::from([(key.clone(), old.to_owned())]);
+        let position = PlaybackPosition {
+            fingerprint: key.clone(), position_secs: 745., duration_secs: 6000.,
+            completed: false, updated_at: chrono::Utc::now(),
+        };
+        let mut positions = HashMap::from([(key, position.clone())]);
+        let fresh = "https://store-b.gofile.io/download/web/id-7/video.mkv?token=new";
+        let lookup = |url: &str, map: &HashMap<String, PlaybackPosition>| {
+            ValorShellApp::gofile_resume_position(url, map, &live).map(|p| (p.position_secs, p.completed))
+        };
+        assert_eq!(lookup(fresh, &positions), Some((745., false)));
+        assert_eq!(lookup(&fresh.replace("id-7", "id-8"), &positions), None);
+        assert_eq!(lookup(&fresh.replace("store-b.gofile.io", "fakegofile.io"), &positions), None);
+        let stable = "https://gofile.io/download/web/id-7/video.mkv";
+        positions.insert(stable.into(), PlaybackPosition {
+            completed: true, updated_at: position.updated_at + chrono::Duration::seconds(1),
+            fingerprint: stable.into(), ..position
+        });
+        assert_eq!(lookup(fresh, &positions), Some((745., true)));
+    }
+
+    #[test]
+    fn drive_resume_matches_rotated_download_links() {
+        let old = "https://drive.google.com/uc?id=1AbC_dEf-99&export=download";
+        let key = valor_core::network_history::key(old);
+        let live = HashMap::from([(key.clone(), old.to_owned())]);
+        let position = PlaybackPosition {
+            fingerprint: key.clone(),
+            position_secs: 412.5,
+            duration_secs: 3600.0,
+            completed: false,
+            updated_at: chrono::Utc::now(),
+        };
+        let positions = HashMap::from([(key, position)]);
+        let fresh = "https://drive.usercontent.google.com/download?id=1AbC_dEf-99&export=download&confirm=t&uuid=rotated-uuid";
+        let lookup = |url: &str| {
+            ValorShellApp::drive_resume_position(url, &positions, &live)
+                .map(|p| (p.position_secs, p.completed))
+        };
+        assert_eq!(lookup(fresh), Some((412.5, false)));
+        assert_eq!(lookup(&fresh.replace("1AbC_dEf-99", "9XyZ")), None);
+        assert_eq!(lookup(&fresh.replace("drive.usercontent.google.com", "evil.example")), None);
     }
 
     #[test]

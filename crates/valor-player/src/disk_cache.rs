@@ -170,7 +170,7 @@ fn apply_ureq_headers<B>(
     req
 }
 
-fn apply_reqwest_headers(
+pub(crate) fn apply_reqwest_headers(
     mut req: reqwest::RequestBuilder,
     origin_url: &str,
     target_url: &str,
