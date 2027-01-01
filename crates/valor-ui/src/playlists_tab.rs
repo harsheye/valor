@@ -1561,21 +1561,37 @@ let chev_st = Stroke::new(1.5, back_col);
                                 }
                             }
 
-                            let more_resp = paint_playlist_button(
-                                ui,
-                                ui.scope_id().with("pl_hdr_more"),
-                                "",
-                                Some(ButtonIcon::More),
-                                false,
-                                true,
-                                tokens,
-                            )
-                            .on_hover_text("More options");
-                            more_btn_rect = more_resp.rect;
-                            if more_resp.clicked() {
-                                more_open = !more_open;
-                                if more_open {
-                                    add_popover_open = false;
+                            if crate::more::netflix(ui.ctx()) {
+                                let (_, button) = ui.allocate_exact_size(vec2(38.,38.), Sense::click());
+                                crate::more::actions(ui, &button, 204., 74., |menu| {
+                                    if crate::more::row(menu, "pencil-simple", "Rename") {
+                                        editing_title_id = Some(pl_id.clone());
+                                        edit_buf = pl.name.clone();
+                                        request_title_focus = true;
+                                        menu.close();
+                                    }
+                                    if crate::more::row(menu, "trash", "Delete playlist") {
+                                        delete_confirm_id = Some(pl_id.clone());
+                                        menu.close();
+                                    }
+                                });
+                            } else {
+                                let more_resp = paint_playlist_button(
+                                    ui,
+                                    ui.scope_id().with("pl_hdr_more"),
+                                    "",
+                                    Some(ButtonIcon::More),
+                                    false,
+                                    true,
+                                    tokens,
+                                );
+                                crate::more::action_help(&more_resp, "More options");
+                                more_btn_rect = more_resp.rect;
+                                if more_resp.clicked() {
+                                    more_open = !more_open;
+                                    if more_open {
+                                        add_popover_open = false;
+                                    }
                                 }
                             }
                         });
@@ -1980,8 +1996,8 @@ let chev_st = Stroke::new(1.5, back_col);
                                     rem_slot,
                                     ui.scope_id().with(("pl_row_x", item_id)),
                                     Sense::click(),
-                                )
-                                .on_hover_text("Remove from playlist");
+                                );
+                            crate::more::action_help(&rem_resp, "Remove from playlist");
                             let show_rem = row_hovered || row_focused || rem_resp.has_focus() || is_touch;
                             if show_rem {
                                 if rem_resp.hovered() {

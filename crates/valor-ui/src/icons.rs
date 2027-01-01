@@ -950,9 +950,7 @@ pub(crate) fn round_trakt_action(
     ui.painter().circle_stroke(r.center(), 20., egui::Stroke::new(1., stroke));
     paint_asset(ui.painter(), r.shrink(10.), "trakt-glyph", fg);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
-    response
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(label)
+    crate::more::action_tip(response.on_hover_cursor(egui::CursorIcon::PointingHand), label)
 }
 
 pub(crate) fn round_action(
@@ -979,9 +977,7 @@ pub(crate) fn round_action(
     );
     paint_asset(ui.painter(), r.shrink(10.), icon, fg);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
-    response
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(label)
+    crate::more::action_tip(response.on_hover_cursor(egui::CursorIcon::PointingHand), label)
 }
 
 pub(crate) fn love_button(ui: &mut Ui, saved: bool, tint: Color32) -> egui::Response {

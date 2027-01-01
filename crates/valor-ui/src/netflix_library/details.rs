@@ -304,7 +304,7 @@ fn show_inner(
                     se: 0,
                 };
                 if ui.is_rect_visible(r) {
-                    if let Some(tex) = crate::showcase::art(
+                    if let Some(tex) = crate::showcase::hero_art(
                         ui,
                         state,
                         cache,
@@ -473,6 +473,10 @@ fn show_inner(
                             FontId::proportional(15.5),
                             Color32::BLACK,
                         );
+                        let netflix = crate::more::netflix(ui.ctx());
+                        let strip = netflix.then(|| ui.painter().add(egui::Shape::Noop));
+                        let left = ui.cursor().left();
+                        if netflix { ui.spacing_mut().item_spacing.x = 3.; }
                         let fav = state.favourites.contains(&item.fingerprint);
                         for (icon, tip, active, command) in [
                             (
@@ -530,6 +534,46 @@ fn show_inner(
                         }
                         if let Some(p) = &mut preview {
                             p.menu(ui, &title);
+                        } else if netflix {
+                            crate::media_pages::detail_popup(ui, 252., 266., |menu| {
+                                let row = crate::more::row;
+                                let watched = series.map_or_else(
+                                    || positions.get(&item.fingerprint).is_some_and(|p| p.completed),
+                                    |s| s.is_completed,
+                                );
+                                if row(menu, "queue", "Manage lists…") {
+                                    action = ShellAction::OpenAddToPlaylistModal(item.file_path.clone());
+                                } else if !crate::media_pages::card_is_remote(&item.file_path)
+                                    && row(menu, "cloud", "Share") {
+                                    action = ShellAction::QuickSharePath {
+                                        scope_kind: "item".into(), target_path: item.file_path.clone().into(),
+                                    };
+                                } else if row(menu, "check", if watched { "Mark unwatched" } else { "Mark watched" }) {
+                                    action = if let Some(s) = series {
+                                        ShellAction::MarkSeriesWatched {
+                                            series_key: s.series_key.clone(), mark_watched: !watched,
+                                        }
+                                    } else {
+                                        ShellAction::MarkMovieWatched {
+                                            fingerprint: item.fingerprint.clone(), duration: item.duration, watched: !watched,
+                                        }
+                                    };
+                                } else if row(menu, "nav.history", "History") {
+                                    state.history_search = title.clone();
+                                    action = ShellAction::SelectNav(crate::shell_state::NavItem::History);
+                                    close = true;
+                                } else if std::path::Path::new(&item.file_path).is_absolute()
+                                    && row(menu, "folder-open", if cfg!(target_os = "macos") { "Show in Finder" } else { "Show in folder" }) {
+                                    action = ShellAction::OpenInExplorer(item.file_path.clone().into());
+                                } else if row(menu, "info", "File info") {
+                                    file_info = Some(item.fingerprint.clone());
+                                } else if row(menu, "fix-match", "Fix match…") {
+                                    action = ShellAction::ChangeTmdb(item.fingerprint.clone());
+                                } else {
+                                    return;
+                                }
+                                menu.close();
+                            });
                         } else {
                             crate::media_pages::detail_menu(
                                 ui,
@@ -545,6 +589,11 @@ fn show_inner(
                                 &mut file_info,
                                 &mut action,
                             );
+                        }
+                        if let Some(index) = strip {
+                            let bounds = Rect::from_min_max(pos2(left - 4., button.center().y - 23.),
+                                pos2(ui.min_rect().right() + 4., button.center().y + 23.));
+                            ui.painter().set(index, egui::Shape::rect_filled(bounds, 23, crate::more::LIST_BG));
                         }
                     }
                 }

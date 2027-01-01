@@ -394,7 +394,12 @@ fn root_card(
     if more.hovered() || more.has_focus() {
         p.rect_filled(dots, 10, Color32::from_white_alpha(22));
     }
-    crate::icons::paint_asset(p, dots.shrink(8.), "dots-three", Color32::WHITE);
+    let netflix = crate::more::netflix(ui.ctx());
+    if netflix {
+        folder_options(ui, &more, f, action);
+    } else {
+        crate::icons::paint_asset(p, dots.shrink(8.), "dots-three", Color32::WHITE);
+    }
     let available = play.left() - r.left() - pad - 10.;
     let name = heading(ui, if r.width() < 275. { 18. } else { 21. });
     let text = truncate_text_exact(p, &f.name, name.clone(), available);
@@ -437,7 +442,7 @@ fn root_card(
         Stroke::NONE,
     ));
     crate::pc_selection::target(ui, &body, &f.path, t.accent, action);
-    if more.clicked() || body.secondary_clicked() || more.secondary_clicked() {
+    if (!netflix && more.clicked()) || body.secondary_clicked() || more.secondary_clicked() {
         state.context_menu = Some(FolderContextMenu {
             path: f.path.clone(),
             position: if more.clicked() {
@@ -555,12 +560,12 @@ pub(super) fn folder(
     if more.hovered() {
         ui.painter().rect_filled(dots, 6, t.hover_fill);
     }
-    crate::icons::paint_asset(
-        ui.painter(),
-        dots.shrink2(vec2(4., 2.)),
-        "dots-three",
-        t.text_secondary,
-    );
+    let netflix = crate::more::netflix(ui.ctx());
+    if netflix {
+        folder_options(ui, &more, folder, action);
+    } else {
+        crate::icons::paint_asset(ui.painter(), dots.shrink2(vec2(4., 2.)), "dots-three", t.text_secondary);
+    }
     let font = FontId::proportional(16.);
     let label = truncate_text_exact(ui.painter(), &folder.name, font.clone(), r.width() - 32.);
     ui.painter().text(
@@ -578,7 +583,7 @@ pub(super) fn folder(
         t.text_muted,
     );
     crate::pc_selection::target(ui, &resp, &folder.path, t.accent, action);
-    if more.clicked() || resp.secondary_clicked() {
+    if (!netflix && more.clicked()) || resp.secondary_clicked() {
         state.context_menu = Some(FolderContextMenu {
             path: folder.path.clone(),
             position: if more.clicked() {
@@ -604,4 +609,137 @@ fn this_pc_overview_wraps_without_clipping() {
         assert!(columns as f32 * (cell + gap) - gap <= width + 0.1);
     }
     assert_eq!(summary(&[]), "0 folders · 0 videos");
+}
+
+pub(crate) fn folder_actions(
+    path: &std::path::Path,
+    is_root: bool,
+    has_videos: bool,
+) -> Vec<(&'static str, u8)> {
+    let mut items = vec![
+        ("Scan this folder", 1),
+        ("Share to Network…", 5),
+        (
+            if cfg!(target_os = "macos") {
+                "Show in Finder"
+            } else {
+                "Open in Explorer"
+            },
+            2,
+        ),
+    ];
+    if path.is_absolute() {
+        items.push(("Exclude subfolder…", 8));
+    }
+    if is_root {
+        items.push(("Remove from library", 3));
+    } else {
+        items.push(("Exclude from library", 4));
+    }
+    if has_videos {
+        items.splice(0..0, [("Play all", 6), ("Add to Queue", 7)]);
+    }
+    items
+}
+
+pub(crate) fn dispatch_folder_action(
+    id: u8,
+    path: &std::path::Path,
+    folder: Option<&CachedFolderCard>,
+    action: &mut ShellAction,
+) {
+    match id {
+        6 | 7 => {
+            if let Some(f) = folder {
+                let paths: Vec<_> = f
+                    .kids
+                    .iter()
+                    .map(|m| std::path::PathBuf::from(&m.file_path))
+                    .collect();
+                *action = if id == 6 && paths.len() == 1 {
+                    ShellAction::PlayMedia(paths[0].clone())
+                } else {
+                    ShellAction::EnqueueMedia(paths)
+                };
+            }
+        }
+        1 => *action = ShellAction::ScanFolder(path.to_owned()),
+        2 => *action = ShellAction::OpenInExplorer(path.to_owned()),
+        3 => *action = ShellAction::RemoveFolder(path.to_owned()),
+        8 => *action = ShellAction::ExcludeSubfolderInRoot(path.to_owned()),
+        4 => *action = ShellAction::ExcludeSubfolder(path.to_owned()),
+        5 => {
+            *action = ShellAction::QuickSharePath {
+                scope_kind: "folder".to_string(),
+                target_path: path.display().to_string(),
+            };
+        }
+        _ => {}
+    }
+}
+
+fn folder_options(
+    ui: &Ui,
+    button: &egui::Response,
+    folder: &CachedFolderCard,
+    action: &mut ShellAction,
+) {
+    let has_videos = !folder.kids.is_empty();
+    let count = 4 + usize::from(folder.path.is_absolute()) + 2 * usize::from(has_videos);
+    crate::more::actions(ui, button, 222., count as f32 * 38., |menu| {
+        for (label, id) in folder_actions(&folder.path, folder.is_root, has_videos) {
+            if crate::more::row(menu, crate::more::icon(label), label) {
+                dispatch_folder_action(id, &folder.path, Some(folder), action);
+                menu.close();
+            }
+        }
+    });
+}
+
+#[test]
+fn netflix_root_folder_actions_stay_attached_and_scan() {
+    let ctx = egui::Context::default();
+    crate::cnx_theme::install_cnx_fonts(&ctx);
+    crate::icons::Icon::set_theme(&ctx, "netflix");
+    let tokens = ShellTokens::from_skin_id("netflix");
+    let mut state = ShellState::new();
+    state.settings.skin_id = "netflix".into();
+    let card = CachedFolderCard {
+        name: "Downloads".into(), path: std::env::temp_dir(), is_root: true,
+        kids: vec![], bytes: 0,
+    };
+    let r = Rect::from_min_size(pos2(80., 40.), vec2(300., 200.));
+    let dots = pos2(r.right()-30.6, r.top()+44.1);
+    let mut scan = None;
+    for frame in 0..9 {
+        let mut input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO,vec2(800.,600.))),
+            time: Some(frame as f64 * 0.2), ..Default::default()
+        };
+        let pos = scan.unwrap_or(dots);
+        input.events.push(egui::Event::PointerMoved(pos));
+        if matches!(frame, 1 | 2 | 7 | 8) {
+            input.events.push(egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed: frame == 1 || frame == 7,
+                modifiers: Default::default(),
+            });
+        }
+        let mut action = ShellAction::None;
+        let mut out = ctx.run_ui(input, |ui| {
+            root_card(ui, r, &card, &mut state, &tokens, &mut action);
+        });
+        out.textures_delta.clear();
+        assert!(state.context_menu.is_none());
+        if frame == 5 {
+            scan = out.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Scan this folder" =>
+                    Some(t.pos + t.galley.size() * 0.5),
+                _ => None,
+            });
+            let row = scan.expect("missing folder actions");
+            assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Rect(s) if s.fill == crate::more::LIST_BG && s.rect.contains(dots) && s.rect.contains(row))));
+        }
+        if frame == 8 { assert_eq!(action, ShellAction::ScanFolder(card.path.clone())); }
+    }
 }

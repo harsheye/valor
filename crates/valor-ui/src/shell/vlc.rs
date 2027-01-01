@@ -788,6 +788,9 @@ fn grid(
                 resp.on_hover_text(card.title())
             };
             ui.skip_ahead_auto_ids(1);
+            if !ui.is_rect_visible(resp.rect) {
+                return;
+            }
             let art = if let (true, Card::Movie(movie)) = (videos, card) {
                 crate::media_pages::thumbnail_path(&movie.primary_fingerprint).and_then(|path| {
                     cache
@@ -1092,6 +1095,9 @@ fn videos_page(
                 .interact(inner, ui.next_auto_id(), Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand);
             ui.skip_ahead_auto_ids(1);
+            if !ui.is_rect_visible(inner) {
+                continue;
+            }
             let hovered = resp.hovered();
             if hovered {
                 ui.painter().rect_filled(inner, 8, tk_tabs.bg_a2);
@@ -1342,8 +1348,8 @@ pub(crate) fn folder_header(
         let q_r = Rect::from_center_size(pos2(lx + 14., cy), vec2(32., 32.));
         let q_resp = ui
             .interact(q_r, Id::unique("vlc_folder_queue"), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text("Add all to queue");
+            .on_hover_cursor(CursorIcon::PointingHand);
+        crate::more::action_help(&q_resp, "Add all to queue");
         crate::icons::paint_asset(
             ui.painter(),
             Rect::from_center_size(q_r.center(), vec2(18., 18.)),

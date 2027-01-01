@@ -8,7 +8,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const MAX_GPU_TEXTURES: usize = 512;
-const MAX_GPU_BYTES: usize = MAX_GPU_TEXTURES * 320 * 180 * 4;
+// Leave room for three concurrent full-size surfaces plus the visible browse rows.
+const MAX_GPU_BYTES: usize = 192 * 1024 * 1024;
+const HERO_PREFIX: &str = "hero-original:";
 const WORKER_THREADS: usize = 3;
 const REJECT_COOLDOWN: Duration = Duration::from_secs(4);
 const UPLOAD_BUDGET: Duration = Duration::from_millis(3);
@@ -135,7 +137,7 @@ impl LruTextureCache {
                         }
                     };
                     let (fp, path) = item;
-                    let decoded = decode_disk_thumbnail(&path).filter(|image| {
+                    let decoded = decode_disk_thumbnail(&path, fp.starts_with(HERO_PREFIX)).filter(|image| {
                         !fp.starts_with("history-thumb:") || !is_blank_history_frame(image)
                     });
                     if tx
@@ -278,6 +280,15 @@ impl LruTextureCache {
         self.loader.ready.notify_one();
     }
 
+    pub(crate) fn hero_key(path: &Path) -> String {
+        format!("{HERO_PREFIX}{}", path.display())
+    }
+
+    pub fn hero(&mut self, ctx: &Context, path: &PathBuf) -> Option<&TextureHandle> {
+        let key = Self::hero_key(path);
+        self.get_or_request(ctx, &key, Some(path))
+    }
+
     pub fn get_or_request(
         &mut self,
         ctx: &Context,
@@ -338,7 +349,7 @@ impl LruTextureCache {
     }
 }
 
-fn decode_disk_thumbnail(path: &std::path::Path) -> Option<ColorImage> {
+fn decode_disk_thumbnail(path: &Path, hero: bool) -> Option<ColorImage> {
     let meta = std::fs::metadata(path).ok()?;
     let len = meta.len();
     if len == 6146 || len == 6479 || len == 14276 || len < 1200 {
@@ -350,6 +361,14 @@ fn decode_disk_thumbnail(path: &std::path::Path) -> Option<ColorImage> {
         .ok()?
         .decode()
         .ok()?;
+    // Keep the original on disk. Uploading one 4K texture per card can evict
+    // the other visible cards before the next frame even starts.
+    let original = path.file_name().is_some_and(|name| name.to_string_lossy().contains("-original-"));
+    let img = if original && !hero && img.width().max(img.height()) > 640 {
+        img.thumbnail(640, 640)
+    } else {
+        img
+    };
     let rgba = img.into_rgba8();
     let (w, h) = rgba.dimensions();
     Some(ColorImage::from_rgba_unmultiplied(
@@ -404,6 +423,15 @@ mod tests {
             "decoder workers retained the loader"
         );
     }
+    #[test]
+    fn original_art_has_distinct_card_and_hero_sizes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tv-123-original-scene.jpg");
+        image::RgbImage::new(1280, 720).save(&path).unwrap();
+        assert_eq!(decode_disk_thumbnail(&path, false).unwrap().size, [640, 360]);
+        assert_eq!(decode_disk_thumbnail(&path, true).unwrap().size, [1280, 720]);
+    }
+
     #[test]
     fn texture_budget_uses_actual_dimensions() {
         let mut cache = LruTextureCache::new();

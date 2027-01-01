@@ -555,7 +555,7 @@ pub fn cnx_icon_button(
     let icon_r = Rect::from_center_size(rect.center(), Vec2::splat(icon_px));
     draw_cnx_icon(ui.painter(), icon_r, icon, icon_col, 1.75);
 
-    if !tooltip.is_empty() {
+    if !tooltip.is_empty() && !crate::more::action_help(&resp, tooltip) {
         resp.clone().on_hover_text(tooltip);
     }
     resp
@@ -847,6 +847,7 @@ pub(crate) fn select_at(ui: &mut Ui, id: Id, resp: &Response, current_label: &st
     let r = resp.rect;
     let width = r.width();
     let popup_id = id.with("choices");
+    let netflix = crate::more::netflix(ui.ctx());
     let oled = crate::more::oled(ui.ctx());
     let accent = crate::ui_kit::palette(ui.ctx()).accent;
     let confirm = enabled && Popup::is_id_open(ui.ctx(), popup_id)
@@ -873,6 +874,8 @@ pub(crate) fn select_at(ui: &mut Ui, id: Id, resp: &Response, current_label: &st
     } else if oled {
         let border = if hot { accent } else { Color32::from_gray(62) };
         p.rect(r, 8, Color32::from_gray(12), Stroke::new(1., border), StrokeKind::Inside);
+    } else if netflix {
+        p.rect_filled(r, 16, Color32::from_white_alpha(if hot { 40 } else { 20 }));
     } else {
         p.rect(r, (r.height() / 2.).ceil() as u8, Color32::from_white_alpha(if hot {32} else {14}),
             Stroke::new(1., Color32::from_white_alpha(if resp.has_focus() {120} else {28})), StrokeKind::Inside);
@@ -914,7 +917,8 @@ pub(crate) fn select_at(ui: &mut Ui, id: Id, resp: &Response, current_label: &st
         w.max(r.width())
             .min((ui.ctx().content_rect().width() - 24.).max(48.))
     };
-    let width = popup_w;
+    let width = if netflix { (popup_w - 16.).max(48.) } else { popup_w };
+    let row_h = if netflix { 32. } else { 36. };
     let popup_frame = if let Some(tk) = vlc_tk {
         egui::Frame::new()
             .fill(tk.bg_a3)
@@ -928,13 +932,30 @@ pub(crate) fn select_at(ui: &mut Ui, id: Id, resp: &Response, current_label: &st
             crate::more::frame().fill(Color32::from_rgb(26,25,29)).inner_margin(4).shadow(panel_shadow())
         }
     };
-    popup
-        .frame(popup_frame)
-        .width(width)
-        .gap(if crate::more::netflix(ui.ctx()) { 0. } else { 5. })
-        .show(|ui| {
-            if crate::more::netflix(ui.ctx()) {
-                crate::more::begin(ui, width, (options.len() as f32 * 36.).min(288.));
+    // The open control and its options share one surface, including when opening upward.
+    let screen = ui.ctx().content_rect();
+    let below = screen.bottom() - r.bottom();
+    let above = r.top() - screen.top();
+    let up = netflix && below < (options.len() as f32 * row_h).min(288.) + 16. && above > below;
+    let popup = if netflix {
+        popup.align(if up { egui::RectAlign::TOP_START } else { egui::RectAlign::BOTTOM_START })
+            .align_alternatives(&[]).gap(-r.height())
+    } else { popup.gap(5.) };
+    popup.frame(popup_frame).width(width).show(|ui| {
+            let header = |ui: &mut Ui| {
+                let (head, click) = ui.allocate_exact_size(vec2(width, r.height() - 8.), Sense::click());
+                let center = head.center() + vec2(0., if up { 4. } else { -4. });
+                let line = layout_single_line_ellipsis(ui.ctx(), current_label, FontId::proportional(13.), fg, width - 26.);
+                ui.painter().galley(egui::pos2(head.left()+3.,center.y-line.size().y/2.),line,fg);
+                let c = egui::pos2(head.right()-9., center.y);
+                ui.painter().add(Shape::line(vec![c+vec2(-5.,2.5), c-vec2(0.,2.5), c+vec2(5.,2.5)],Stroke::new(1.6,fg)));
+                ui.painter().hline(head.x_range(), if up {head.top()} else {head.bottom()}, Stroke::new(1., Color32::from_white_alpha(34)));
+                if click.on_hover_cursor(CursorIcon::PointingHand).clicked() { ui.close(); }
+            };
+            if netflix {
+                ui.set_width(width);
+                ui.spacing_mut().item_spacing.y = 0.;
+                if !up { header(ui); }
             }
             ui.data_mut(|d| d.insert_temp(Id::unique("visible_cnx_select"), popup_id));
             ui.set_width(width);
@@ -972,20 +993,20 @@ pub(crate) fn select_at(ui: &mut Ui, id: Id, resp: &Response, current_label: &st
                 picked = Some(active);
                 ui.close();
             }
-            let h = (ui.ctx().content_rect().height() - 28.).clamp(36., 288.);
+            let h = if netflix { (above.max(below) - 12.).clamp(row_h, 288.) } else { (ui.ctx().content_rect().height() - 28.).clamp(36., 288.) };
             let mut scroll = egui::ScrollArea::vertical()
                 .max_height(h)
                 .auto_shrink([false, true]);
             if moved || resp.clicked() {
                 scroll =
-                    scroll.vertical_scroll_offset((active as f32 * 36. - h / 2. + 18.).max(0.));
+                    scroll.vertical_scroll_offset((active as f32 * row_h - h / 2. + row_h / 2.).max(0.));
             }
-            scroll.show_rows(ui, 36., options.len(), |ui, rows| {
+            scroll.show_rows(ui, row_h, options.len(), |ui, rows| {
                 for idx in rows {
                     let text = options[idx];
                     let checked = selected == Some(idx);
                     let (row, hit) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), 36.), Sense::click());
+                        ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
                     let hit = hit.on_hover_cursor(CursorIcon::PointingHand);
                     hit.widget_info(|| {
                         egui::WidgetInfo::selected(egui::Role::RadioButton, true, checked, text)
@@ -1003,6 +1024,7 @@ pub(crate) fn select_at(ui: &mut Ui, id: Id, resp: &Response, current_label: &st
                         let fill = match (oled, checked, hot) {
                             (true, true, _) => accent.gamma_multiply(0.20),
                             (true, false, _) => Color32::from_gray(30),
+                            (_, true, _) if netflix => Color32::from_rgb(41,40,47),
                             (_, _, true) => crate::more::HOVER,
                             _ => crate::more::BG,
                         };
@@ -1041,6 +1063,42 @@ pub(crate) fn select_at(ui: &mut Ui, id: Id, resp: &Response, current_label: &st
                     }
                 }
             });
+            if up { header(ui); }
         });
     picked
+}
+
+#[test]
+fn netflix_select_contains_header_and_options_in_one_frame() {
+    let ctx = egui::Context::default();
+    crate::icons::Icon::set_theme(&ctx, "netflix");
+    let id = Id::unique("joined_select");
+    let mut head = Rect::NOTHING;
+    for frame in 0..5 {
+        let mut input = egui::RawInput::default();
+        input.time = Some(frame as f64 * 0.25);
+        input.screen_rect = Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(640.,480.)));
+        if frame > 0 {
+            let pos = head.center();
+            input.events.push(egui::Event::PointerMoved(pos));
+            if frame <= 2 {
+                input.events.push(egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed: frame == 1,
+                    modifiers: Default::default(),
+                });
+            }
+        }
+        let mut out = ctx.run_ui(input, |ui| {
+            let (r, resp) = ui.allocate_exact_size(vec2(234.,34.), Sense::click());
+            head = r;
+            select_at(ui, id, &resp, "Auto", &["Auto","Clip","Hable"], true);
+        });
+        out.textures_delta.clear();
+        if frame == 4 {
+            assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+                if r.fill.a() > 0 && r.rect.expand(1.).contains_rect(head)
+                    && (r.rect.width() - head.width()).abs() < 1.
+                    && r.rect.bottom() >= head.bottom() + 95.)));
+        }
+    }
 }

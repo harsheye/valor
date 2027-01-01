@@ -4281,8 +4281,7 @@ impl eframe::App for ValorShellApp {
                     let selected = open_season.filter(|_| open);
                     if self.state.tmdb_info_for(&card.series_key).is_some_and(|info| {
                         (!open || now_unix - info.fetched_at < 3600) && card.episodes.iter().map(|ep| ep.season_number.unwrap_or(1)).chain(selected).all(|season|
-                            info.episode_details.iter().any(|(&(s, _), ep)|
-                                s == season && (!open || ep.still_path.is_some())))
+                            info.episode_details.keys().any(|(s, _)| *s == season))
                     }) {
                         continue;
                     }
@@ -5245,9 +5244,7 @@ impl eframe::App for ValorShellApp {
                         existing_file(info.poster_path.as_deref())))
                     .or_else(|| next_ep.and_then(|e| valor_ui::media_pages::thumbnail_path(&e.fingerprint)));
                 resolved_path.and_then(|path| {
-                    let key = path.to_string_lossy();
-                    self.textures
-                        .get_or_request(&ctx, &key, Some(&path))
+                    self.textures.hero(&ctx, &path)
                         .map(|tex| (tex.id(), tex.size_vec2()))
                 })
             } else {
@@ -5767,6 +5764,11 @@ impl eframe::App for ValorShellApp {
                     &self.state.tmdb_series_cache,
                 ).map(Arc::new);
             }
+            valor_ui::cast_ui::begin_player_cast(&ctx, &mut self.state);
+            let series_art = self.player_ui.series_data.as_ref()
+                .and_then(|series| self.state.tmdb_info_for(&series.series_title))
+                .and_then(|info| info.backdrop_path.as_ref().or(info.poster_path.as_ref()))
+                .cloned();
             let mut artwork = |ep: &valor_ui::series_provider::EpisodeInfo| {
                 let fingerprint = if ep.fingerprint.is_empty() && snapshot.queue.get(snapshot.queue_index + 1).is_some_and(|entry| entry.path.to_string_lossy() == ep.id) {
                     self.items.iter().find(|item| valor_ui::series_provider::norm_path_eq(&item.file_path, &ep.id))
@@ -5774,15 +5776,20 @@ impl eframe::App for ValorShellApp {
                 } else {
                     &ep.fingerprint
                 };
-                let path = valor_ui::media_pages::thumbnail_path(fingerprint).or_else(|| {
-                    let url = ep.thumbnail_url.as_deref()?;
-                    let path = std::path::Path::new(url);
-                    if path.is_file() { Some(path.to_owned()) } else { valor_ui::media_pages::still_path_for(url) }
+                let still = ep.thumbnail_url.as_deref().and_then(|url| {
+                    let file = std::path::Path::new(url);
+                    if file.is_file() { return Some(file.to_owned()); }
+                    valor_ui::media_pages::still_path_for(url).filter(|path| path.is_file())
                 });
-                let key = if fingerprint.is_empty() { &ep.id } else { fingerprint };
-                self.textures.get_or_request(&ctx, key, path.as_ref()).map(|tex| tex.id())
+                let frame = valor_ui::media_pages::thumbnail_path(fingerprint);
+                let title = self.state.tmdb_library_details.get(fingerprint)
+                    .and_then(|info| info.backdrop_path.as_ref().or(info.poster_path.as_ref()));
+                let texture = [still.as_ref(), frame.as_ref(), series_art.as_ref(), title]
+                    .into_iter().flatten().filter(|p| p.is_file())
+                    .find_map(|path| self.textures.get_or_request(&ctx, &path.to_string_lossy(), Some(path))
+                        .map(|texture| texture.id()));
+                texture
             };
-            valor_ui::cast_ui::begin_player_cast(&ctx, &mut self.state);
             let remote_error = player_error_display.as_deref()
                 .filter(|_| is_remote && snapshot.state == PlaybackState::Error);
             if vlc_player && snapshot.path.is_some() {
@@ -5807,7 +5814,7 @@ impl eframe::App for ValorShellApp {
             if waiting && remote_error.is_none() && snapshot.video_width > 0 && player_error_display.is_none() {
                 let art = self.opening_art.as_ref().and_then(|fp| self.state.tmdb_library_details.get(fp));
                 if let Some(path) = art.and_then(|info| info.backdrop_path.as_ref().or(info.poster_path.as_ref())) {
-                    if let Some(tex) = self.textures.get_or_request(&ctx, &path.to_string_lossy(), Some(path)) {
+                    if let Some(tex) = self.textures.hero(&ctx, path) {
                         valor_ui::design_tokens::paint_cover_image(ui, tex, video_rect, egui::CornerRadius::ZERO);
                     }
                 }
@@ -6353,7 +6360,7 @@ impl eframe::App for ValorShellApp {
             })).and_then(|fp| {
                     if let Some(info) = self.state.tmdb_library_details.get(&fp) {
                         for path in [info.backdrop_path.as_ref(), info.poster_path.as_ref()].into_iter().flatten() {
-                            if let Some(texture) = self.textures.get_or_request(&ctx, &path.to_string_lossy(), Some(path)) {
+                            if let Some(texture) = self.textures.hero(&ctx, path) {
                                 return Some(texture.clone());
                             }
                         }

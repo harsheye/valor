@@ -133,13 +133,16 @@ pub(crate) fn menu_action(
 ) -> bool {
     let width = ui.available_width().max(ui.min_rect().width()).clamp(150., 240.);
     let (rect, resp) = ui.allocate_exact_size(vec2(width, 36.), Sense::click());
-    let highlighted = crate::more::netflix(ui.ctx()) && (resp.hovered() || resp.has_focus());
+    let netflix = crate::more::netflix(ui.ctx());
+    let highlighted = netflix && (resp.hovered() || resp.has_focus());
     if let Some(fill) = if highlighted { Some(hover) } else { selected } {
-        ui.painter().rect_filled(rect, 3, fill);
+        ui.painter().rect_filled(rect, if netflix { 9 } else { 3 }, fill);
     }
-    crate::icons::paint_asset(ui.painter(), Rect::from_center_size(rect.left_center() + vec2(21., 0.), vec2(20., 20.)), icon, color);
-    let line = layout_single_line_ellipsis(ui.ctx(), label, FontId::proportional(14.), color, (width-48.).max(1.));
-    if line.elided { resp.clone().on_hover_text(label); }
+    let ink = if netflix && !highlighted && color == Color32::WHITE { crate::more::LIST_ICON } else { color };
+    crate::icons::paint_asset(ui.painter(), Rect::from_center_size(rect.left_center() + vec2(21., 0.), vec2(20., 20.)), icon, ink);
+    let font = if netflix { crate::cnx_theme::font_outfit_semibold(14.) } else { FontId::proportional(14.) };
+    let line = layout_single_line_ellipsis(ui.ctx(), label, font, color, (width-48.).max(1.));
+    if !crate::more::action_help(&resp, label) && line.elided { resp.clone().on_hover_text(label); }
     ui.painter().galley(rect.left_center() + vec2(42., -line.size().y/2.), line, color);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
     resp.on_hover_cursor(CursorIcon::PointingHand).clicked()

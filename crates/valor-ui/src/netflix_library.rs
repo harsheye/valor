@@ -1,3 +1,4 @@
+mod poster_menu;
 use crate::{
     design_tokens::paint_cover_image,
     media_pages::{
@@ -808,9 +809,10 @@ pub(crate) fn render_netflix_movie_card(
         tile_placeholder(ui, visual, pending, state.settings_reduce_motion);
     }
 
+    poster_menu::show(ui, &response, poster_menu::Title::Movie(movie), state, action);
     paint_tile_media_icons(
         ui.painter(),
-        pos2(visual.right() - 8.0, visual.top() + 8.0),
+        pos2(visual.right() - 34.0, visual.top() + 8.0),
         movie.height.unwrap_or(0) >= 2160,
         movie.is_hdr,
         card_is_remote(&movie.primary_file_path),
@@ -1029,9 +1031,10 @@ pub(crate) fn render_netflix_series_card(
         );
     }
 
+    poster_menu::show(ui, &response, poster_menu::Title::Series(item), state, action);
     paint_tile_media_icons(
         ui.painter(),
-        pos2(visual.right() - 8.0, visual.top() + 8.0),
+        pos2(visual.right() - 34.0, visual.top() + 8.0),
         item.episodes.iter().any(|e| e.height.unwrap_or(0) >= 2160),
         item.episodes.iter().any(|e| e.is_hdr),
         card_is_remote(&item.primary_file_path),
@@ -1130,9 +1133,17 @@ fn circle_action_button(
     tint: Color32,
 ) -> bool {
     let (r, resp) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::click());
-    let resp = resp
-        .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text(tooltip);
+    let resp = crate::more::action_tip(resp.on_hover_cursor(CursorIcon::PointingHand), tooltip);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tooltip));
+    if crate::more::netflix(ui.ctx()) {
+        let hot = ui.ctx().animate_bool_with_time(id.with("hover"), resp.hovered(), 0.14);
+        if active || hot > 0. {
+            ui.painter().circle_filled(r.center(), 17. + hot, if active { CRIMSON_FILL }
+                else { Color32::from_white_alpha((33. * hot) as u8) });
+        }
+        crate::icons::paint_asset(ui.painter(), r.shrink(10. - hot), icon, tint);
+        return resp.clicked();
+    }
     let bg = if active {
         CRIMSON_FILL
     } else if resp.hovered() {

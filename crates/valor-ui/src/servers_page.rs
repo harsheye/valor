@@ -60,6 +60,26 @@ fn paint_copy_icon_btn(ui: &mut Ui, id: egui::Id, tip: &str, tokens: &ShellToken
 }
 
 
+fn network_actions(ui: &mut Ui, tokens: &ShellTokens, id: egui::Id, key: &str, items: &[&str]) -> Option<String> {
+    if !crate::more::netflix(ui.ctx()) {
+        let (rect, clicked) = dots_menu_button(ui, tokens);
+        if clicked { net_row_menu_toggle(ui, id, key, rect); }
+        return net_row_menu_popover(ui, tokens, id, key, rect, items, None);
+    }
+    let (_, rect) = ui.allocate_space(vec2(NET_BTN_H, NET_BTN_H));
+    let button = ui.interact(rect, id.with(key), Sense::click());
+    let mut selected = None;
+    crate::more::actions(ui, &button, 210., items.len() as f32 * 38., |menu| {
+        for &label in items {
+            if crate::more::row(menu, crate::more::icon(label), label) {
+                selected = Some(label.to_owned());
+                menu.close();
+            }
+        }
+    });
+    selected
+}
+
 fn dots_menu_button(ui: &mut Ui, tokens: &ShellTokens) -> (Rect, bool) {
     let (rect, resp) = ui.allocate_exact_size(vec2(NET_BTN_H, NET_BTN_H), Sense::click());
     if resp.hovered() {

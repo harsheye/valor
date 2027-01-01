@@ -497,6 +497,7 @@ pub(crate) fn attach_file_menu(
 }
 
 struct CardHeading<'a> {
+    ui: &'a Ui,
     title: &'a str,
     metadata: &'a str,
     favourite: bool,
@@ -520,8 +521,9 @@ fn media_menu(
     } else {
         egui::Popup::context_menu(resp)
     };
-    popup.width(220.).frame(frame).show(|ui| {
-        crate::more::begin(ui,220.,510.);
+    let attached = heading.as_ref().map(|h| h.ui).filter(|ui| crate::more::netflix(ui.ctx()));
+    let content = |ui: &mut Ui| {
+        if attached.is_none() { crate::more::begin(ui,220.,510.); }
         ui.spacing_mut().item_spacing.y = 2.;
         let local = !card_is_remote(file_path);
         let manage = local && this_pc && std::path::Path::new(file_path).is_absolute();
@@ -633,14 +635,19 @@ fn media_menu(
                 ui.close();
             }
         };
-        if max_height < 530. {
+        if attached.is_none() && max_height < 530. {
             egui::ScrollArea::vertical()
                 .max_height(max_height)
                 .show(ui, rows);
         } else {
             rows(ui);
         }
-    });
+    };
+    if let Some(ui) = attached {
+        crate::more::actions(ui, resp, 220., 510., content);
+    } else {
+        popup.width(220.).frame(frame).show(content);
+    }
 }
 
 #[test]
@@ -683,7 +690,7 @@ fn dots_menu_fits_and_requests_trash_confirmation() {
                     &mut None,
                     &mut action,
                     true,
-                    Some(CardHeading {
+                    Some(CardHeading { ui,
                         title: "Example",
                         metadata: "MP4",
                         favourite: false,
@@ -1004,8 +1011,8 @@ pub(crate) fn render_unified_media_card(
             dots_rect,
             ui.scope_id().with((scope_salt, "dots", card.id)),
             Sense::click(),
-        )
-        .on_hover_text("More options");
+        );
+    crate::more::action_help(&d_resp, "More options");
     d_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "More options"));
     let active = d_resp.hovered() || d_resp.has_focus() || egui::Popup::menu(&d_resp).is_open();
     if active {
@@ -1014,8 +1021,10 @@ pub(crate) fn render_unified_media_card(
     if d_resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    crate::icons::paint_asset(ui.painter(), Rect::from_center_size(dots_rect.center(), Vec2::splat(18.)),
-        "more-horizontal", if active { tokens.text_primary } else { tokens.text_secondary });
+    if !crate::more::netflix(ui.ctx()) {
+        crate::icons::paint_asset(ui.painter(), Rect::from_center_size(dots_rect.center(), Vec2::splat(18.)),
+            "more-horizontal", if active { tokens.text_primary } else { tokens.text_secondary });
+    }
 
     let title_max_w = (card_rect.width() - if compact { 28. } else { 56. }).max(1.);
     let disp_title = crate::ui_helpers::truncate_text_exact(
@@ -1033,7 +1042,7 @@ pub(crate) fn render_unified_media_card(
     );
 
     media_menu(&d_resp, card.file_path, card.fingerprint, &mut state.selected_media_info,
-        action, scope_salt == "this_pc", Some(CardHeading {
+        action, scope_salt == "this_pc", Some(CardHeading { ui,
             title: card.title, metadata: &metadata, favourite: is_fav,
         }));
 
@@ -2017,8 +2026,8 @@ fn render_series_grid(
                                     dots_rect,
                                     ui.scope_id().with(("series_dots", &item.series_key)),
                                     Sense::click(),
-                                )
-                                .on_hover_text("More options");
+                                );
+                            crate::more::action_help(&d_resp, "More options");
                             if d_resp.hovered() {
                                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                             }
@@ -2238,7 +2247,7 @@ pub fn render_library(
                 }
                 let info = state.tmdb_library_details.get(&movie.fingerprint);
                 let cinematic = state.settings.skin_id == "vlc";
-                let tex = crate::showcase::art(ui,state,textures,&movie.fingerprint,None,!cinematic);
+                let tex = crate::showcase::hero_art(ui,state,textures,&movie.fingerprint,None,!cinematic);
                 if cinematic {
                     if let Some(tex) = &tex {
                         crate::netflix_library::paint_full_bleed_hero_bg(ui,tex,ui.cursor().top());
@@ -2306,7 +2315,7 @@ pub fn render_library(
                                     let (r,resp)=ui.allocate_exact_size(Vec2::splat(36.),Sense::click());
                                     ui.painter().rect_filled(r,5,if resp.hovered(){tk.bg_a1}else{tk.bg_a4});
                                     crate::skins::vlc::icons::draw_svg_icon(ui.painter(),r.center(),20.,if icon=="favorite-active"{tk.accent_main}else{tk.fg_2},icon);
-                                    if resp.on_hover_text(tip).clicked() {
+                                    if crate::more::action_tip(resp, tip).clicked() {
                                         action=match icon {
                                             "playlist"=>ShellAction::OpenAddToPlaylistModal(movie.file_path.clone()),
                                             "queue"=>ShellAction::EnqueueMedia(vec![movie.file_path.clone().into()]),
@@ -3009,7 +3018,7 @@ fn detail_back(ui: &mut Ui, text: &str) -> bool {
 pub(crate) fn vlc_detail_action(ui: &mut Ui, icon: &str, label: &str, active: bool) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(Vec2::splat(40.), Sense::click());
     paint_detail_action(ui, r, icon, active, resp.hovered());
-    resp.on_hover_text(label).on_hover_cursor(egui::CursorIcon::PointingHand)
+    crate::more::action_tip(resp, label).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn paint_detail_action(ui: &Ui, r: Rect, icon: &str, active: bool, hovered: bool) {
@@ -3020,22 +3029,31 @@ fn paint_detail_action(ui: &Ui, r: Rect, icon: &str, active: bool, hovered: bool
     crate::skins::vlc::icons::draw_svg_icon(ui.painter(), r.center(), 20., color, icon);
 }
 
-pub(crate) fn detail_popup(ui: &mut Ui) -> egui::Popup<'_> {
+pub(crate) fn detail_popup(ui: &mut Ui, width: f32, height: f32, rows: impl FnOnce(&mut Ui)) {
     let (r, resp) = ui.allocate_exact_size(Vec2::splat(40.), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "More options"));
+    crate::more::action_help(&resp, "More options");
     let popup = egui::Popup::menu(&resp).gap(7.);
+    if crate::more::netflix(ui.ctx()) {
+        if popup.is_open() || resp.hovered() {
+            ui.painter().circle_filled(r.center(), 18., crate::more::HOVER);
+        }
+        crate::more::actions(ui, &resp, width, height, rows);
+        return;
+    }
     let active = popup.is_open() || resp.hovered() || resp.has_focus();
     if let Some(tk) = crate::playback_dialog::vlc_theme(ui.ctx()) {
         paint_detail_action(ui, r, "more", false, active);
-        return popup.width(224.).frame(egui::Frame::new().fill(tk.bg_a4).corner_radius(6).inner_margin(6));
+        popup.width(224.).frame(egui::Frame::new().fill(tk.bg_a4).corner_radius(6).inner_margin(6)).show(rows);
+        return;
     }
     let fill = if active { Color32::from_rgb(63,63,68) } else { Color32::from_black_alpha(125) };
     ui.painter().circle_filled(r.center(), 19.5, fill);
     ui.painter().circle_stroke(r.center(), 19.5,
         Stroke::new(1., Color32::from_white_alpha(if active { 115 } else { 65 })));
     crate::icons::paint_asset(ui.painter(), r.shrink(9.), "more-horizontal", Color32::WHITE);
-    popup.width(224.).frame(crate::more::menu_frame(ui.ctx()))
+    popup.width(224.).frame(crate::more::menu_frame(ui.ctx())).show(rows);
 }
 
 pub(crate) fn detail_menu(
@@ -3045,7 +3063,7 @@ pub(crate) fn detail_menu(
     selected_info: &mut Option<String>,
     action: &mut ShellAction,
 ) {
-    detail_popup(ui).show(|ui| {
+    detail_popup(ui, 224., 166., |ui| {
         crate::more::begin(ui,224.,if movie.is_some(){166.}else{36.});
         let row=crate::more::row;
         if let Some((item, watched)) = movie {
@@ -3178,12 +3196,12 @@ fn render_series_detail_page(
                     .map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
                 if netflix {
                     let poster = poster_path.as_ref().and_then(|path|
-                        textures.get_or_request(ui.ctx(), &poster_cache_key, Some(path)).cloned());
+                        textures.hero(ui.ctx(), path).cloned());
                     let backdrop = tmdb_info
                         .as_ref()
                         .and_then(|i| i.backdrop_path.as_ref())
                         .filter(|p| p.is_file())
-                        .and_then(|p| textures.get_or_request(ui.ctx(), &p.to_string_lossy(), Some(p)).cloned())
+                        .and_then(|p| textures.hero(ui.ctx(), p).cloned())
                         .or_else(|| poster.clone());
                     let win_h = ui
                         .ctx()

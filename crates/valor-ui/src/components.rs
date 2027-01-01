@@ -677,80 +677,90 @@ impl FolderCard {
             out = FolderCardOutcome::QueueAll(data.child_video_paths.clone());
         }
 
-        let mut more_ui = ui.new_child(egui::UiBuilder::new().max_rect(more_r));
-        let more_resp = ActionButton::secondary(card_id.with("more"), Some(ButtonIcon::More), "")
-            .min_width(more_w)
-            .show(&mut more_ui);
-
+        let netflix = crate::more::netflix(ui.ctx());
         let menu_key = Id::unique("valor_folder_more_menu");
-        let open_path: Option<PathBuf> = ui.ctx().data(|d| d.get_temp(menu_key)).flatten();
-        if more_resp.clicked() {
-            let next = if open_path.as_ref() == Some(data.path) {
-                None
-            } else {
-                Some(data.path.clone())
-            };
-            ui.ctx().data_mut(|d| d.insert_temp(menu_key, next));
-        }
-
-        if open_path.as_ref() == Some(data.path) {
-            let pop_w = 238.0;
-            let screen = ui.ctx().content_rect();
-            let pos = Pos2::new(
-                (more_r.right() - pop_w).clamp(screen.left() + 8.0, (screen.right() - pop_w - 8.0).max(8.0)),
-                (more_r.bottom() + 6.0).min((screen.bottom() - 210.0).max(8.0)),
-            );
-            let pop_area = egui::Area::new(card_id.with("more_pop"))
-                .order(egui::Order::Foreground)
-                .fixed_pos(pos)
-                .show(ui.ctx(), |ui| {
-                    crate::more::menu_frame(ui.ctx()).show(ui, |ui| {
-                            crate::more::begin(ui,224.,190.);
-                            for (idx, (lbl, _col)) in [
-                                (if cfg!(target_os="macos"){"Show in Finder"}else{"Open in Explorer"}, colors::TEXT),
-                                ("Add to playlist", colors::TEXT),
-                                ("Share to Network…", colors::TEXT),
-                                ("Rescan", colors::TEXT),
-                                ("Remove from library", colors::DANGER),
-                            ]
-                            .into_iter()
-                            .enumerate()
-                            {
-                                if crate::more::row(ui,crate::more::icon(lbl),lbl) {
-                                    match idx {
-                                        0 => *action = ShellAction::OpenInExplorer(data.path.clone()),
-                                        1 => {
-                                            *action = ShellAction::OpenAddFolderToPlaylistModal(
-                                                data.path.clone(),
-                                            )
-                                        }
-                                        2 => {
-                                            *action = ShellAction::QuickSharePath {
-                                                scope_kind: "folder".to_string(),
-                                                target_path: data.path.to_string_lossy().to_string(),
-                                            }
-                                        }
-                                        3 => *action = ShellAction::RescanFolder(data.path.clone()),
-                                        _ => {
-                                            *action = if data.is_root {
-                                                ShellAction::RemoveFolder(data.path.clone())
-                                            } else {
-                                                ShellAction::ExcludeSubfolder(data.path.clone())
-                                            }
-                                        }
-                                    }
-                                    ui.ctx().data_mut(|d| d.insert_temp::<Option<PathBuf>>(menu_key, None));
-                                }
-                            }
-                        });
-                });
-            if ui.input(|i| i.pointer.any_click())
-                && !pop_area.response.contains_pointer()
-                && !more_resp.clicked()
+        let mut rows = |ui: &mut Ui| {
+            for (idx, (lbl, _col)) in [
+                (if cfg!(target_os="macos"){"Show in Finder"}else{"Open in Explorer"}, colors::TEXT),
+                ("Add to playlist", colors::TEXT),
+                ("Share to Network…", colors::TEXT),
+                ("Rescan", colors::TEXT),
+                ("Remove from library", colors::DANGER),
+            ]
+            .into_iter()
+            .enumerate()
             {
-                ui.ctx()
-                    .data_mut(|d| d.insert_temp::<Option<PathBuf>>(menu_key, None));
+                if crate::more::row(ui,crate::more::icon(lbl),lbl) {
+                    match idx {
+                        0 => *action = ShellAction::OpenInExplorer(data.path.clone()),
+                        1 => {
+                            *action = ShellAction::OpenAddFolderToPlaylistModal(
+                                data.path.clone(),
+                            )
+                        }
+                        2 => {
+                            *action = ShellAction::QuickSharePath {
+                                scope_kind: "folder".to_string(),
+                                target_path: data.path.to_string_lossy().to_string(),
+                            }
+                        }
+                        3 => *action = ShellAction::RescanFolder(data.path.clone()),
+                        _ => {
+                            *action = if data.is_root {
+                                ShellAction::RemoveFolder(data.path.clone())
+                            } else {
+                                ShellAction::ExcludeSubfolder(data.path.clone())
+                            }
+                        }
+                    }
+                    if netflix { ui.close(); } else { ui.ctx().data_mut(|d| d.insert_temp::<Option<PathBuf>>(menu_key, None)); }
+                }
             }
+        };
+        if netflix {
+            let more = ui.interact(more_r, card_id.with("more"), Sense::click());
+            crate::more::actions(ui, &more, 224., 190., rows);
+        } else {
+            let mut more_ui = ui.new_child(egui::UiBuilder::new().max_rect(more_r));
+            let more_resp = ActionButton::secondary(card_id.with("more"), Some(ButtonIcon::More), "")
+                .min_width(more_w)
+                .show(&mut more_ui);
+
+            let open_path: Option<PathBuf> = ui.ctx().data(|d| d.get_temp(menu_key)).flatten();
+            if more_resp.clicked() {
+                let next = if open_path.as_ref() == Some(data.path) {
+                    None
+                } else {
+                    Some(data.path.clone())
+                };
+                ui.ctx().data_mut(|d| d.insert_temp(menu_key, next));
+            }
+
+            if open_path.as_ref() == Some(data.path) {
+                let pop_w = 238.0;
+                let screen = ui.ctx().content_rect();
+                let pos = Pos2::new(
+                    (more_r.right() - pop_w).clamp(screen.left() + 8.0, (screen.right() - pop_w - 8.0).max(8.0)),
+                    (more_r.bottom() + 6.0).min((screen.bottom() - 210.0).max(8.0)),
+                );
+                let pop_area = egui::Area::new(card_id.with("more_pop"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(pos)
+                    .show(ui.ctx(), |ui| {
+                        crate::more::menu_frame(ui.ctx()).show(ui, |ui| {
+                                crate::more::begin(ui,224.,190.);
+                                rows(ui);
+                            });
+                    });
+                if ui.input(|i| i.pointer.any_click())
+                    && !pop_area.response.contains_pointer()
+                    && !more_resp.clicked()
+                {
+                    ui.ctx()
+                        .data_mut(|d| d.insert_temp::<Option<PathBuf>>(menu_key, None));
+                }
+            }
+
         }
 
         let enter_triggered = focused && ui.input(|i| i.key_pressed(Key::Enter));

@@ -41,17 +41,13 @@ fn r(v: f32) -> CornerRadius {
     CornerRadius::same(v.round() as u8)
 }
 
-pub(super) fn f(size: f32, _semi: bool) -> egui::FontId {
-    egui::FontId::proportional(size)
+pub(super) fn f(size: f32, semi: bool) -> egui::FontId {
+    if semi { crate::cnx_theme::font_outfit_semibold(size) } else { egui::FontId::proportional(size) }
 }
 
 fn text_w(ui: &Ui, t: &str, font: &egui::FontId) -> f32 {
     ui.ctx()
         .fonts_mut(|fu| fu.layout_no_wrap(t.to_string(), font.clone(), TEXT).size().x)
-}
-
-pub(super) fn history_menu<'a>(button: &'a egui::Response) -> egui::Popup<'a> {
-    egui::Popup::menu(button).gap(7.).frame(crate::more::menu_frame(&button.ctx))
 }
 
 pub(super) fn menu_item(ui: &mut Ui, icon: &'static str, label: &str, selected: bool) -> bool {
@@ -244,14 +240,8 @@ pub fn render_history_page(
         let mp = ui.painter();
         mp.rect_filled(menu_rect, crate::more::CONTROL_RADIUS, if mresp.hovered() { HOVER } else { CONTROL });
         mp.rect_stroke(menu_rect, crate::more::CONTROL_RADIUS, Stroke::new(1.0, BORDER), StrokeKind::Inside);
-        crate::icons::paint_asset(mp, Rect::from_center_size(menu_rect.center(), vec2(20., 20.)), "dots-three-vertical", TEXT);
-        if mresp.hovered() {
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        }
-        let _ = mresp.clone().on_hover_text("More actions");
         let mut menu_action = ShellAction::None;
-        history_menu(&mresp).show(|menu| {
-            crate::more::begin(menu,224.,114.);
+        crate::more::actions(ui, &mresp, 200., 112., |menu| {
             if menu_item(menu, "folder-open", "Export history…", false) {
                 state.history_ui.export_menu_open = true;
                 menu.close();
