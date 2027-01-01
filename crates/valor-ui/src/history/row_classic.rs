@@ -239,13 +239,17 @@ pub fn render_history_row(
         trailing_w += gap8 + g.size().x;
         g
     });
+    let oled = state.settings.skin_id.eq_ignore_ascii_case("oled-black");
+    let title_color = if oled { egui::Color32::WHITE } else { pal.accent_light };
+    let rating_color = if oled { egui::Color32::from_rgb(255, 211, 90) } else { pal.accent_light };
+    let link_color = if oled { egui::Color32::from_rgb(98, 194, 255) } else { pal.accent };
     let rating_str = item.rating.map(|r| format!("★ {r:.1}"));
     let rating_galley = rating_str.as_deref().map(|rs| {
         let g = layout_single_line_ellipsis(
             ui.ctx(),
             rs,
             font_outfit_medium(11.5 * scale),
-            pal.accent_light,
+            rating_color,
             80.0 * scale,
         );
         trailing_w += gap8 + g.size().x;
@@ -257,7 +261,7 @@ pub fn render_history_row(
         ui.ctx(),
         &item.title,
         font_outfit_semibold(14.5 * scale),
-        pal.accent_light,
+        title_color,
         title_max_w,
     );
     let mut lx = inner.min.x;
@@ -265,7 +269,7 @@ pub fn render_history_row(
     ui.painter().galley(
         pos2(lx, line1_cy - g_title.size().y * 0.5),
         g_title.clone(),
-        pal.accent_light,
+        title_color,
     );
     lx += g_title.size().x;
 
@@ -309,7 +313,7 @@ pub fn render_history_row(
             pos2(lx, line1_cy - g_rat.size().y * 0.5),
             g_rat.size(),
         );
-        ui.painter().galley(rat_rect.min, g_rat, pal.accent_light);
+        ui.painter().galley(rat_rect.min, g_rat, rating_color);
         let _ = ui.allocate_rect(rat_rect, Sense::hover()).on_hover_text("Rating");
     }
 
@@ -350,7 +354,7 @@ pub fn render_history_row(
         chips.insert(1, (format!("{} {unit}", t.skips_used), pal.text_2));
     }
     if let Some(extra) = info_text {
-        chips.push((extra, pal.text_3));
+        chips.push((extra, if oled { egui::Color32::from_rgb(104, 220, 177) } else { pal.text_3 }));
     }
 
     for (label, text_col) in chips {
@@ -386,7 +390,7 @@ pub fn render_history_row(
 
     if item.parent_folder_str.is_empty() {
         if let Some(url) = super::source_links(ui, state, item, Rect::from_min_size(pos2(inner.left(), y),
-            vec2(inner.width(), 20. * scale)), pal.accent) {
+            vec2(inner.width(), 20. * scale)), link_color) {
             outcome = RowOutcome::OpenSource(url);
         }
     } else {

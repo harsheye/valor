@@ -248,7 +248,7 @@ pub fn render_pip_rating_control(
 
     let anchor = pos2(pip_rect.right() - 28.0 * s, pip_rect.bottom() - 28.0 * s);
 
-    let t = ctx.animate_bool_responsive(open_id, is_open);
+    let t = ctx.animate_bool_with_time(open_id, is_open, 0.30);
     let eased = 1.0 - (1.0 - t).powi(3);
     let cur_w = egui::lerp(btn_d..=full_w, eased);
     let cur_h = egui::lerp(btn_d..=pill_h, eased);
@@ -312,7 +312,15 @@ pub fn render_pip_rating_control(
                         Color32::from_white_alpha((32.0 * a).round() as u8),
                     );
                 }
-                draw_reaction_icon(p, anchor, 18.0 * s, icon_color, is_filled, icon_kind);
+                let hover = ctx.animate_bool_with_time(rating_key.with("hover"), resp.hovered(), 0.16);
+                let now = ctx.input(|i| i.time);
+                let pulse = ctx.data(|d| d.get_temp::<f64>(rating_key.with("picked"))).map_or(0.0, |at| {
+                    let t = ((now - at) / 0.65).clamp(0.0, 1.0) as f32;
+                    if t < 1.0 { ctx.request_repaint(); }
+                    (t * std::f32::consts::PI).sin()
+                });
+                draw_reaction_icon(p, anchor - vec2(0.0, s * (hover + 2.0 * pulse)),
+                    (18.0 + 2.0 * hover + 5.0 * pulse) * s, icon_color, is_filled, icon_kind);
                 if resp.clicked() {
                     is_open = true;
                     just_opened = true;
@@ -373,11 +381,17 @@ pub fn render_pip_rating_control(
                     } else {
                         Color32::from_white_alpha((220.0 * item_alpha).round() as u8)
                     };
-                    draw_reaction_icon(p, slot_rect.center(), 18.0 * s, col, is_active, kind);
+                    let hover = ctx.animate_bool_with_time(resp.id.with("hover"), resp.hovered(), 0.16);
+                    let reveal = ((t - idx as f32 * 0.045) / 0.82).clamp(0.0, 1.0);
+                    let lift = (1.0 - reveal) * 6.0 - hover * 3.0;
+                    draw_reaction_icon(p, slot_rect.center() + vec2(0.0, lift * s),
+                        (12.0 + 6.0 * reveal + 4.0 * hover) * s, col, is_active, kind);
 
                     if resp.clicked() && eased > 0.35 {
                         selected = if is_active { None } else { Some(kind) };
                         changed = Some(selected);
+                        let now = ctx.input(|i| i.time);
+                        ctx.data_mut(|d| d.insert_temp(rating_key.with("picked"), now));
                         is_open = false;
                     }
                 }
@@ -395,6 +409,7 @@ pub fn render_pip_rating_control(
     ctx.data_mut(|d| {
         d.insert_temp(open_id, is_open);
     });
+    if just_opened || changed.is_some() { ctx.request_repaint(); }
     (interacted, changed)
 }
 

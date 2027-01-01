@@ -11,6 +11,7 @@ impl Icon {
     pub fn set_theme(ctx:&Context, skin:&str){
         ctx.data_mut(|d| {
             d.insert_temp(egui::Id::unique("valor_icon_theme"), skin.eq_ignore_ascii_case("vlc"));
+            d.insert_temp(egui::Id::unique("oled_menus"), skin.eq_ignore_ascii_case("oled-black"));
             d.insert_temp(egui::Id::unique("netflix_menus"), skin.eq_ignore_ascii_case("netflix"));
         });
     }

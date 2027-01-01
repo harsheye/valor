@@ -1,4 +1,3 @@
-const autoToggle = document.getElementById("autoIntercept");
 const sendButton = document.getElementById("sendLatest");
 const statusEl = document.getElementById("status");
 
@@ -13,18 +12,10 @@ function renderStatus(status, latestHost) {
 function refresh() {
   chrome.runtime.sendMessage({ type: "get_status" }, (res) => {
     if (!res) return;
-    autoToggle.checked = Boolean(res.autoIntercept);
     sendButton.disabled = !res.hasLatest;
     renderStatus(res.status, res.latestHost);
   });
 }
-
-autoToggle.addEventListener("change", () => {
-  chrome.runtime.sendMessage(
-    { type: "set_auto", enabled: autoToggle.checked },
-    () => refresh()
-  );
-});
 
 sendButton.addEventListener("click", () => {
   sendButton.disabled = true;

@@ -1497,6 +1497,7 @@ fn panel_contents(ui: &mut Ui, p_rect: Rect, is_sheet: bool, close: impl FnOnce(
     let inner = outer_r.shrink(S18);
     let mut cui = ui.new_child(UiBuilder::new().max_rect(inner));
     cui.set_max_size(inner.size());
+    crate::ui_helpers::apply_slim_dark_scrollbar_style(cui.style_mut());
 
     if is_sheet {
         cui.horizontal(|ui| {
@@ -1617,6 +1618,7 @@ pub(crate) fn show_viewing_panel(
             cui.add_space(12.0);
 
             let body_h = cui.available_height().max(80.0);
+            cui.set_max_width((p_rect.right() - cui.cursor().left() - 3.).max(1.));
             egui::ScrollArea::vertical().max_height(body_h).auto_shrink([false, false]).show(&mut cui, |ui| {
                 match state.viewing_tab {
                     0 => {
@@ -2902,14 +2904,14 @@ fn handle_cnx_segment_skip(
                     win_rect.min + vec2(32. * scale, 28. * scale),
                     vec2(pip_w, pip_h),
                 );
-                let poster_tex = next_ep
+                let poster_tex = state.credits_backdrop.or_else(|| next_ep
                     .and_then(|ep| state.episode_thumbnails.get(&ep.id).copied())
                     .and_then(|tex_id| {
                         let tm = ui.ctx().tex_manager();
                         let guard = tm.read();
                         let meta = guard.meta(tex_id)?;
                         Some((tex_id, vec2(meta.size[0] as f32, meta.size[1] as f32)))
-                    });
+                    }));
                 let dim = Color32::from_black_alpha(206);
                 let bg = ui.ctx().layer_painter(egui::LayerId::new(
                     Order::Middle,

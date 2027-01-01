@@ -30,7 +30,7 @@
 
 ## Play a GoFile video from your browser
 
-On macOS, open Valor and click **Download** on a GoFile video you can access. The optional [Valor Handoff extension](extensions/valor-handoff/README.md) passes the authorized request to the running player so playback can start before the whole file downloads. Turn off automatic handoff to choose **Send latest download** yourself. GoFile still controls access.
+On macOS, the [Valor Handoff extension](extensions/valor-handoff/README.md) lets you choose **Play in Valor** or **Download in browser** when you click a ZIP or video link on an HTTP or HTTPS site. Open Valor before choosing playback.
 
 ## Make Valor yours
 

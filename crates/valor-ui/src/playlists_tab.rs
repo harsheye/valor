@@ -151,7 +151,7 @@ pub fn render_playlists_view(
         }
     }
 
-    if state.settings.skin_id=="vlc" && state.selected_playlist_id.is_none(){
+    if tokens.skin.id == "vlc" && state.selected_playlist_id.is_none() {
         let names: Vec<_> = playlists.iter().map(|pl| pl.name.as_str()).collect();
         let selection = vlc_playlist_grid(ui, state, &names, |idx, resp| {
             let pl = &playlists[idx];
