@@ -659,37 +659,52 @@ pub fn render_episodes_panel(
             ui.painter().rect_filled(panel_rect, tk.panel_radius, fade_color(tk.panel_bg, anim));
 
             let tabs = Rect::from_min_size(panel_rect.min, Vec2::new(panel_w, tk.px(70.).max(42.)));
-            let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(tabs.shrink2(egui::vec2(12., 0.)))
-                .layout(egui::Layout::left_to_right(Align::Center)));
             let has_episodes = series.has_episodes();
-            if has_episodes { bar.selectable_value(&mut state.queue_tab, false, "Episodes"); }
             let count = controller.snapshot().queue.len();
-            bar.selectable_value(&mut state.queue_tab, true, format!("Queue ({count})"));
+            let queue_title = format!("Queue ({count})");
+            let scale = tk.scale.min(panel_w / 650.).max(0.55);
+            let font = FontId::proportional((20. * scale).max(12.));
+            let strip = tabs.shrink2(egui::vec2(16. * scale, 6. * scale));
+            let mut active = None;
+            let mut x = strip.left();
             let queue = !has_episodes || state.queue_tab;
-            bar.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("×").on_hover_text("Close").clicked() { state.active_panel = None; }
-                let token = controller.snapshot().token;
-                if queue {
-                    if ui.button("+ Add media").clicked() {
-                        controller.action_mut().choose_queue_source = true;
-                        state.active_panel = None;
-                    }
-                    if ui.button("Clear upcoming").clicked() {
-                        controller.raw_command(valor_player::PlayerCommand::ClearQueue { token });
-                    }
-                } else if ui.button("Queue all").on_hover_text("Add available episodes from this season").clicked() {
-                    if let Some(season) = series.seasons.iter().find(|s| s.season_number == active_season_num)
-                        .or_else(|| series.seasons.first()) {
-                        let paths: Vec<_> = season.episodes.iter()
-                            .filter(|e| e.is_available && !e.is_current && !e.id.is_empty()
-                                && !controller.snapshot().queue.iter().any(|q| q.path.to_str() == Some(&e.id)))
-                            .map(|e| std::path::PathBuf::from(&e.id)).collect();
-                        if !paths.is_empty() { controller.raw_command(valor_player::PlayerCommand::Enqueue { token, paths }); }
-                        state.queue_tab = true;
-                    }
+            for (idx, title) in ["Episodes", queue_title.as_str()].into_iter().enumerate() {
+                if idx == 0 && !has_episodes { continue; }
+                let width = ui.painter().layout_no_wrap(title.into(), font.clone(), fg).size().x + 36. * scale;
+                let rect = Rect::from_min_size(egui::pos2(x, strip.top()), Vec2::new(width, strip.height()));
+                let selected = (idx == 1) == queue;
+                let hit = accessible_button(ui, rect, ui.scope_id().with(("cinema-tab", idx)), title, tk);
+                if selected {
+                    active = Some(Rect::from_min_max(rect.left_bottom() - egui::vec2(0., 3.), rect.right_bottom()));
+                } else if hit.hovered() {
+                    ui.painter().rect_filled(rect, 8, hover_bg);
                 }
-            });
+                ui.painter().text(rect.center(), Align2::CENTER_CENTER, title, font.clone(),
+                    if selected || hit.hovered() { fg } else { fg2 });
+                if hit.clicked() && !selected { state.queue_tab = idx == 1; }
+                x = rect.right();
+            }
+            crate::settings_page::paint_tab_indicator(ui, ui.scope_id().with("cinema-tabs"),
+                strip, controller.tokens().divider, queue as usize, active, prefers_reduced);
             if queue {
+                let mut right = strip.right();
+                for (title, add_media) in [("+ Add media", true), ("Clear upcoming", false)] {
+                    let width = ui.painter().layout_no_wrap(title.into(), font.clone(), fg).size().x + 24. * scale;
+                    if right - width < x { break; }
+                    let rect = Rect::from_min_max(egui::pos2(right - width, strip.top()), egui::pos2(right, strip.bottom()));
+                    let hit = accessible_button(ui, rect, ui.scope_id().with(title), title, tk);
+                    if hit.hovered() { ui.painter().rect_filled(rect, 8, hover_bg); }
+                    ui.painter().text(rect.center(), Align2::CENTER_CENTER, title, font.clone(), fg);
+                    if hit.clicked() {
+                        if add_media {
+                            controller.action_mut().choose_queue_source = true;
+                            state.active_panel = None;
+                        } else {
+                            controller.raw_command(valor_player::PlayerCommand::ClearQueue { token: controller.snapshot().token });
+                        }
+                    }
+                    right -= width;
+                }
                 let body = Rect::from_min_max(tabs.left_bottom(), panel_rect.max).shrink(10.);
                 let mut list = ui.new_child(egui::UiBuilder::new().max_rect(body));
                 list.set_clip_rect(body);
@@ -700,18 +715,26 @@ pub fn render_episodes_panel(
                         let current = index == snapshot.queue_index;
                         let (r, hit) = ui.allocate_exact_size(Vec2::new(ui.available_width(), tk.px(96.).max(58.)), Sense::click());
                         if current || hit.hovered() { ui.painter().rect_filled(r, 8, hover_bg); }
-                        let thumb = Rect::from_center_size(r.left_center() + egui::vec2(48., 0.), Vec2::new(80., 45.));
+                        let thumb = Rect::from_center_size(r.left_center() + egui::vec2(76. * scale, 0.), Vec2::new(128., 72.) * scale);
                         let mut x = r.left() + 12.;
                         if let Some((tex, _)) = controller.ui_state().queue_thumbnails.get(&entry.path) {
                             ui.painter().image(*tex, thumb, Rect::from_min_max(Pos2::ZERO, egui::pos2(1.,1.)), Color32::WHITE);
-                            x = thumb.right() + 10.;
+                            x = thumb.right() + 18. * scale;
                         }
                         let label = if current { "NOW PLAYING" } else if index > snapshot.queue_index { "UP NEXT" } else { "PREVIOUS" };
-                        ui.painter().text(egui::pos2(x, r.center().y-10.), Align2::LEFT_CENTER, label, FontId::proportional(11.), if current { tk.accent } else { fg2 });
+                        ui.painter().text(egui::pos2(x, r.center().y - 17. * scale), Align2::LEFT_CENTER, label, FontId::proportional((14. * scale).max(10.)), if current { tk.accent } else { fg2 });
                         let font = FontId::proportional(tk.px(23.).max(14.));
                         let title = crate::ui_helpers::truncate_text_exact(ui.painter(), &entry.title, font.clone(), (r.right()-x-78.).max(1.));
-                        ui.painter().text(egui::pos2(x, r.center().y+10.), Align2::LEFT_CENTER, title, font, fg);
-                        if let Some(cmd) = crate::player_ui::queue_row_controls(ui, r, index, snapshot) {
+                        ui.painter().text(egui::pos2(x, r.center().y + 11. * scale), Align2::LEFT_CENTER, title, font, fg);
+                        if has_episodes && !current {
+                            hit.context_menu(|ui| {
+                                if ui.button("Remove from queue").clicked() {
+                                    command = Some(valor_player::PlayerCommand::RemoveQueueItem { token: snapshot.token, index });
+                                    ui.close();
+                                }
+                            });
+                        }
+                        if let Some(cmd) = crate::player_ui::queue_row_controls(ui, r, index, snapshot, !has_episodes) {
                             command = Some(cmd);
                         } else if hit.clicked() && !current {
                             command = Some(valor_player::PlayerCommand::JumpToQueue { token: snapshot.token, index });
@@ -911,19 +934,6 @@ pub fn render_episodes_panel(
                                 )
                             });
 
-                            let mut row_rect = row_rect;
-                            if !unavailable && !ep.id.is_empty() {
-                                let queued = ep.is_current || controller.snapshot().queue.iter().any(|q| q.path.to_str() == Some(&ep.id));
-                                let add = Rect::from_center_size(row_rect.right_center() - egui::vec2(23., 0.), Vec2::splat(36.));
-                                let hit = ui.interact(add, ui.scope_id().with(("queue-episode", &ep.id)), Sense::click());
-                                ui.painter().text(add.center(), Align2::CENTER_CENTER, if queued { "✓" } else { "+" }, FontId::proportional(22.), fg);
-                                if hit.on_hover_text(if queued { "Already in queue" } else { "Add to queue" }).clicked() && !queued {
-                                    controller.raw_command(valor_player::PlayerCommand::Enqueue {
-                                        token: controller.snapshot().token, paths: vec![ep.id.clone().into()],
-                                    });
-                                }
-                                row_rect.max.x -= 44.;
-                            }
                             if selected && state.scroll_current_ep_into_view {
                                 resp.scroll_to_me(Some(Align::Center));
                                 state.scroll_current_ep_into_view = false;

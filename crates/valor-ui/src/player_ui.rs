@@ -4406,10 +4406,10 @@ mod skip_feedback_tests {
 
 /// Shared queue affordances for the cinema and OLED players.
 pub(crate) fn queue_row_controls(
-    ui: &mut Ui, row: Rect, index: usize, snapshot: &PlayerSnapshot,
+    ui: &mut Ui, row: Rect, index: usize, snapshot: &PlayerSnapshot, inline_remove: bool,
 ) -> Option<PlayerCommand> {
     let token = snapshot.token;
-    let grip = Rect::from_center_size(row.right_center() - egui::vec2(54., 0.), Vec2::splat(32.));
+    let grip = Rect::from_center_size(row.right_center() - egui::vec2(if inline_remove { 54. } else { 22. }, 0.), Vec2::splat(32.));
     let drag = ui.interact(grip, ui.scope_id().with(("drag-queue", index)), Sense::drag())
         .on_hover_cursor(egui::CursorIcon::Grab).on_hover_text("Drag to reorder");
     for y in [-5., 0., 5.] {
@@ -4426,7 +4426,7 @@ pub(crate) fn queue_row_controls(
             return Some(PlayerCommand::MoveQueueItem { token, from: *from, to: index });
         }
     }
-    if index != snapshot.queue_index {
+    if inline_remove && index != snapshot.queue_index {
         let remove = grip.translate(egui::vec2(32., 0.));
         let hit = ui.interact(remove, ui.scope_id().with(("remove-queue", index)), Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand);

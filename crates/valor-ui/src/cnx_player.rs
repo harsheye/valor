@@ -2533,7 +2533,7 @@ fn show_queue_panel(
                     let g2 = layout_single_line(ui.ctx(), &sub, font_outfit_regular(12.0), if is_cur { ACCENT } else { TEXT_SECONDARY }, text_max_w);
                     ui.painter().with_clip_rect(rr).galley(pos2(thumb_r.right() + 12.0, rr.top() + 33.0), g2, TEXT_SECONDARY);
 
-                    if let Some(cmd) = crate::player_ui::queue_row_controls(ui, rr, idx, snapshot) {
+                    if let Some(cmd) = crate::player_ui::queue_row_controls(ui, rr, idx, snapshot, true) {
                         command_sender(cmd);
                     } else if r_resp.clicked() {
                         command_sender(PlayerCommand::JumpToQueue { token: snapshot.token, index: idx });

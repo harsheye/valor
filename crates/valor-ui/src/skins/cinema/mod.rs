@@ -2026,6 +2026,47 @@ mod tests {
     }
 
     #[test]
+    fn series_tabs_omit_redundant_queue_controls() {
+        use crate::series_provider::{EpisodeInfo, SeasonInfo, SeriesData};
+        let ctx = egui::Context::default();
+        let tokens = ShellTokens::from_skin_id("netflix");
+        let mut snap = sample_snapshot("1");
+        snap.queue = ["1", "2"].into_iter().map(|title| valor_player::PlayerQueueEntry {
+            title: title.into(), path: title.into(), duration_secs: None,
+        }).collect();
+        let series = SeriesData {
+            current_season: 1,
+            seasons: vec![SeasonInfo {
+                season_number: 1, title: "Season 1".into(),
+                episodes: (1..=2).map(|n| EpisodeInfo {
+                    id: n.to_string(), number: n, title: format!("Episode {n}"),
+                    is_current: n == 1, is_available: true, ..Default::default()
+                }).collect(),
+            }], ..Default::default()
+        };
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1920., 1080.));
+        let tk = CinemaTokens::for_viewport(screen, tokens.accent);
+        let mut player = PlayerUiState::default();
+        let mut state = CinemaState::default();
+        for frame in 0..4 {
+            state.queue_tab = frame >= 2;
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |_| {
+                let mut send = |_| {};
+                let mut ctrl = PlayerController::new(&snap, &tokens, None, &mut player, None, &mut send);
+                render_episodes_panel(&ctx, screen, &tk, &series, &mut ctrl, &mut state, 1.);
+            });
+            output.textures_delta.clear();
+            if frame % 2 == 0 { continue; }
+            let labels: Vec<_> = output.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text()), _ => None,
+            }).collect();
+            assert!(labels.contains(&"Episodes") && labels.contains(&"Queue (2)"));
+            assert_eq!(labels.contains(&"+ Add media"), state.queue_tab);
+            assert!(!labels.iter().any(|s| matches!(*s, "✓" | "×" | "+" | "Queue all")));
+        }
+    }
+
+    #[test]
     fn collapsed_episodes_hide_details_and_preview_shows_next_synopsis() {
         use crate::series_provider::{EpisodeInfo, SeasonInfo, SeriesData};
         let ctx = egui::Context::default();

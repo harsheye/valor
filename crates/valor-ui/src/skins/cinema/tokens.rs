@@ -156,8 +156,8 @@ impl CinemaTokens {
 
             episodes_w: 950.0 * scale,
             episodes_h: 810.0 * scale,
-            episodes_header_h: 88.0 * scale,
-            episodes_row_h: 72.0 * scale,
+            episodes_header_h: 80.0 * scale,
+            episodes_row_h: 64.0 * scale,
             episodes_expanded_h: 298.0 * scale,
             episodes_thumb_w: 312.0 * scale,
             episodes_thumb_h: 175.0 * scale,

@@ -770,6 +770,30 @@ fn render_header(
     target
 }
 
+pub(crate) fn paint_tab_indicator(
+    ui: &Ui, id: Id, strip: Rect, divider: Color32, active_idx: usize,
+    active_tab_rect: Option<Rect>, reduce_motion: bool,
+) {
+    ui.painter().hline(
+        strip.x_range(),
+        strip.bottom(),
+        Stroke::new(1.0, divider),
+    );
+    if let Some(glide_r) = crate::ui_helpers::arke_glide_rect(
+        ui,
+        id,
+        Some(active_idx),
+        active_tab_rect,
+        reduce_motion,
+    ) {
+        ui.painter().rect_filled(
+            glide_r,
+            CornerRadius::same(1),
+            Color32::from_rgb(232, 32, 45),
+        );
+    }
+}
+
 fn render_tab_strip(
     ui: &mut Ui,
     state: &mut ShellState,
@@ -844,24 +868,9 @@ fn render_tab_strip(
         });
 
         let strip = ui.min_rect();
-        ui.painter().hline(
-            strip.left()..=strip.left() + width,
-            strip.bottom(),
-            Stroke::new(1.0, tokens.divider),
-        );
-        if let Some(glide_r) = crate::ui_helpers::arke_glide_rect(
-            ui,
-            egui::Id::unique("valor_settings_tab_glide"),
-            Some(active_idx),
-            active_tab_rect,
-            state.settings_reduce_motion,
-        ) {
-            ui.painter().rect_filled(
-                glide_r,
-                CornerRadius::same(1),
-                Color32::from_rgb(232, 32, 45),
-            );
-        }
+        paint_tab_indicator(ui, egui::Id::unique("valor_settings_tab_glide"),
+            Rect::from_min_size(strip.min, vec2(width, strip.height())), tokens.divider,
+            active_idx, active_tab_rect, state.settings_reduce_motion);
 
         let ids: Vec<_> = slots.iter().map(|slot| slot.5.id).collect();
         for (idx, cat, font, tab_rect, icon_rect, resp, selected) in slots {
