@@ -94,6 +94,16 @@ pub(crate) fn actions(
 
 fn explanation(label: &str) -> Option<&'static str> {
     Some(match label.trim_end_matches('…') {
+        "Add to My List" => "Save this title to My List.",
+        "Remove from My List" => "Take this title off My List.",
+        "Remove from library" => "Hide this title from the library. Files and watch history are kept.",
+        "Change TMDB" => "Choose a different movie or series for the title, artwork and description.",
+        "History" => "Show viewing history for this title.",
+        "Bookmark" => "Bookmark this title in History.",
+        "Remove bookmark" => "Remove this title’s bookmark.",
+        "Information" => "View details for this title.",
+        "Play" => "Start playback.",
+        "Resume" => "Continue from your last position.",
         "Add Files to Queue" => "Choose files to append to the playback queue.",
         "Clear Queue" => "Remove every queued item and keep the files.",
         "Remove from queue" => "Remove this entry from the current playback queue.",
@@ -316,6 +326,45 @@ mod tests {
         assert!(frame(7.2, 15.));
         assert!(explanation("Add to playlist").is_some());
         assert!(explanation("Toggle Favourite").is_none());
-        assert!(explanation("Fix match…").is_none());
+        assert!(explanation("Change TMDB…").is_some());
     }
+}
+
+/// Anchor the list to the complete strip so its original buttons stay interactive.
+pub(crate) fn strip_menu(
+    ui: &Ui, dots_button: &egui::Response, strip: Rect, background: egui::layers::ShapeIdx,
+    rows: impl FnOnce(&mut Ui),
+) {
+    let mut anchor = dots_button.clone();
+    anchor.rect = strip;
+    anchor.interact_rect = strip;
+    let screen = ui.ctx().content_rect();
+    let below = screen.bottom() - strip.bottom();
+    let above = strip.top() - screen.top();
+    let up = below < 344. && above > below;
+    let popup = egui::Popup::menu(&anchor);
+    let open = popup.is_open();
+    let reveal = ui.ctx().animate_bool_with_time(dots_button.id.with("expand-strip"), open,
+        if crate::motion::reduced(ui.ctx()) { 0. } else { 0.15 });
+    let mut cap = egui::CornerRadius::same(18);
+    let mut base = cap;
+    if up {
+        cap.nw = 0; cap.ne = 0; base.sw = 0; base.se = 0;
+    } else {
+        cap.sw = 0; cap.se = 0; base.nw = 0; base.ne = 0;
+    }
+    ui.painter().set(background, egui::Shape::rect_filled(strip, if open { cap } else { 23.into() }, LIST_BG));
+    dots(ui.painter(), dots_button.rect.center(), reveal);
+    action_help(dots_button, "More options");
+    let width = strip.width() - 16.;
+    popup.align(if up { egui::RectAlign::TOP_END } else { egui::RectAlign::BOTTOM_END })
+        .align_alternatives(&[]).gap(-1.).width(width)
+        .frame(Frame::new().fill(LIST_BG).corner_radius(base).inner_margin(8))
+        .show(|menu| {
+            menu.set_width(width);
+            menu.spacing_mut().item_spacing = vec2(0., 2.);
+            let available = ((if up { above } else { below }) - 24.).max(40.);
+            egui::ScrollArea::vertical().max_height(available.min(40. + 390. * reveal))
+                .auto_shrink([false, true]).show(menu, rows);
+        });
 }

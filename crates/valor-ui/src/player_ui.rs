@@ -818,6 +818,7 @@ pub struct PlayerUiAction {
     pub bookmarks_deleted: Vec<String>,
     pub choose_subtitle: bool,
     pub add_to_queue: bool,
+    pub choose_queue_source: bool,
     pub toggle_auto_next: bool,
     pub skips_delta: u32,
     pub episode_rating_update: Option<(String, Option<String>)>,
@@ -4401,4 +4402,39 @@ mod skip_feedback_tests {
         assert!(!transition.finished(at(250), true));
         assert!(transition.finished(at(1000), true));
     }
+}
+
+/// Shared queue affordances for the cinema and OLED players.
+pub(crate) fn queue_row_controls(
+    ui: &mut Ui, row: Rect, index: usize, snapshot: &PlayerSnapshot,
+) -> Option<PlayerCommand> {
+    let token = snapshot.token;
+    let grip = Rect::from_center_size(row.right_center() - egui::vec2(54., 0.), Vec2::splat(32.));
+    let drag = ui.interact(grip, ui.scope_id().with(("drag-queue", index)), Sense::drag())
+        .on_hover_cursor(egui::CursorIcon::Grab).on_hover_text("Drag to reorder");
+    for y in [-5., 0., 5.] {
+        for x in [-2.5, 2.5] {
+            ui.painter().circle_filled(grip.center() + egui::vec2(x, y), 1.4, Color32::LIGHT_GRAY);
+        }
+    }
+    if drag.dragged() { drag.dnd_set_drag_payload(index); }
+    if let Some(from) = ui.interact(row, ui.scope_id().with(("drop-queue", index)), Sense::hover())
+        .dnd_hover_payload::<usize>().filter(|from| **from != index) {
+        let y = if *from < index { row.bottom() } else { row.top() };
+        ui.painter().hline(row.x_range(), y, Stroke::new(2., Color32::WHITE));
+        if ui.input(|i| i.pointer.any_released()) {
+            return Some(PlayerCommand::MoveQueueItem { token, from: *from, to: index });
+        }
+    }
+    if index != snapshot.queue_index {
+        let remove = grip.translate(egui::vec2(32., 0.));
+        let hit = ui.interact(remove, ui.scope_id().with(("remove-queue", index)), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        ui.painter().text(remove.center(), Align2::CENTER_CENTER, "×", FontId::proportional(22.),
+            if hit.hovered() { Color32::WHITE } else { Color32::LIGHT_GRAY });
+        if crate::more::action_tip(hit, "Remove from queue").clicked() {
+            return Some(PlayerCommand::RemoveQueueItem { token, index });
+        }
+    }
+    None
 }

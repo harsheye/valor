@@ -875,6 +875,11 @@ fn handle_row_outcome(
                 });
             }
         }
+        RowOutcome::Enqueue(path) => *action = ShellAction::EnqueueMedia(vec![path]),
+        RowOutcome::Playlist(path) => *action = ShellAction::OpenAddToPlaylistModal(path.to_string_lossy().into_owned()),
+        RowOutcome::Library(fp, true) => *action = ShellAction::RestoreToLibrary(fp),
+        RowOutcome::Library(fp, false) => *action = ShellAction::RemoveFromLibrary(fp),
+        RowOutcome::ChangeTmdb(fp) => *action = ShellAction::ChangeTmdb(fp),
         RowOutcome::ToggleFavourite(fp) => {
             *action = ShellAction::ToggleFavourite(fp);
         }
@@ -1256,6 +1261,8 @@ mod layout_tests {
                     path: url.into(), start_secs: expected, audio_only: false,
                 });
                 if label == "Resume" {
+                    click(&mut state, "Row menu");
+                    assert_eq!(click(&mut state, "Add to queue"), ShellAction::EnqueueMedia(vec![url.into()]));
                     click(&mut state, "Row menu");
                     assert_eq!(click(&mut state, "Add to favourites"), ShellAction::ToggleFavourite(fp.into()));
                     click(&mut state, "Row menu");

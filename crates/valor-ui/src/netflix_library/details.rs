@@ -31,6 +31,7 @@ pub struct Selection {
     restore_scroll: bool,
     all_seasons: bool,
     show_all_episodes: bool,
+    queue_selection: BTreeSet<String>,
     previous: Option<Box<Selection>>,
 }
 
@@ -47,6 +48,7 @@ impl Selection {
             restore_scroll: false,
             all_seasons: false,
             show_all_episodes: false,
+            queue_selection: BTreeSet::new(),
             previous: None,
         }
     }
@@ -462,7 +464,7 @@ fn show_inner(
                                 "play",
                                 Color32::BLACK,
                             );
-                            if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                            if crate::more::action_tip(resp, label).on_hover_cursor(CursorIcon::PointingHand).clicked() {
                                 action = play(item, sec);
                             }
                         }
@@ -474,7 +476,8 @@ fn show_inner(
                             Color32::BLACK,
                         );
                         let netflix = crate::more::netflix(ui.ctx());
-                        let strip = netflix.then(|| ui.painter().add(egui::Shape::Noop));
+                        let strip_bg = ui.painter().add(egui::Shape::Noop);
+                        let strip = (netflix && preview.is_some()).then_some(strip_bg);
                         let left = ui.cursor().left();
                         if netflix { ui.spacing_mut().item_spacing.x = 3.; }
                         let fav = state.favourites.contains(&item.fingerprint);
@@ -535,7 +538,12 @@ fn show_inner(
                         if let Some(p) = &mut preview {
                             p.menu(ui, &title);
                         } else if netflix {
-                            crate::media_pages::detail_popup(ui, 252., 266., |menu| {
+                            let (_, dots) = ui.allocate_exact_size(vec2(40., 40.), Sense::click());
+                            let dots = dots.on_hover_cursor(CursorIcon::PointingHand);
+                            dots.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "More options"));
+                            let bounds = Rect::from_min_max(pos2(left - 4., button.center().y - 23.),
+                                pos2(dots.rect.right() + 4., button.center().y + 23.));
+                            crate::more::strip_menu(ui, &dots, bounds, strip_bg, |menu| {
                                 let row = crate::more::row;
                                 let watched = series.map_or_else(
                                     || positions.get(&item.fingerprint).is_some_and(|p| p.completed),
@@ -543,6 +551,8 @@ fn show_inner(
                                 );
                                 if row(menu, "queue", "Manage lists…") {
                                     action = ShellAction::OpenAddToPlaylistModal(item.file_path.clone());
+                                } else if playable && row(menu, "queue", "Add to queue") {
+                                    action = ShellAction::EnqueueMedia(vec![item.file_path.clone().into()]);
                                 } else if !crate::media_pages::card_is_remote(&item.file_path)
                                     && row(menu, "cloud", "Share") {
                                     action = ShellAction::QuickSharePath {
@@ -567,8 +577,12 @@ fn show_inner(
                                     action = ShellAction::OpenInExplorer(item.file_path.clone().into());
                                 } else if row(menu, "info", "File info") {
                                     file_info = Some(item.fingerprint.clone());
-                                } else if row(menu, "fix-match", "Fix match…") {
+                                } else if row(menu, "fix-match", "Change TMDB…") {
                                     action = ShellAction::ChangeTmdb(item.fingerprint.clone());
+                                    close = true;
+                                } else if row(menu, "trash", "Remove from library") {
+                                    action = ShellAction::RemoveFromLibrary(item.fingerprint.clone());
+                                    close = true;
                                 } else {
                                     return;
                                 }
@@ -913,7 +927,7 @@ fn show_inner(
                     crate::icons::paint_asset(ui.painter(), r.shrink(9.), "back", Color32::WHITE);
                     back = b.on_hover_text("Back").clicked();
                 }
-                close = close_button(ui, origin, modal_rect);
+                close |= close_button(ui, origin, modal_rect);
             }
         });
 
@@ -1113,6 +1127,18 @@ fn episodes(
             .max(upcoming.filter(|n| n.season == sn).map_or(0, |n| n.episode))
     };
 
+    let can_queue = |episode: &MediaItem| !episode.is_missing && !episode.file_path.is_empty();
+    if !sel.queue_selection.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            if ui.button(format!("Add selected to queue ({})", sel.queue_selection.len())).clicked() {
+                *action = ShellAction::EnqueueMedia(s.episodes.iter()
+                    .filter(|ep| can_queue(ep) && sel.queue_selection.contains(&ep.fingerprint))
+                    .map(|ep| ep.file_path.clone().into()).collect());
+                sel.queue_selection.clear();
+            }
+            if ui.button("Clear selection").clicked() { sel.queue_selection.clear(); }
+        });
+    }
     ui.horizontal(|ui| {
         ui.label(
             RichText::new("Episodes")
@@ -1158,6 +1184,20 @@ fn episodes(
         let next = upcoming.filter(|e| e.season == sn && e.episode == n);
         let detail = info.and_then(|i| i.episode_details.get(&(sn, n)));
         let r = Rect::from_min_size(list.min + vec2(0., ROW * idx as f32), vec2(width, ROW));
+        let mut r = r;
+        if let Some(e) = ep.filter(|e| can_queue(e)) {
+            let rect = Rect::from_center_size(r.right_center() - vec2(19., 0.), Vec2::splat(34.));
+            let selected = sel.queue_selection.contains(&e.fingerprint);
+            let toggle = ui.interact(rect, ui.scope_id().with(("queue-select", sn, n)), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            if toggle.hovered() { ui.painter().circle_filled(rect.center(), 16., crate::more::HOVER); }
+            crate::icons::paint_asset(ui.painter(), rect.shrink(7.), if selected { "check" } else { "plus" }, Color32::WHITE);
+            if toggle.on_hover_text(if selected { "Deselect episode" } else { "Select for queue" }).clicked() {
+                if selected { sel.queue_selection.remove(&e.fingerprint); }
+                else { sel.queue_selection.insert(e.fingerprint.clone()); }
+            }
+            r.max.x -= 38.;
+        }
         let resp = ui.interact(
             r,
             ui.scope_id().with((&s.series_key, sn, n)),

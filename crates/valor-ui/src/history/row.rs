@@ -218,7 +218,7 @@ fn icon_button(
     } else {
         crate::icons::paint_asset(p, glyph, icon, tint);
     }
-    resp.on_hover_text(label).on_hover_cursor(if pending {
+    crate::more::action_tip(resp, label).on_hover_cursor(if pending {
         egui::CursorIcon::Wait
     } else {
         egui::CursorIcon::PointingHand
@@ -350,7 +350,7 @@ fn resume_button(ui: &mut Ui, rect: Rect, label: &str, s: f32) -> egui::Response
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    resp
+    crate::more::action_tip(resp, label)
 }
 
 fn paint_progress(_ui: &mut Ui, painter: &egui::Painter, bar_rect: Rect, progress: f32, s: f32) {
@@ -375,7 +375,11 @@ pub enum RowOutcome {
     RemoveSession { session_id: String, title: String },
     OpenSource(String),
     OpenFolder { file_path: PathBuf, folder_str: String },
+    Enqueue(PathBuf),
+    Playlist(PathBuf),
     ToggleFavourite(String),
+    Library(String, bool),
+    ChangeTmdb(String),
     OpenDetails(String),
     ToggleBookmark(String),
     MarkTrakt(crate::history::trakt::TraktMarkPayload),
@@ -426,7 +430,7 @@ pub fn render_history_row(
     let right = row_rect.right() - 12. * s;
     let cy = row_rect.top() + ROW_H * s * 0.5;
     let ay = if stacked { row_rect.bottom() - 29. * s } else { cy };
-    let actions_x = right - 114. * s;
+    let actions_x = right - 154. * s;
     let button = |index: f32| Rect::from_min_size(pos2(actions_x + index * 40. * s, ay - 17. * s), vec2(34., 34.) * s);
     let play_w = if row_rect.width() < 250. * s { 82. } else { 100. };
     let play_rect = Rect::from_min_size(
@@ -563,6 +567,7 @@ pub fn render_history_row(
         || item.fingerprint.starts_with("torrent-");
     let now_unix = chrono::Utc::now().timestamp();
     let resume_target = item.resolve_resume_target(&state.live_temp_links, &state.saved_torrent_links, now_unix);
+    let strip_bg = ui.painter().add(egui::Shape::Noop);
     match &resume_target {
         Err(reason) => {
             crate::design_tokens::paint_dashed_border(&painter, play_rect.shrink(2.), 4., 3., Stroke::new(1., Color32::from_white_alpha(64)));
@@ -621,13 +626,25 @@ pub fn render_history_row(
             });
         }
     }
-    egui::Popup::context_menu(&row).width(224.).frame(crate::more::menu_frame(ui.ctx())).show(|menu| {
+    let dots = ui.interact(button(3.), row.id.with("actions"), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    dots.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "More options"));
+    if row.secondary_clicked() {
+        egui::Popup::open_id(ui.ctx(), egui::Popup::default_response_id(&dots));
+    }
+    let strip = play_rect.union(dots.rect).expand(5. * s);
+    crate::more::strip_menu(ui, &dots, strip, strip_bg, |menu| {
         use super::netflix::menu_item;
-        let rows = 1 + usize::from(resume_target.is_ok())
-            + usize::from(!item.fingerprint.is_empty())
-            + usize::from(!network && !item.file_path.as_os_str().is_empty());
-        crate::more::begin(menu, 224., 38. * rows as f32 + 10.);
+
         if let Ok(ref target_path) = resume_target {
+            if menu_item(menu, "folder-plus", "Manage lists…", false) {
+                outcome = RowOutcome::Playlist(target_path.clone());
+                menu.close();
+            }
+            if menu_item(menu, "queue", "Add to queue", false) {
+                outcome = RowOutcome::Enqueue(target_path.clone());
+                menu.close();
+            }
             if menu_item(menu, "play", play_label(item), false) {
                 outcome = RowOutcome::Resume {
                     path: target_path.clone(),
@@ -650,6 +667,19 @@ pub fn render_history_row(
         {
             outcome = RowOutcome::ToggleFavourite(item.fingerprint.clone());
             menu.close();
+        }
+        if !fp.is_empty() {
+            if menu_item(menu, "fix-match", "Change TMDB…", false) {
+                outcome = RowOutcome::ChangeTmdb(fp.clone());
+                menu.close();
+            }
+            let restore = state.removed_from_library.contains(fp);
+            let (icon, label) = if restore { ("plus", "Restore to library") }
+                else { ("trash", "Remove from library") };
+            if menu_item(menu, icon, label, false) {
+                outcome = RowOutcome::Library(fp.clone(), restore);
+                menu.close();
+            }
         }
         if !network
             && !item.file_path.as_os_str().is_empty()

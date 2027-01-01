@@ -65,6 +65,8 @@ pub enum ShellAction {
     SelectFolder(PathBuf),
     RescanFolder(PathBuf),
     LocateFolder(PathBuf),
+    RemoveFromLibrary(String),
+    RestoreToLibrary(String),
     RemoveFolder(PathBuf),
     ExcludeSubfolder(PathBuf),
     IncludeSubfolder(PathBuf),

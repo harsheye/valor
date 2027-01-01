@@ -59,6 +59,7 @@ impl ValorShellApp {
             if !valor_core::network_history::is_network(fp) {
                 continue;
             }
+            let saved = self.state.history_metadata.get(fp);
             let Some(p) = self.positions.get(fp) else {
                 continue;
             };
@@ -81,15 +82,24 @@ impl ValorShellApp {
                             .is_none_or(|e| e > now_unix)
                     })
             };
-            let Some(file_path) = live_url else {
+            if let Some(saved) = saved.filter(|_| live_url.is_none()) {
+                let mut tile = saved.clone();
+                tile.file_path.clear();
+                tile.is_missing = true;
+                tile.duration = p.duration_secs;
+                tile.updated_at = p.updated_at;
+                tile.peer_metadata = None;
+                built.push((fp.clone(), tile));
                 continue;
-            };
+            }
+            let Some(file_path) = live_url else { continue };
             let raw_title = self
                 .remote_name_cache
                 .get(file_path)
                 .and_then(|v| v.as_deref())
                 .or_else(|| self.remote_name_cache.get(fp).and_then(|v| v.as_deref()))
                 .and_then(|n| title(file_path, Some(n)))
+                .or_else(|| saved.and_then(|item| title(fp, Some(&item.title))))
                 .or_else(|| title(file_path, None))
                 .or_else(|| title(fp, Some(&session.item_title)));
             let raw_parsed = raw_title.as_deref().map(parse);

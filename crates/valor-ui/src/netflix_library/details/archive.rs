@@ -15,6 +15,7 @@ pub enum ArchiveAction {
     AddPart,
     ChangeMatch(String),
     Play(usize, f64),
+    Queue(Vec<usize>),
     Library(ShellAction),
 }
 
@@ -170,6 +171,12 @@ impl Archive {
         );
         let event = controls.action;
         self.selection = std::mem::replace(&mut state.netflix_detail, previous);
+        if let ShellAction::EnqueueMedia(paths) = &action {
+            let indices: Vec<_> = paths.iter().filter_map(|path| self.entries.iter()
+                .find(|(_, media)| std::path::Path::new(&media.file_path) == path)
+                .map(|(index, _)| *index)).collect();
+            if !indices.is_empty() { return ArchiveAction::Queue(indices); }
+        }
         if let ShellAction::PlayMediaFromMiniBar {
             path, start_secs, ..
         } = &action
@@ -245,7 +252,7 @@ impl Controls<'_> {
             }
         } else {
             let change = if ui.available_width() >= 164. {
-                ui.add_sized([112., 36.], Button::new("Change TMDB").corner_radius(18)).clicked()
+                ui.add_sized([112., 36.], Button::new("Change TMDB").frame(false)).clicked()
             } else {
                 circle_action_button(ui, ui.scope_id().with("change-match"), "search",
                     "Change TMDB", false, Color32::WHITE)

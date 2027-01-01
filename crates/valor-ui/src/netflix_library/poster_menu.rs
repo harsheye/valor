@@ -75,9 +75,9 @@ pub(super) fn show(
             });
             let remote = card_is_remote(path);
             let t = crate::motion::popup(ui, id.with("reveal"), state.settings_reduce_motion);
-            let (panel, _) = ui.allocate_exact_size(vec2(width, 252.), Sense::hover());
+            let (panel, _) = ui.allocate_exact_size(vec2(width, 336.), Sense::hover());
             let mut visible = panel;
-            visible.max.y = panel.top() + 32. + 220. * t;
+            visible.max.y = panel.top() + 32. + 304. * t;
             ui.shrink_clip_rect(visible);
             ui.painter()
                 .rect_filled(visible, 12, Color32::from_rgb(27, 27, 32));
@@ -115,6 +115,8 @@ pub(super) fn show(
                     ("cloud", "Share")
                 },
                 ("shuffle", "Start a mixtape"),
+                ("fix-match", "Change TMDB…"),
+                ("trash", "Remove from library"),
             ];
             for (i, (icon, label)) in rows.into_iter().enumerate() {
                 let row = Rect::from_min_size(
@@ -186,6 +188,8 @@ pub(super) fn show(
                         scope_kind: "item".into(),
                         target_path: path.into(),
                     },
+                    5 => ShellAction::ChangeTmdb(fp.clone()),
+                    6 => ShellAction::RemoveFromLibrary(fp.clone()),
                     _ => ShellAction::ShufflePlay(match title {
                         Title::Series(s) => s
                             .episodes
