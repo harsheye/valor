@@ -2378,11 +2378,17 @@ impl<'a> ShellRenderer<'a> {
         if let Some(fill) = crate::skin_layout::for_skin(&state.settings.skin_id).sidebar_bg {
             ui.painter().rect_filled(rect, CornerRadius::ZERO, fill);
         }
-        let compact = state.settings.skin_id.eq_ignore_ascii_case("netflix") && state.is_nav_collapsed;
-        let center_y = rect.height().max(460.) * 0.5;
+        let netflix = state.settings.skin_id.eq_ignore_ascii_case("netflix");
         let servers = 36. * state.settings.media_servers.len() as f32;
-        let required = if compact { 460. } else if state.settings.skin_id.eq_ignore_ascii_case("netflix") {
-            center_y + 372. + servers
+        // Six primary rows span 236 px. The extra rows and two group gaps add 188 px.
+        // Centre the entire expanded list between the header and the Settings divider.
+        let expanded_height = 236. + 188. + servers;
+        let expanded_min = 84. + expanded_height + 58.;
+        let compact_center = rect.height().max(460.) * 0.5;
+        let expanded_center = 84. + (rect.height() - expanded_min).max(0.) * 0.5 + 118.;
+        let center_y = egui::lerp(compact_center..=expanded_center, spread);
+        let required = if netflix {
+            egui::lerp(460. ..=expanded_min, spread)
         } else { 670. + servers };
         let mut viewport = rect;
         let pinned = if state.settings.skin_id.eq_ignore_ascii_case("netflix") { 84. } else { 0. };
@@ -2504,7 +2510,7 @@ impl<'a> ShellRenderer<'a> {
                        accent_label: bool|
          -> bool {
             let secondary = netflix && !matches!(icon, Some("search" | "home" | "nav.library" | "transport.audio" | "computer" | "globe" | "settings"));
-            if secondary && (_state.is_nav_collapsed || spread == 0.) { return false; }
+            if secondary && (spread == 0. || *y + row_h > rect.bottom() - 58.) { return false; }
             let dx = if netflix { 0. } else { slide(*y) };
             let r = Rect::from_min_size(
                 Pos2::new(rect.min.x + 12.0 + dx, *y),
@@ -2513,7 +2519,7 @@ impl<'a> ShellRenderer<'a> {
             let resp = ui
                 .allocate_rect(r, Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand);
-            if selected && (!netflix || !_state.is_nav_collapsed) {
+            if selected && !netflix {
                 rows_active_key = Some(label.to_string());
                 rows_active_rect = Some(r);
                 let bar = Rect::from_min_size(
@@ -2558,12 +2564,13 @@ impl<'a> ShellRenderer<'a> {
             }
             if !netflix || spread > 0. {
                 let opacity = if netflix { spread } else { 1. };
+                let label_color = if netflix && selected { self.tokens.text_primary } else { col };
                 ui.painter().text(
                     Pos2::new(text_x + dx, r.center().y),
                     Align2::LEFT_CENTER,
                     label,
                     FontId::proportional(15.0),
-                    col.gamma_multiply(opacity),
+                    label_color.gamma_multiply(opacity),
                 );
                 if !trailing.is_empty() && (!netflix || r.width() > 165.) {
                     ui.painter().text(
@@ -2645,7 +2652,7 @@ impl<'a> ShellRenderer<'a> {
         if row(ui, state, &mut y, Some("globe"), "Network", "", is(Row::Network), is(Row::Network)) {
             go(state, ui, NavItem::Servers, None, false, &mut action);
         }
-        if !netflix || !state.is_nav_collapsed { y += 22.; }
+        if !netflix || spread > 0. { y += 22.; }
         if row(ui, state, &mut y, Some("nav.playlists"), "Playlists", "", is(Row::Playlists), is(Row::Playlists)) {
             go(state, ui, NavItem::Playlists, None, false, &mut action);
         }
@@ -2661,7 +2668,7 @@ impl<'a> ShellRenderer<'a> {
         if row(ui, state, &mut y, Some("nav.history"), &hist_label, "", is(Row::History), is(Row::History)) {
             go(state, ui, NavItem::History, None, false, &mut action);
         }
-        if !netflix || !state.is_nav_collapsed { y += 22.; }
+        if !netflix || spread > 0. { y += 22.; }
 
         if row(ui, state, &mut y, Some("nav.scans"), "Scans & exclusions", "", is(Row::Scans), is(Row::Scans)) {
             go(state, ui, NavItem::Scans, None, false, &mut action);
@@ -2693,7 +2700,7 @@ impl<'a> ShellRenderer<'a> {
         }
 
         let settings_y = rect.max.y - 12.0 - row_h;
-        if settings_y > y {
+        if netflix || settings_y > y {
             ui.painter().hline(
                 (rect.min.x + 14.0)..=(rect.min.x + 14. + (rect.width() - 28.) * spread),
                 layout::snap_to_pixel(settings_y - 10.0, ui.ctx().pixels_per_point()),
@@ -9631,15 +9638,16 @@ mod redesign_tests {
     }
 
     #[test]
-    fn netflix_home_stays_in_place_during_expansion() {
+    fn netflix_home_follows_centered_group_during_expansion() {
         let tokens = ShellTokens::from_skin_id("netflix");
         let icons = IconRegistry::new();
         let renderer = ShellRenderer::new(&tokens, &icons);
         let ctx = egui::Context::default();
         let mut state = ShellState::new();
         state.settings.skin_id = "netflix".into();
-        let pos = Pos2::new(NETFLIX_RAIL_WIDTH * 0.5, 340.);
-        for spread in [0., 0.5, 1.] {
+        for (spread, home_y) in [(0., 340.), (0.5, 299.5), (1., 259.)] {
+            state.is_nav_collapsed = spread == 0.;
+            let pos = Pos2::new(NETFLIX_RAIL_WIDTH * 0.5, home_y);
             state.selected_nav = NavItem::Library;
             let width = egui::lerp(NETFLIX_RAIL_WIDTH..=240., spread);
             let rect = Rect::from_min_size(Pos2::ZERO, vec2(width, 800.));

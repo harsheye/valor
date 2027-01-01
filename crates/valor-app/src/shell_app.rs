@@ -4703,12 +4703,11 @@ impl eframe::App for ValorShellApp {
                     let netflix = self.state.settings.skin_id.eq_ignore_ascii_case("netflix");
                     let (x, y) = if self.state.settings.skin_id.eq_ignore_ascii_case("vlc") {
                         (20., 20.)
-                    } else if !netflix {
-                        (20., 15.)
-                    } else if self.state.is_nav_collapsed {
+                    } else if netflix {
+                        // Keep the native titlebar fixed while the sidebar animates.
                         (20., 19.)
                     } else {
-                        (24., 36.)
+                        (20., 15.)
                     };
                     unsafe { valor_position_window_buttons(handle.ns_view.as_ptr(), x, y, in_player && !separate) };
                 }
