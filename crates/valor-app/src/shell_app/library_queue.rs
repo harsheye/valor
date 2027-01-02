@@ -3,7 +3,7 @@ use egui::{vec2, Button, Color32, RichText, Stroke};
 
 #[derive(Default)]
 pub(super) struct LibraryQueue {
-    paths: Vec<PathBuf>,
+    pub(super) paths: Vec<PathBuf>,
     current: usize,
     expanded: bool,
     position: Option<egui::Pos2>,
@@ -23,6 +23,14 @@ impl LibraryQueue {
             self.expanded = true;
         }
         self.paths.extend(paths);
+    }
+
+    pub(super) fn undo_append(&mut self, start: usize, paths: &[PathBuf]) {
+        if self.paths.get(start..) == Some(paths) {
+            while self.paths.len() > start {
+                self.edit(Edit::Remove(self.paths.len() - 1));
+            }
+        }
     }
 
     fn remember(&mut self, snapshot: &valor_player::PlayerSnapshot) {

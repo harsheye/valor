@@ -708,6 +708,8 @@ pub(super) fn failed_item(
         ("Google Drive couldn’t scan this file", drive::WARNING)
     } else if edit.drive_check.is_some() {
         ("Checking Google Drive…", "Checking whether the file needs confirmation.")
+    } else if drive_link.is_some() && code == "VAL-115" {
+        ("Google Drive limited this stream", "Drive declined the media request. A browser download may still work. Open the downloaded file in Valor or try Play in Valor from Drive.")
     } else if drive_link.is_some() && matches!(code,"VAL-105"|"VAL-114") {
         ("Google Drive couldn’t provide playable media", "Open the file in your browser to check access, or paste a fresh download link.")
     } else { (title,help) };

@@ -22,7 +22,9 @@ fn capacity_wait(target: f64, seconds: f64, bytes: f64, rate: f64) -> f64 {
     let mut wait = target;
     if seconds.is_finite() && seconds > 0. { wait = wait.min(seconds - 0.5); }
     if bytes > 0. && rate > 0. && rate.is_finite() { wait = wait.min(0.9 * bytes / rate); }
-    wait.max(0.01)
+    // A sparse or discontinuous timestamp can make one sample imply a huge bitrate.
+    // Avoid lowering the recovery threshold to a handful of milliseconds.
+    wait.max(1.0)
 }
 
 #[derive(Default)]
@@ -336,6 +338,7 @@ fn cache_state<T>(m: &Mpv, read: impl FnOnce(&sys::mpv_node) -> Option<T>) -> Op
 #[test]
 fn adaptive_wait_is_capped_by_the_forward_packet_budget() {
     assert_eq!(capacity_wait(15., 30., 20e6, 4e6), 4.5);
+    assert_eq!(capacity_wait(5., 30., 20e6, 1e10), 1.);
     assert_eq!(capacity_wait(10., 6., 100e6, 4e6), 5.5);
     assert_eq!(capacity_wait(5., 30., 100e6, 4e6), 5.);
     assert_eq!(capacity_wait(10., 30., 100e6, 0.), 10.);

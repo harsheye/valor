@@ -58,7 +58,6 @@ struct VlcState {
     quick_options: quick::Options,
     quick_preset: Option<usize>,
     local_video_track: Option<Option<i64>>,
-    local_audio_off: bool,
     editing_external: bool,
     queue_picker_open: bool,
     sidebar_open: bool,
@@ -456,7 +455,6 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         if token != tracks.0 {
             state.selected_bookmark = None;
             state.local_video_track = None;
-            state.local_audio_off = false;
             state.editing_external = false;
             state.seek_hold = None;
             state.skipped = None;

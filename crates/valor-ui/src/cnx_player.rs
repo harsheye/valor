@@ -2396,6 +2396,7 @@ fn render_sa_right_pane(
                 state.audio_downmix = modes[i].into();
                 command_sender(PlayerCommand::SetAudioDownmix { token: snapshot.token, mode: state.audio_downmix.clone() });
             }
+            if !state.oled_queue { return; }
             let cw1 = cols[1].available_width();
             cols[1].label(RichText::new("Audio device").font(font_outfit_regular(11.0)).color(TEXT_SECONDARY));
             let mut dev_entries: Vec<(String, String)> = Vec::new();

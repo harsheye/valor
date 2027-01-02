@@ -5,7 +5,12 @@ const ALLOWLIST = new Set(["cookie", "referer", "origin", "user-agent"]);
 
 const captured = new Map();
 async function getLatestDownload() {
-  const { latestDownloadId } = await chrome.storage.session.get("latestDownloadId");
+  const { latestDownloadId, latestChoice } = await chrome.storage.session.get(["latestDownloadId", "latestChoice"]);
+  if (latestChoice) {
+    if (Date.now() - latestChoice.at < HEADER_TTL_MS) return latestChoice.item;
+    await chrome.storage.session.remove("latestChoice");
+    return null;
+  }
   if (!Number.isInteger(latestDownloadId)) return null;
   const [item] = await chrome.downloads.search({ id: latestDownloadId });
   return item;
@@ -52,6 +57,17 @@ function setStatus(state, text) {
   const badge = state === "ok" ? "OK" : state === "error" ? "!" : "";
   chrome.action.setBadgeBackgroundColor({ color });
   chrome.action.setBadgeText({ text: badge });
+}
+
+// Explicit choices can precede Chrome creating a download. Keep only the
+// selected link and metadata in session storage, never captured headers.
+async function choosePlayback(item) {
+  const { url, filename, title, tmdbId, mediaType } = item;
+  await chrome.storage.session.set({
+    latestDownloadId: null,
+    latestChoice: { at: Date.now(), item: { url, filename, title, tmdbId, mediaType } }
+  });
+  return sendToValor(item);
 }
 
 async function sendToValor(downloadItem) {
@@ -163,7 +179,7 @@ chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
     suggest();
     return;
   }
-  chrome.storage.session.set({ latestDownloadId: item.id }).catch(() =>
+  chrome.storage.session.set({ latestDownloadId: item.id, latestChoice: null }).catch(() =>
     console.warn("Valor could not remember download", item.id));
   offerDownload(item).catch(error => {
     console.warn("Valor could not show chooser", item.id, error.name);
@@ -187,7 +203,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     }
     const item = { url: message.url, filename: message.filename, title: message.title, tmdbId: message.tmdbId, mediaType: message.mediaType, referrer: sender.url, tabId: sender.tab?.id };
     let action;
-    if (message.choice === "play") action = sendToValor(item);
+    if (message.choice === "play") action = choosePlayback(item);
     else if (["cookies", "curlCookies"].includes(message.choice)) {
       const token = crypto.randomUUID();
       action = chrome.storage.session.set({ [token]: { url: item.url, choice: message.choice } })
@@ -201,7 +217,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     return true;
   }
   if (message?.type === "get_status") {
-    getLatestDownload().then(item => respond({ status: lastStatus, hasLatest: Boolean(item) }));
+    getLatestDownload().then(item => respond({ status: lastStatus, hasLatest: Boolean(item), latestHost: item ? new URL(item.finalUrl || item.url).hostname : "" }));
     return true;
   }
   if (message?.type === "send_latest") {

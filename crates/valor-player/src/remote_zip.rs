@@ -344,6 +344,13 @@ pub const WEB_PAGE: &str = "This link opened a web page. Valor can’t use your 
 pub const HOTLINK: &str = "The host blocked external playback. Open the file on the provider’s site or use a link that allows streaming in other apps.";
 pub const LIMIT: &str = "The host limited requests or transfers. Wait for the limit to reset before retrying.";
 
+#[test]
+fn drive_quota_page_is_not_a_cookie_prompt() {
+    assert!(crate::disk_cache::is_rate_limited_body("text/html; charset=utf-8",
+        "<html><head><title>Google Drive - Quota exceeded</title>"));
+    assert!(!crate::disk_cache::is_rate_limited_body("text/html", "<title>Google Drive - Virus scan warning</title>"));
+}
+
 fn check_probe(p: &origin::ProbeResponse) -> Result<()> {
     let ct = p.content_type.as_deref().unwrap_or_default()
         .split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
@@ -353,7 +360,7 @@ fn check_probe(p: &origin::ProbeResponse) -> Result<()> {
     if p.status == 429 {
         return Err(LIMIT);
     }
-    if p.status == 403 || ct.contains("json") || ct == "text/plain" {
+    if p.status == 403 || ct == "text/html" || ct.contains("json") || ct == "text/plain" {
         let body = String::from_utf8_lossy(&p.body[..p.body.len().min(2048)]);
         if crate::disk_cache::hotlink_denied(&body) {
             return Err(HOTLINK);
@@ -468,6 +475,11 @@ fn inspect_direct_media(url: String, archive: &dyn Fn(), stop: PreviewCancel, se
             Some(&stop), Some(send.clone()),
         ) {
             if stop.is_cancelled() { return Err(CANCELLED); }
+            if std::env::var_os("VALOR_DRIVE_TRACE").is_some() && drive::file_id(&url).is_some() {
+                eprintln!("valor-drive {} probe range=0-31 status={} bytes={} html={}",
+                    crate::disk_cache::drive_time_ms(), p.status, p.body.len(),
+                    p.content_type.as_deref().is_some_and(|ct| ct.starts_with("text/html")));
+            }
             send(PreviewEvent::Kind(probe_is_zip(&p)));
             if p.status == 408 || p.status >= 500 {
                 continue;

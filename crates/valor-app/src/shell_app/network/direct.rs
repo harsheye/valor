@@ -125,7 +125,12 @@ pub(super) fn alternatives(
     let mut options = vec![MediaSourceOption::from_media_item(&r.media_item())];
     options[0].label = format!("Pasted link · {}", options[0].label);
     let mut seen = std::collections::HashSet::from([r.stream_url.clone()]);
+    let drive_id = remote_zip::drive::file_id(&media.url);
     for m in &state.all_remote_items {
+        // A rotated signature is not a second source. Keep the exact pasted URL.
+        if drive_id.is_some() && remote_zip::drive::file_id(&m.stream_url) == drive_id {
+            continue;
+        }
         if m.playable() && same_title(&r, m) && seen.insert(m.stream_url.clone()) {
             let mut option = MediaSourceOption::from_media_item(&m.media_item());
             if option
@@ -196,6 +201,16 @@ mod tests {
             file_name: Some("Sample Movie".into()),
             size_bytes: Some(23_242_694_284),
         }
+    }
+
+    #[test]
+    fn drive_handoff_does_not_offer_old_signature() {
+        let mut state = ShellState::default();
+        let old = movie("https://drive.usercontent.google.com/download?id=sample&uuid=old");
+        state.all_remote_items.push(row(&old, &state));
+        let new = movie("https://drive.usercontent.google.com/download?id=sample&uuid=fresh");
+        assert!(alternatives(&new, &state, 12.).is_none());
+        assert_eq!(row(&new, &state).stream_url, new.url);
     }
 
     #[test]
