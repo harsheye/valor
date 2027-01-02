@@ -635,7 +635,7 @@ const SEARCH_TERMS: [&str; 9] = [
     "Show subtitles|Preferred subtitle language|Font|Text size|Text color colour|Backdrop",
     "Cast to device and media server|Resolution height|Bitrate|Encoder transcoding|HDR conversion|Force stereo|Normalize volume|Stream or burn subtitles",
     "Watched folders add remove open|Folder Scans rescan|Exclude folders restore exclusions",
-    "TMDB|OMDb|Trakt scrobble ratings|Discord|OpenSubtitles hash auto download|IntroDB|TheIntroDB|Player lyrics|Check connections",
+    "Add plugin|Subtitle plugins|Language packs|TMDB|OMDb|Trakt scrobble ratings|Discord|OpenSubtitles hash auto download|IntroDB|TheIntroDB|Player lyrics|Check connections",
     "Interface language|Start in compact mode|Show the file name in the title bar|Show controls in fullscreen|Reduce motion|Appearance theme skin import reset|Accent color colour picker|Text size|Clear watch history|Keep watch history privacy|Playback progress|About Valor version updates|What’s new release notes|Replay tour|Quit Valor|Default apps",
     "Local network discovery firewall|Scan devices casting|Launch at login startup sign in|Run in background|Files watched folders removable drives",
 ];
@@ -3637,6 +3637,29 @@ fn integration_row(
     clicked
 }
 
+fn plugin_settings(ui: &mut Ui, state: &mut ShellState, tokens: &ShellTokens) {
+    group_heading(ui, "Plugins", tokens);
+    ui.horizontal_wrapped(|ui| {
+        let add = solid_accent_button(ui, tokens, "Add plugin", 112.);
+        add.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Add plugin"));
+        if add.clicked() {
+            state.request_plugin = true;
+        }
+        for (name, detected) in ["Speech recognition", "Translation"].into_iter().zip(state.subtitle_plugins) {
+            let status = if detected { "Detected" } else { "Not installed" };
+            ui.colored_label(if detected { tokens.text_primary } else { tokens.text_secondary }, format!("{name} · {status}"));
+        }
+    });
+    ui.add_space(6.);
+    ui.colored_label(tokens.text_secondary, "Choose valor-subtitles-asr, valor-subtitles-translate or a JSON language pack. Subtitle models are installed separately.");
+    if !crate::skins::vlc::languages::external_names().is_empty() && state.settings.skin_id != "vlc" {
+        ui.checkbox(&mut state.settings.vlc_load_addons, "Load language packs on startup");
+    }
+    ui.add_space(12.);
+    hairline(ui, tokens);
+    ui.add_space(12.);
+}
+
 fn render_integrations_tab(
     ui: &mut Ui,
     state: &mut ShellState,
@@ -3646,6 +3669,7 @@ fn render_integrations_tab(
     out_action: &mut ShellAction,
 ) {
     use IntegrationDialogKind::*;
+    plugin_settings(ui, state, tokens);
     two_columns(ui, tokens, 0.5, |col, ui| {
         let title = if col == 0 { "Metadata & activity" } else { "Subtitles & timestamps" };
         ui.label(RichText::new(crate::tr(title)).font(crate::cnx_theme::font_outfit_semibold(17.5)).color(tokens.text_primary));
@@ -5767,6 +5791,41 @@ mod tests {
             }
         }
         assert!(state.settings == before);
+    }
+
+    #[test]
+    fn add_plugin_is_reachable_from_integrations() {
+        assert_eq!(search_matches("add plugin").first(), Some(&(6, "Add plugin")));
+        for skin in ["netflix", "vlc", "oled-black", "tissuepaper", "cnx", "amber-dark"] {
+            let ctx = egui::Context::default();
+            let tokens = ShellTokens::from_skin_id(skin);
+            let icons = IconRegistry::new();
+            let renderer = ShellRenderer::new(&tokens, &icons);
+            let mut state = ShellState::new();
+            state.settings.skin_id = skin.into();
+            state.settings_reduce_motion = true;
+            state.open_settings();
+            state.settings_section = 6;
+            let mut frame = |events| {
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1060., 750.))),
+                    events, ..Default::default()
+                }, |ui| { renderer.show(ui, &mut state, 0, 0); });
+                out.textures_delta.clear();
+                out.shapes.into_iter().find_map(|s| match s.shape {
+                    Shape::Text(t) if t.galley.text() == "Add plugin" => Some(t.pos + t.galley.size() * 0.5),
+                    _ => None,
+                })
+            };
+            frame(vec![]);
+            let pos = frame(vec![]).unwrap_or_else(|| panic!("No Add plugin button in {skin}"));
+            for pressed in [true, false] {
+                frame(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+                }]);
+            }
+            assert!(state.request_plugin, "{skin}");
+        }
     }
 
     #[test]

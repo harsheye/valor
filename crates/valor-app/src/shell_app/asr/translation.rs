@@ -163,20 +163,7 @@ pub(super) struct Translation {
 }
 impl Translation {
     pub fn plugin() -> Option<PathBuf> {
-        std::env::var_os("VALOR_TRANSLATE_PLUGIN")
-            .map(PathBuf::from)
-            .or_else(|| {
-                Some(
-                    directories::BaseDirs::new()?
-                        .data_local_dir()
-                        .join("Valor/plugins/ai-subtitles")
-                        .join(format!(
-                            "valor-subtitles-translate{}",
-                            std::env::consts::EXE_SUFFIX
-                        )),
-                )
-            })
-            .filter(|p| p.is_absolute() && p.is_file())
+        super::plugins::Plugin::Translation.locate()
     }
     pub fn update(
         &mut self,

@@ -1,4 +1,5 @@
 mod host;
+mod plugins;
 mod translation;
 use host::{Clock, Job};
 use serde_json::Value;
@@ -37,20 +38,7 @@ pub(super) struct Captions {
 }
 impl Default for Captions {
     fn default() -> Self {
-        let plugin = std::env::var_os("VALOR_ASR_PLUGIN")
-            .map(PathBuf::from)
-            .or_else(|| {
-                Some(
-                    directories::BaseDirs::new()?
-                        .data_local_dir()
-                        .join("Valor/plugins/ai-subtitles")
-                        .join(format!(
-                            "valor-subtitles-asr{}",
-                            std::env::consts::EXE_SUFFIX
-                        )),
-                )
-            })
-            .filter(|p| p.is_absolute() && p.is_file());
+        let plugin = plugins::Plugin::Speech.locate();
         Self {
             plugin,
             translator: Translation::plugin(),

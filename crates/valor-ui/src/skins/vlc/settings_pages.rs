@@ -2396,7 +2396,7 @@ pub fn render_extensions_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut Exte
     for pack in packs { ui.label(pack); }
     ui.label("Add or remove trusted JSON files in the languages configuration folder, then rescan in Performance.");
     ui.add_space(20.0);
-    setting_row_spec(ui, tk, 32.0, "Load add-ons on startup", Some("Load local language packs on the next launch. Scripts and native plugins are never executed."), |ui| {
+    setting_row_spec(ui, tk, 32.0, "Load add-ons on startup", Some("Load local language packs on the next launch. This setting only applies to JSON files."), |ui| {
         toggle(ui, tk, &mut st.load_on_startup);
     });
     ui.add_space(20.0);

@@ -93,7 +93,7 @@ pub(crate) fn names() -> Vec<String> {
         .collect()
 }
 
-pub(super) fn external_names() -> Vec<String> {
+pub(crate) fn external_names() -> Vec<String> {
     LANG.with_borrow(|l| {
         l.packs
             .keys()
@@ -140,6 +140,41 @@ fn read_pack(path: &Path) -> io::Result<Labels> {
     Ok(labels)
 }
 
+fn valid_name(name: &str) -> bool {
+    (2..=32).contains(&name.len())
+        && name.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-')
+        && !CATALOG.names.iter().any(|n| name.eq_ignore_ascii_case(n))
+}
+
+pub fn import(source: &Path) -> io::Result<()> {
+    let dir = Settings::config_path()
+        .map_err(|_| io::Error::other("Cannot find the configuration folder."))?
+        .with_file_name("languages");
+    import_into(source, &dir)
+}
+
+fn import_into(source: &Path, dir: &Path) -> io::Result<()> {
+    let name = source.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    if !valid_name(name) || !source.symlink_metadata()?.is_file() {
+        return Err(io::Error::other(
+            "Use a unique language name with 2–32 letters or hyphens, such as fr.json.",
+        ));
+    }
+    let labels = read_pack(source).map_err(|_| {
+        io::Error::other("Invalid language pack. Choose a Valor settings JSON file up to 64 KiB.")
+    })?;
+    scan(dir)?;
+    if external_names().len() >= 16 || fs::read_dir(dir)?.take(129).count() >= 129 {
+        return Err(io::Error::other("The language pack folder is full."));
+    }
+    let mut staged = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer(&mut staged, &labels)?;
+    staged
+        .persist_noclobber(dir.join(format!("{name}.json")))
+        .map_err(|e| e.error)?;
+    scan(dir)
+}
+
 fn scan(dir: &Path) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     if !dir.symlink_metadata()?.is_dir() {
@@ -154,12 +189,7 @@ fn scan(dir: &Path) -> io::Result<()> {
             continue;
         }
         let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-        if !entry.file_type()?.is_file()
-            || !(2..=32).contains(&name.len())
-            || !name.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-')
-            || CATALOG.names.iter().any(|n| name.eq_ignore_ascii_case(n))
-            || next.packs.len() >= 17
-        {
+        if !entry.file_type()?.is_file() || !valid_name(name) || next.packs.len() >= 17 {
             rejected += 1;
             continue;
         }
@@ -244,5 +274,23 @@ fn shared_interface_languages() {
     }
     select("missing");
     assert_eq!(translate("Home"), "Home");
+    select("English");
+}
+
+#[test]
+fn import_validates_and_preserves_existing_packs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("languages");
+    let file = tmp.path().join("fr.json");
+    fs::write(&file, r#"{"script":"run"}"#).unwrap();
+    assert!(import_into(&file, &dir).is_err());
+    fs::write(&file, r#"{"Brightness":"Luminosité"}"#).unwrap();
+    import_into(&file, &dir).unwrap();
+    select("fr");
+    assert_eq!(label("Brightness"), "Luminosité");
+    fs::write(&file, r#"{"Brightness":"Replacement"}"#).unwrap();
+    assert!(import_into(&file, &dir).is_err());
+    scan(&dir).unwrap();
+    assert_eq!(label("Brightness"), "Luminosité");
     select("English");
 }

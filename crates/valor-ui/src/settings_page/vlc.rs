@@ -2342,6 +2342,7 @@ fn render_integrations_tab(
     out_action: &mut ShellAction,
 ) {
     use IntegrationDialogKind::*;
+    super::plugin_settings(ui, state, tokens);
 
     let row_item = |ui: &mut Ui,
                     icon: &str,

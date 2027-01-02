@@ -3812,6 +3812,7 @@ impl eframe::App for ValorShellApp {
             }
             return;
         }
+        self.asr.plugin_settings(&mut self.state);
         self.state.flush_settings_on_leave();
         if ui.ctx().data_mut(|d| d.remove_temp::<bool>(egui::Id::unique("vlc_pick_skin"))) == Some(true)
             && self.state.settings.skin_id == "vlc" {
