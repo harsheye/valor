@@ -112,6 +112,7 @@ pub use secure_proxy::install_proxy_auth;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VideoPreferences {
+    user_muted: bool,
     media_role: Option<u8>,
     collect_stats: bool,
     layout: valor_core::settings::VideoLayout,
@@ -136,6 +137,7 @@ pub struct VideoPreferences {
 impl From<&valor_core::settings::Settings> for VideoPreferences {
     fn from(s: &valor_core::settings::Settings) -> Self {
         Self {
+            user_muted: s.is_muted,
             vlc: (s.skin_id == "vlc").then(|| s.vlc_output.normalized()),
             media_role: (s.skin_id == "vlc").then_some(s.vlc_window.media_role),
             collect_stats: s.skin_id == "vlc" && s.vlc_collect_stats,
@@ -650,6 +652,11 @@ impl PlayerService {
         }
         core.preferred_sub_pos = [100., 50., 0.][usize::from(prefs.style.position.min(2))];
         if let Some(mpv) = core.mpv.as_ref() {
+            let was_disabled = core.video_preferences.as_ref().and_then(|p| p.vlc).is_some_and(|p| !p.audio);
+            let disabled = prefs.vlc.is_some_and(|p| !p.audio);
+            if was_disabled != disabled {
+                let _ = mpv.set_property("mute", disabled || prefs.user_muted);
+            }
             prefs.apply(mpv);
             apply_deband(mpv, prefs.source.postprocess, core.last_picture.6, core.dovi_filter_applied);
             let pos = subtitle_position(core.preferred_sub_pos, core.timeline_sub_pos, core.authored_sub_inset);
@@ -1242,6 +1249,7 @@ impl PlayerCore {
                 | PlayerCommand::Prev { .. }
                 | PlayerCommand::JumpTo { .. }
                 | PlayerCommand::JumpToQueue { .. }
+                | PlayerCommand::UndoEnqueue { .. }
                 | PlayerCommand::Enqueue { .. }
                 | PlayerCommand::ClearQueue { .. }
                 | PlayerCommand::RemoveQueueItem { .. }
@@ -1917,10 +1925,10 @@ impl PlayerCore {
                 } else {
                     device
                 };
+                let target = if let Ok(mpv) = self.mpv() {
+                    apply_output_device(mpv, &target)
+                } else { target };
                 self.preferred_audio_device = target.clone();
-                if let Ok(mpv) = self.mpv() {
-                    let _ = mpv.set_property("audio-device", target.as_str());
-                }
                 self.snapshot.write().audio_device = target;
             }
             PlayerCommand::SetTrackPreferences {
@@ -2021,6 +2029,19 @@ impl PlayerCore {
                     }
                 }
             }
+            PlayerCommand::UndoEnqueue { token, start, paths } if token == active_token => {
+                // Revalidate on the player thread so a racing advance or reorder cannot stop playback.
+                if let Some(tail) = self.queue.items.get(start..) {
+                    if tail.iter().map(|item| &item.path).eq(paths.iter())
+                        && tail.iter().all(|item| Some(&item.id) != self.queue.current_id.as_ref())
+                    {
+                        let ids: Vec<_> = tail.iter().map(|item| item.id.clone()).collect();
+                        for id in ids {
+                            self.queue.remove(&id);
+                        }
+                    }
+                }
+            }
             PlayerCommand::ClearQueue { token } if token == active_token => {
                 self.queue.clear_upcoming();
             }
@@ -2052,6 +2073,7 @@ impl PlayerCore {
             | PlayerCommand::Prev { .. }
             | PlayerCommand::JumpTo { .. }
             | PlayerCommand::JumpToQueue { .. }
+            | PlayerCommand::UndoEnqueue { .. }
             | PlayerCommand::Enqueue { .. }
             | PlayerCommand::ClearQueue { .. }
             | PlayerCommand::RemoveQueueItem { .. }
@@ -2731,7 +2753,8 @@ impl PlayerCore {
                                 tracing::warn!(%error, token = self.token, "Could not mute disabled output");
                             }
                         }
-                        if let Some(aid) = self.user_audio_track_id {
+                        let tracks = read_tracks(mpv, false);
+                        if let Some(aid) = audio_target(&tracks, self.user_audio_track_id, &self.preferred_audio_lang) {
                             let _ = mpv.set_property("aid", aid);
                         }
                         if self.user_subs_off {
@@ -3213,7 +3236,7 @@ impl PlayerCore {
                     } else { None };
                     let mut snap = self.snapshot.write();
                     snap.cache_pause = (filling && !snap.seek_in_progress && !snap.retry_in_progress)
-                        .then(|| (snap.cache_pause.map_or_else(Instant::now, |p| p.0), percent));
+                        .then(|| cache_progress(snap.cache_pause, percent));
                     if snap.state == PlaybackState::Playing && (paused || cache_paused) {
                         snap.state = if cache_paused { PlaybackState::Buffering } else { PlaybackState::Paused };
                     } else if !paused && !cache_paused
@@ -3230,16 +3253,10 @@ impl PlayerCore {
                         source_options::limit_timeshift(mpv, size, used, self.token);
                     }
                     let mut tracks = read_tracks(mpv, false);
-                    if let Some(aid) = self.user_audio_track_id {
-                        if tracks.iter().any(|t| t.kind == "audio" && t.id == aid) {
-                            let audio_sel = tracks.iter().any(|t| t.kind == "audio" && t.id == aid && t.selected);
-                            if !audio_sel {
-                                let _ = mpv.set_property("aid", aid);
-                            }
-                            for t in &mut tracks {
-                                if t.kind == "audio" {
-                                    t.selected = t.id == aid;
-                                }
+                    if self.ever_loaded {
+                        if let Some(aid) = audio_target(&tracks, self.user_audio_track_id, &self.preferred_audio_lang) {
+                            if mpv.set_property("aid", aid).is_ok() {
+                                tracks = read_tracks(mpv, false);
                             }
                         }
                     }
@@ -3532,6 +3549,29 @@ fn meter_peak(mpv: &Mpv) -> Option<f32> {
         .ok()?.parse::<f32>().ok()?;
     if db == f32::NEG_INFINITY { return Some(0.); }
     db.is_finite().then(|| 10_f32.powf(db.min(0.) / 20.))
+}
+
+// A cache pause can span many polls, including missing or regressing samples.
+fn cache_progress(previous: Option<(Instant, Option<u8>)>, sample: Option<u8>) -> (Instant, Option<u8>) {
+    let (since, last) = previous.unwrap_or_else(|| (Instant::now(), None));
+    (since, last.max(sample))
+}
+
+fn audio_target(tracks: &[crate::PlayerTrack], manual: Option<i64>, preference: &str) -> Option<i64> {
+    let audio = tracks.iter().filter(|t| t.kind == "audio");
+    let selected = audio.clone().find(|t| t.selected);
+    let explicit = manual.and_then(|id| audio.clone().find(|t| t.id == id));
+    let aliases = expand_lang_list(preference);
+    let matches = |t: &crate::PlayerTrack| aliases.split(',').filter(|a| !a.is_empty()).any(|a| {
+        t.language.as_deref().is_some_and(|lang| lang.split(['-', '_']).next().unwrap_or("").eq_ignore_ascii_case(a))
+            || (a.len() >= 3 && t.title.as_deref().is_some_and(|title|
+                title.split(|c: char| !c.is_alphanumeric()).any(|word| word.eq_ignore_ascii_case(a))))
+    });
+    let target = explicit.or_else(|| selected.filter(|t| matches(t)))
+        .or_else(|| audio.clone().find(|t| matches(t)))
+        .or(selected).or_else(|| audio.clone().find(|t| t.is_default))
+        .or_else(|| audio.into_iter().next())?;
+    (!target.selected).then_some(target.id)
 }
 
 fn read_tracks(mpv: &Mpv, video_only: bool) -> Vec<crate::PlayerTrack> {
@@ -3835,7 +3875,20 @@ fn apply_track_preferences_to_mpv(
     } else {
         audio_device.trim()
     };
-    let _ = mpv.set_property("audio-device", dev);
+    apply_output_device(mpv, dev);
+}
+
+fn apply_output_device(mpv: &Mpv, device: &str) -> String {
+    let missing = device != "auto" && {
+        let devices = read_audio_devices(mpv);
+        !devices.is_empty() && !devices.iter().any(|d| d.name == device)
+    };
+    let target = if missing { "auto" } else { device };
+    if mpv.set_property("audio-device", target).is_err() && target != "auto" {
+        let _ = mpv.set_property("audio-device", "auto");
+        return "auto".into();
+    }
+    target.into()
 }
 
 fn read_audio_devices(mpv: &Mpv) -> Vec<PlayerAudioDevice> {
@@ -4953,11 +5006,9 @@ fn publish_item(
     if !devices.is_empty() {
         state.audio_devices = devices;
     }
-    state.audio_device = if audio_device.trim().is_empty() {
-        "auto".to_string()
-    } else {
-        audio_device.to_string()
-    };
+    state.audio_device = mpv.get_property::<String>("audio-device").ok()
+        .filter(|device| !device.is_empty())
+        .unwrap_or_else(|| if audio_device.is_empty() { "auto".into() } else { audio_device.to_owned() });
     let _ = events.send(PlayerEvent::StateChanged {
         token,
         state: initial,
@@ -5015,6 +5066,29 @@ fn native_gl_proc(_: &(), _: &str) -> *mut c_void {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn network_audio_recovers_and_respects_choices() {
+        let track = |id, lang: &str| crate::PlayerTrack { id, kind: "audio".into(), language: Some(lang.into()), ..Default::default() };
+        let mut a = [track(1,"en-US"), track(2,"hin")];
+        a[1].is_default = true;
+        assert_eq!(super::audio_target(&a, Some(9), "English"), Some(1));
+        assert_eq!(super::audio_target(&a, None, "auto"), Some(2));
+        a[0].selected = true;
+        assert_eq!(super::audio_target(&a, None, "ja"), None);
+        assert_eq!(super::audio_target(&a, None, "hi"), Some(2));
+        assert_eq!(super::audio_target(&a, Some(1), "hi"), None);
+        assert_eq!(super::audio_target(&[], None, "hi"), None);
+    }
+
+    #[test]
+    fn cache_progress_survives_missing_samples_until_new_pause() {
+        let first = super::cache_progress(None, Some(54));
+        assert_eq!(super::cache_progress(Some(first), None), first);
+        assert_eq!(super::cache_progress(Some(first), Some(32)), first);
+        assert_eq!(super::cache_progress(Some(first), Some(85)).1, Some(85));
+        assert_eq!(super::cache_progress(None, Some(2)).1, Some(2));
+    }
+
     #[test]
     fn framing_defaults_resolution_selection() {
         let tracks = [(1, 2160), (4, 720), (2, 1080), (3, 0)];
@@ -5161,8 +5235,8 @@ mod tests {
         settings.skin_id = "netflix".into();
         player.set_video_preferences((&settings).into());
         let mut core = player.core.lock();
+        assert!(!core.mpv().unwrap().get_property::<bool>("mute").unwrap());
         core.handle_command(PlayerCommand::SetVolume { token: 0, volume: 180. }).unwrap();
-        core.handle_command(PlayerCommand::SetMute { token: 0, muted: false }).unwrap();
         let mpv = core.mpv().unwrap();
         assert_eq!(mpv.get_property::<f64>("volume").unwrap(), 180.);
         assert!(!mpv.get_property::<bool>("mute").unwrap());
@@ -5204,6 +5278,18 @@ mod tests {
         assert!(super::same_packet_window(&ranges, 6., 2.));
         for target in [0., 11.9, 14., 19., 27.] {
             assert!(!super::same_packet_window(&ranges, 6., target));
+        }
+    }
+
+    #[test]
+    fn community_undo_only_removes_unchanged_queue_tail() {
+        use super::*;
+        let player = PlayerService::spawn(None);
+        let mut core = player.core.lock();
+        core.handle_command(PlayerCommand::Enqueue { token: 0, paths: vec!["current".into(), "added".into()] }).unwrap();
+        for (name, expected) in [("changed", 2), ("added", 1)] {
+            core.handle_command(PlayerCommand::UndoEnqueue { token: 0, start: 1, paths: vec![name.into()] }).unwrap();
+            assert_eq!(core.queue.items.len(), expected);
         }
     }
 
@@ -5887,6 +5973,51 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(20));
             }
         }
+    }
+
+    #[test]
+    #[ignore = "VALOR_AUDIO_URL must serve an English-default, Hindi-second MP4 on loopback"]
+    fn network_audio_refresh_playback() {
+        use super::*;
+        let url = std::env::var("VALOR_AUDIO_URL").unwrap();
+        let player = PlayerService::spawn(None);
+        player.set_network_cache(NetworkCache { disk_enabled: false, ..Default::default() });
+        player.core.lock().preferred_audio_lang = "hi".into();
+        player.send(PlayerCommand::Open {
+            paths: vec![url.clone().into()], start_index: 0, start_position_secs: 0.,
+            origin: Default::default(), server_started: false,
+        }).unwrap();
+        let wait = |lang: &str| {
+            let start = Instant::now();
+            loop {
+                std::thread::sleep(Duration::from_millis(20));
+                player.pump();
+                let snap = player.snapshot().read().clone();
+                if snap.state == PlaybackState::Playing && snap.tracks.iter().any(|t|
+                    t.kind == "audio" && t.selected && t.language.as_deref() == Some(lang)) {
+                    let core = player.core.lock();
+                    let mpv = core.mpv.as_ref().unwrap();
+                    if mpv.get_property::<f64>("audio-pts").is_ok_and(|pts| pts.is_finite() && pts > 0.)
+                        && !mpv.get_property::<bool>("mute").unwrap() {
+                        return snap.token;
+                    }
+                }
+                assert!(start.elapsed().as_secs() < 8, "{:?} {:?}", snap.state, snap.tracks);
+            }
+        };
+        let token = wait("hin");
+        player.core.lock().mpv.as_ref().unwrap().set_property("aid", "no").unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        player.pump();
+        wait("hin");
+        assert!(player.refresh_direct_link(token, std::path::Path::new(&url), &format!("{url}?refresh=1")));
+        wait("hin");
+        player.core.lock().preferred_audio_lang = "auto".into();
+        player.send(PlayerCommand::Open {
+            paths: vec![format!("{url}?new=1").into()], start_index: 0, start_position_secs: 0.,
+            origin: Default::default(), server_started: false,
+        }).unwrap();
+        wait("eng");
     }
 
     #[test]

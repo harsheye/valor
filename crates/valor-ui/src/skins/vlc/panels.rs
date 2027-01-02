@@ -3021,9 +3021,6 @@ fn track_options(
     if kind == "video" {
         selected = s.local_video_track.unwrap_or(selected);
     }
-    if kind == "audio" && s.local_audio_off {
-        selected = None;
-    }
     for external in [false, true] {
         if external && kind == "video" {
             break;
@@ -3089,10 +3086,9 @@ fn track_options(
                     }
                     return;
                 }
-                if !external && track_row(ui, tk, "None", selected.is_none()) {
+                if !external && kind != "audio" && track_row(ui, tk, "None", selected.is_none()) {
                     match kind {
                         "sub" => c.set_subtitle(None),
-                        "audio" => s.local_audio_off = true,
                         _ => s.local_video_track = Some(None),
                     }
                 }
@@ -3118,7 +3114,6 @@ fn track_options(
                     if track_row(ui, tk, &title, selected == Some(t.id)) {
                         match kind {
                             "audio" => {
-                                s.local_audio_off = false;
                                 c.set_audio(t.id);
                             }
                             "sub" => c.set_subtitle(Some(t.id)),

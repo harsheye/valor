@@ -321,6 +321,11 @@ pub enum PlayerCommand {
         token: u64,
         paths: Vec<PathBuf>,
     },
+    UndoEnqueue {
+        token: u64,
+        start: usize,
+        paths: Vec<PathBuf>,
+    },
     ClearQueue {
         token: u64,
     },

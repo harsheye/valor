@@ -2714,6 +2714,12 @@ impl<'a> ShellRenderer<'a> {
         }
 
         let settings_y = rect.max.y - 12.0 - row_h;
+        if settings_y - row_h - 12. > y {
+            let mut idea_y = settings_y - row_h - 12.;
+            if row(ui, state, &mut idea_y, Some("info"), "Suggest a feature", "", false, false) {
+                state.request_idea = true;
+            }
+        }
         if netflix || settings_y > y {
             ui.painter().hline(
                 (rect.min.x + 14.0)..=(rect.min.x + 14. + (rect.width() - 28.) * spread),

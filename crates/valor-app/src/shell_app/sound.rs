@@ -234,6 +234,24 @@ pub(super) fn preference_change(command: &PlayerCommand) -> Option<PlayerCommand
     .then(|| command.clone())
 }
 
+fn output_device(s: &Settings) -> &str {
+    if matches!(s.skin_id.as_str(), "vlc" | "oled-black") && !s.audio_device.trim().is_empty() {
+        &s.audio_device
+    } else {
+        "auto"
+    }
+}
+
+#[test]
+fn output_device_is_scoped_to_vlc_and_oled() {
+    let mut s = Settings::default();
+    s.audio_device = "headset".into();
+    for skin in ["vlc", "netflix", "tissuepaper", "cnx", "oled-black"] {
+        s.skin_id = skin.into();
+        assert_eq!(output_device(&s), if matches!(skin, "vlc" | "oled-black") { "headset" } else { "auto" });
+    }
+}
+
 impl SoundPreferences {
     pub(super) fn restore(&mut self, player: &PlayerService, ui: &mut PlayerUiState, s: &Settings) {
         self.apply_output(player, s);
@@ -296,7 +314,7 @@ impl SoundPreferences {
         if self
             .applied
             .as_ref()
-            .is_some_and(|(v, m, d)| *v == s.volume && *m == s.is_muted && d == &s.audio_device)
+            .is_some_and(|(v, m, d)| *v == s.volume && *m == s.is_muted && d == output_device(s))
         {
             return;
         }
@@ -312,14 +330,14 @@ impl SoundPreferences {
             },
             SetAudioDevice {
                 token,
-                device: s.audio_device.clone(),
+                device: output_device(s).to_owned(),
             },
         ] {
             if let Err(error) = player.send(command) {
                 tracing::warn!("Could not apply audio output: {error}");
             }
         }
-        self.applied = Some((s.volume, s.is_muted, s.audio_device.clone()));
+        self.applied = Some((s.volume, s.is_muted, output_device(s).to_owned()));
     }
 
     pub(super) fn remember(&mut self, change: PlayerCommand, ui: &PlayerUiState, s: &mut Settings) {
@@ -328,7 +346,7 @@ impl SoundPreferences {
                 s.volume = volume.clamp(0., valor_player::MAX_VOLUME) / 100.
             }
             SetMute { muted, .. } => s.is_muted = muted,
-            SetAudioDevice { device, .. } => s.audio_device = device,
+            SetAudioDevice { device, .. } if matches!(s.skin_id.as_str(), "vlc" | "oled-black") => s.audio_device = device,
             SetSpeed { speed, .. } if speed.is_finite() => s.playback_speed = speed.clamp(0.1, 4.),
             SetPictureControls { enabled, lighting, shadows, contrast, sharpness, vibrance, hue, deband, hdr_boost, .. } => {
                 s.player_picture = valor_core::settings::PictureSettings {
@@ -350,7 +368,7 @@ impl SoundPreferences {
             SetAudioDelay { secs, .. } => s.audio_delay_secs = secs,
             _ => return,
         }
-        self.applied = Some((s.volume, s.is_muted, s.audio_device.clone()));
+        self.applied = Some((s.volume, s.is_muted, output_device(s).to_owned()));
         self.save_due = Some(Instant::now() + Duration::from_millis(400));
     }
 
@@ -399,6 +417,7 @@ fn sound_roundtrip_preserves_boosted_volume_mute_and_effects() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("settings.toml");
     let mut settings = Settings::default();
+    settings.skin_id = "vlc".into();
     let mut sound = SoundPreferences::default();
     let mut ui = PlayerUiState::default();
     ui.eq_preset = "Custom".into();

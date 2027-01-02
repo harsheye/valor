@@ -249,12 +249,8 @@ impl PlayerCore {
                     let _ = mpv.set_property(property, value);
                 }
             }
-            if let Some(aid) = self
-                .user_audio_track_id
-                .or_else(|| old.get_property::<i64>("aid").ok())
-            {
+            if let Some(aid) = self.user_audio_track_id {
                 let _ = mpv.set_property("aid", aid);
-                self.user_audio_track_id = Some(aid);
             }
             if self.user_subs_off || !self.subtitles_enabled {
                 let _ = mpv.set_property("sid", "no");

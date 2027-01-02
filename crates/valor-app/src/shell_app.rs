@@ -21,6 +21,7 @@ mod updates;
 mod episode_mapping;
 mod music;
 mod track_popup;
+mod community;
 #[cfg(target_os = "macos")]
 mod playback_priority;
 mod detached;
@@ -233,6 +234,7 @@ pub struct ValorShellApp {
     tmdb_in_flight: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     confirmed_series: std::collections::HashMap<String, u64>,
     music: music::Music,
+    community: community::Popups,
     track_popup: track_popup::TrackPopup,
     player: PlayerService,
     playback_power: crate::power::PowerWakeLock,
@@ -1078,6 +1080,7 @@ impl ValorShellApp {
             download: None,
             permissions: Default::default(),
             music: music::Music::new(db.clone()),
+            community: community::Popups::load(db_path.with_file_name("community.json")),
             track_popup: Default::default(),
             lan: lan::Scheduler::new(db.clone()),
             db,
@@ -1543,7 +1546,8 @@ impl ValorShellApp {
             }
             PlaySourceKind::DirectStream | PlaySourceKind::HlsPlaylist => {
                 self.player_error = None;
-                self.network.open(trimmed.to_owned());
+                self.network.cancel_resume();
+                self.network.paste(trimmed.to_owned());
             }
             PlaySourceKind::LocalFile => {
                 let path = PathBuf::from(trimmed);
@@ -3940,8 +3944,15 @@ impl eframe::App for ValorShellApp {
             VlcPalette::custom(&ctx,&self.state.settings.vlc_appearance,accent,&self.state.settings.vlc_skin).tokens
         });
         ctx.data_mut(|d| d.insert_temp(egui::Id::unique("vlc_dialog_theme"),dialog_theme));
-        let playback = self.player.snapshot().read().state;
-        if playback != PlaybackState::Error {
+        let (playback, session) = {
+            let snap = self.player.snapshot();
+            let snap = snap.read();
+            (snap.state, snap.token)
+        };
+        if playback == PlaybackState::Playing {
+            self.community.played(session);
+        }
+        if playback != PlaybackState::Error && !self.queue_confirmation(&ctx) {
             ShellRenderer::new(&self.tokens, &self.icons).show_notices_in_view(
                 ui, &mut self.state, playback != PlaybackState::Idle);
         }
@@ -5599,7 +5610,9 @@ impl eframe::App for ValorShellApp {
                 self.sound.series_tracks.maybe_apply(sk, snapshot.token, &snapshot.tracks, &self.player);
             }
             let mut track_changes: Vec<PlayerCommand> = Vec::new();
+            let allow_device = matches!(self.state.settings.skin_id.as_str(), "oled-black" | "vlc");
             let mut send = |command: PlayerCommand| {
+                if !allow_device && matches!(command, PlayerCommand::SetAudioDevice { .. }) { return; }
                 let audio = sound::preference_change(&command);
                 if matches!(
                     &command,
@@ -7073,7 +7086,8 @@ impl eframe::App for ValorShellApp {
                 clipboard::StreamAction::Close => self.network.cancel_resume(),
                 clipboard::StreamAction::Play(url) => {
                     if self.network.resuming() {
-                        self.network.submit(url);
+                        self.player_error = None;
+                        self.network.paste(url);
                     } else {
                         self.play_any_source(&url);
                     }
@@ -7081,6 +7095,15 @@ impl eframe::App for ValorShellApp {
             }
         }
         self.media_source_dialog(&ctx, netflix);
+        let quiet = snapshot.state == PlaybackState::Idle && !self.music.playing()
+            && !self.state.in_settings() && !self.state.tour.active() && !self.state.update_open
+            && !self.state.cast_modal_open && !self.state.theme_modal_open && !self.state.scan_modal_open
+            && self.state.active_popup.is_none() && self.state.share_modal.is_none()
+            && self.state.selected_media_info.is_none() && self.opening_media.is_none()
+            && self.matcher.is_none() && self.file_dialog.is_none() && !self.network.busy()
+            && self.stream_bar.is_none() && self.state.notices.is_empty() && self.state.status_toast.is_none()
+            && !egui::Popup::is_any_open(&ctx) && ctx.input(|i| i.focused && !i.viewport().minimized.unwrap_or(false));
+        self.community.show(&ctx, &self.tokens, &mut self.state, quiet);
         self.state.flush_settings_on_leave();
         if mini_video_active {
             self.render_in_app_mini_video(&ctx, mini_t, trim, fill);

@@ -2472,47 +2472,49 @@ fn render_audio_tab(
         _ => {
             group_heading(ui, "Audio output", tokens);
 
-            let mut entries: Vec<(String, String)> = Vec::new();
-            if !state
-                .available_audio_devices
-                .iter()
-                .any(|(n, _)| n == "auto")
-            {
-                entries.push(("auto".into(), "Default Device".into()));
-            }
-            for (name, desc) in &state.available_audio_devices {
-                let label = if desc.trim().is_empty() {
-                    name.clone()
-                } else {
-                    desc.clone()
-                };
-                entries.push((name.clone(), label));
-            }
-            let cur_dev = if state.settings.audio_device.is_empty() {
-                "auto"
-            } else {
-                state.settings.audio_device.as_str()
-            };
-            let cur_label = entries
-                .iter()
-                .find(|(n, _)| n == cur_dev)
-                .map(|(_, d)| d.as_str())
-                .unwrap_or("Default Device");
-            let labels: Vec<&str> = entries.iter().map(|(_, d)| d.as_str()).collect();
-            if let Some(idx) = flat_select_row(
-                ui,
-                tokens,
-                Id::unique("set_audio_device"),
-                "Device",
-                cur_label,
-                &labels,
-            ) {
-                if let Some((dev_name, _)) = entries.get(idx) {
-                    state.settings.audio_device = dev_name.clone();
+            if tokens.skin.id == "oled-black" {
+                let mut entries: Vec<(String, String)> = Vec::new();
+                if !state
+                    .available_audio_devices
+                    .iter()
+                    .any(|(n, _)| n == "auto")
+                {
+                    entries.push(("auto".into(), "Default Device".into()));
                 }
-            }
-            hairline(ui, tokens);
+                for (name, desc) in &state.available_audio_devices {
+                    let label = if desc.trim().is_empty() {
+                        name.clone()
+                    } else {
+                        desc.clone()
+                    };
+                    entries.push((name.clone(), label));
+                }
+                let cur_dev = if state.settings.audio_device.is_empty() {
+                    "auto"
+                } else {
+                    state.settings.audio_device.as_str()
+                };
+                let cur_label = entries
+                    .iter()
+                    .find(|(n, _)| n == cur_dev)
+                    .map(|(_, d)| d.as_str())
+                    .unwrap_or("Default Device");
+                let labels: Vec<&str> = entries.iter().map(|(_, d)| d.as_str()).collect();
+                if let Some(idx) = flat_select_row(
+                    ui,
+                    tokens,
+                    Id::unique("set_audio_device"),
+                    "Device",
+                    cur_label,
+                    &labels,
+                ) {
+                    if let Some((dev_name, _)) = entries.get(idx) {
+                        state.settings.audio_device = dev_name.clone();
+                    }
+                }
+                hairline(ui, tokens);
 
+            }
             let w = ui.available_width();
             ui.allocate_ui_with_layout(vec2(w, 42.0), Layout::left_to_right(Align::Center), |ui| {
                 ui.label(
@@ -4051,6 +4053,9 @@ fn render_general_tab(
             }
             ui.add_space(16.);
             group_heading(ui, "About Valor", tokens);
+            if outline_icon_button(ui, tokens, Some(icons), None, "Suggest a feature", 156.).clicked() {
+                state.request_idea = true;
+            }
             let w = ui.available_width();
             ui.allocate_ui_with_layout(vec2(w, 42.0), Layout::left_to_right(Align::Center), |ui| {
                 let (ir, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());

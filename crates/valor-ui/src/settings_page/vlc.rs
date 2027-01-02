@@ -2744,6 +2744,11 @@ fn render_general_tab(
     ui.add_space(18.0);
 
     section_title(ui, "Startup & Updates", pal);
+    kv_row(ui, icons, pal, "Feedback", None, 36., |ui, _| {
+        if dark_button(ui, "Suggest a feature", 156., pal).clicked() {
+            state.request_idea = true;
+        }
+    });
     kv_row(
         ui,
         icons,

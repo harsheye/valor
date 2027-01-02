@@ -27,7 +27,7 @@ The chooser fills **Media filename** from the download or link. For an opaque UR
 
 With playback progress enabled, reopening the same meaningful filename restores its saved position across changed URLs. Select the same TMDB match on both handoffs to resume across different release filenames.
 
-**Send latest download** in the extension popup retries a detected download without stopping the browser transfer.
+**Send latest selection** retries the most recent selection for five minutes, or a newly detected download. For Drive, use Play in Valor from the browser to include the original browser request context. Pasting a link into Valor starts a separate request.
 
 If the popup says the host is unavailable, recheck the ID and app location, rerun the installer, and restart the browser. If the latest item disappeared after the browser worker went idle, trigger the download again. If a site returns an HTML page, an expired link or an account restriction, recheck access in the browser.
 

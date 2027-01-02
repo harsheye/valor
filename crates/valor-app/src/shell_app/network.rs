@@ -366,6 +366,21 @@ impl Network {
             if let Some(ctx) = ctx { ctx.request_repaint(); }
         });
     }
+    fn replace_pending_drive(&mut self, link: &str) {
+        if let Some(id) = remote_zip::drive::file_id(link) {
+            self.incoming.retain(|(old, _)| remote_zip::drive::file_id(old).as_ref() != Some(&id));
+        }
+    }
+
+    pub(super) fn paste(&mut self, input: String) {
+        valor_player::disk_cache::drive_event(input.trim(), "paste");
+        self.replace_pending_drive(input.trim());
+        if remote_zip::drive::file_id(input.trim()).is_some() {
+            valor_player::disk_cache::clear_request_headers(input.trim());
+        }
+        self.submit(input);
+    }
+
     pub(super) fn open(&mut self, input: String) {
         self.resume = None;
         self.submit(input);
@@ -676,6 +691,9 @@ fn handoff_row(
 fn matches_active_handoff(current: &Item, link: &str, incoming: &BrowserHandoff) -> bool {
     if current.server_kind != "network-direct" || remote_zip::url_hints_zip(link) {
         return false;
+    }
+    if let (Some(old), Some(new)) = (remote_zip::drive::file_id(&current.stream_url), remote_zip::drive::file_id(link)) {
+        return old == new && !incoming.filename.as_deref().is_some_and(|name| name.to_ascii_lowercase().ends_with(".zip"));
     }
     let fallback = valor_player::display_name_from_url(link);
     let name = incoming.filename.as_deref().unwrap_or(&fallback);
@@ -1473,7 +1491,11 @@ impl ValorShellApp {
             .map(|(i, _)| i);
         if !picker.view.initialized {
             picker.view.initialized = true;
-            if let Ok(Some(saved)) = self.db.get_kv(&picker.preference_key()) {
+            let fresh_drive = matches!(&picker.intent, PickerIntent::PlayDirect(media)
+                if remote_zip::drive::file_id(&media.url).is_some());
+            if fresh_drive {
+                picker.view.selected = 0;
+            } else if let Ok(Some(saved)) = self.db.get_kv(&picker.preference_key()) {
                 if let Some(index) = picker
                     .options
                     .iter()
@@ -2117,7 +2139,7 @@ impl ValorShellApp {
         if paste_retry {
             match clipboard::read() {
                 Ok(link) if net.enqueue_handoff => net.queue_link(link),
-                Ok(link) => net.submit(link),
+                Ok(link) => net.paste(link),
                 Err(code) => {
                     let (_, _, help) = valor_ui::playback_dialog::explain(code);
                     net.result = Some(Err(help));
@@ -2230,6 +2252,10 @@ impl ValorShellApp {
         title: Option<String>,
         media_type: Option<String>,
     ) {
+        if self.network.pending.is_some() && self.network.browser_handoff.is_some()
+            && self.network.input == url { return; }
+        self.network.replace_pending_drive(&url);
+        self.network.incoming.retain(|(pending, _)| pending != &url);
         self.network.incoming.push_back((url, BrowserHandoff { filename, tmdb_id, title, media_type }));
     }
 
@@ -2267,6 +2293,7 @@ impl ValorShellApp {
         let Some((url, handoff)) = self.network.incoming.pop_front() else { return };
         self.player_error = None;
         self.stream_bar = None;
+        valor_player::disk_cache::drive_event(&url, if refresh.is_some() { "handoff-refresh" } else { "handoff-open" });
         self.network.open_handoff(url, handoff);
         self.network.refresh_target = refresh.map(|path| (token, path));
         self.network.enqueue_handoff = enqueue;
@@ -2276,6 +2303,8 @@ impl ValorShellApp {
     fn refresh_browser_link(&mut self, token: u64, previous: PathBuf, media: DirectMedia) {
         if self.player.refresh_direct_link(token, &previous, &media.url) {
             self.record_link_refresh(&previous, media.url);
+        } else {
+            self.state.notify("Could not refresh link", "The player could not switch to the new source.");
         }
     }
 
@@ -2303,12 +2332,17 @@ impl ValorShellApp {
 
     fn enqueue_browser_items(&mut self, paths: Vec<PathBuf>) {
         if self.state.settings.skin_id == "netflix" && !playback_active(self.player.snapshot().read().state) {
+            self.community.queued(None, self.library_queue.paths.len(), paths.clone());
             self.library_queue.append(paths);
             return;
         }
-        let token = self.player.snapshot().read().token;
-        match self.player.send(PlayerCommand::Enqueue { token, paths }) {
-            Ok(()) => self.state.notify("Added to queue", "Current playback will continue."),
+        let (token, start) = {
+            let snap = self.player.snapshot();
+            let snap = snap.read();
+            (snap.token, snap.queue.len())
+        };
+        match self.player.send(PlayerCommand::Enqueue { token, paths: paths.clone() }) {
+            Ok(()) => self.community.queued(Some(token), start, paths),
             Err(error) => self.state.notify("Could not queue media", error),
         }
     }
@@ -2439,6 +2473,27 @@ mod tests {
         assert!(matches_active_handoff(&episode, new, &next));
         next.filename = Some("Orbit.S01E03.mp4".into());
         assert!(!matches_active_handoff(&episode, new, &next));
+    }
+
+    #[test]
+    fn drive_handoff_matches_file_id_before_title() {
+        let link = "https://drive.usercontent.google.com/download?id=a&uuid=old";
+        let current = handoff_row(link, "Film.mkv", None, None, None);
+        let mut next = sample_handoff();
+        next.filename = Some("Film.mkv".into());
+        assert!(matches_active_handoff(&current, &link.replace("old","new"), &next));
+        assert!(!matches_active_handoff(&current, &link.replace("id=a","id=b"), &next));
+    }
+
+    #[test]
+    fn drive_handoff_replaces_only_the_same_file() {
+        let mut net = Network::default();
+        for id in ["a", "b", "a"] {
+            net.incoming.push_back((format!("https://drive.usercontent.google.com/download?id={id}&uuid=old"),sample_handoff()));
+        }
+        net.replace_pending_drive("https://drive.usercontent.google.com/download?id=a&uuid=new");
+        assert_eq!(net.incoming.len(),1);
+        assert!(net.incoming[0].0.contains("id=b"));
     }
 
     #[test]

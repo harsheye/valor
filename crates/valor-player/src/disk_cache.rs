@@ -1926,6 +1926,9 @@ pub(crate) fn media_type(response: &ureq::http::Response<ureq::Body>) -> String 
 
 pub(crate) fn is_rate_limited_body(content_type: &str, body: &str) -> bool {
     let ct = content_type.to_ascii_lowercase();
+    if ct.contains("text/html") || ct.contains("application/xhtml+xml") {
+        return body.to_ascii_lowercase().contains("<title>google drive - quota exceeded</title>");
+    }
     if !(ct.contains("json") || ct.contains("text/plain") || ct.is_empty()) {
         return false;
     }
@@ -2445,17 +2448,36 @@ struct RequestOutcome {
     kind: OutcomeKind,
 }
 
+pub(crate) fn drive_time_ms() -> u128 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis()
+}
+
+// Only emit fixed event names and numeric transfer data. No URL, headers or bodies.
+pub fn drive_event(url: &str, event: &'static str) {
+    if std::env::var_os("VALOR_DRIVE_TRACE").is_some() && crate::remote_zip::drive::file_id(url).is_some() {
+        eprintln!("valor-drive {} {event}", crate::disk_cache::drive_time_ms());
+    }
+}
+
 struct RequestLogGuard {
+    drive: bool,
     req: Arc<ActiveRequest>,
     end_reason: &'static str,
 }
 
 impl Drop for RequestLogGuard {
     fn drop(&mut self) {
-        if std::env::var_os("VALOR_REMOTE_TRACE").is_none() { return; }
+        if !self.drive && std::env::var_os("VALOR_REMOTE_TRACE").is_none() { return; }
         let status = self.req.status.load(Ordering::Acquire);
         let fb = self.req.first_byte_ms.load(Ordering::Acquire);
         let bytes = self.req.bytes.load(Ordering::Acquire);
+        if self.drive {
+            let elapsed = self.req.started_at.elapsed().as_millis().max(1);
+            let bps = bytes as u128 * 1000 / elapsed;
+            eprintln!("valor-drive {} range={}+{} status={status} first_ms={:?} bytes={bytes} elapsed_ms={elapsed} bytes_per_sec={bps} result={}",
+                crate::disk_cache::drive_time_ms(), self.req.start, self.req.len, (fb != u64::MAX).then_some(fb), self.end_reason);
+            return;
+        }
         eprintln!(
             "disk_cache: req id={} start={} length={} status={} first_byte_ms={} bytes={} end_reason={}",
             self.req.id,
@@ -3033,6 +3055,7 @@ async fn run_segment_request(
 ) {
     let _active_meter = shared.meter.begin();
     let mut log_guard = RequestLogGuard {
+        drive: std::env::var_os("VALOR_DRIVE_TRACE").is_some() && crate::remote_zip::drive::file_id(&url).is_some(),
         req: req_state.clone(),
         end_reason: "stopped",
     };
@@ -3143,7 +3166,9 @@ async fn fetch_segment(
     if matches!(status, 404 | 410) {
         return Err(("unavailable", OutcomeKind::Unavailable("VAL-104")));
     }
-    if status == 403 {
+    let html = status == 200 && response.headers().get("content-type")
+        .and_then(|v| v.to_str().ok()).is_some_and(|ct| ct.to_ascii_lowercase().starts_with("text/html"));
+    if status == 403 || html {
         let retry_after = response
             .headers()
             .get("retry-after")
@@ -3173,6 +3198,9 @@ async fn fetch_segment(
             return Err(("hotlink", OutcomeKind::Unavailable("VAL-116")));
         }
         let rate_limited = retry_after.is_some() || is_rate_limited_body(&ct, &body);
+        if html {
+            return Err(("html", OutcomeKind::Unavailable(if rate_limited { "VAL-115" } else { "VAL-102" })));
+        }
         return Err((
             "forbidden",
             OutcomeKind::Forbidden {
@@ -3391,7 +3419,12 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
             let req = config.build()
                 .header("Accept-Encoding", "identity")
                 .header("Range", range);
-            apply_ureq_headers(req, url, target).call()
+            let result = apply_ureq_headers(req, url, target).call();
+            if std::env::var_os("VALOR_DRIVE_TRACE").is_some() && crate::remote_zip::drive::file_id(url).is_some() {
+                eprintln!("valor-drive {} startup start={at} end={end:?} status={}",
+                    crate::disk_cache::drive_time_ms(), result.as_ref().map_or(0, |r| r.status().as_u16()));
+            }
+            result
         };
         let reject = |code| {
             let mut state = shared.state.lock();
@@ -3438,6 +3471,10 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
             }
         };
         if matches!(media_type(&response).as_str(), "text/html" | "application/xhtml+xml") {
+            if crate::remote_zip::drive::file_id(url).is_some()
+                && forbidden_issue("text/html", &mut response) == "VAL-115" {
+                return Err(reject("VAL-115"));
+            }
             let history = response.get_redirect_history().unwrap_or_default();
             (source, response) = resolve_page(history, |target| request(target, Some(at))).map_err(reject)?;
             shared.state.lock().redirect = Some(source.clone());
@@ -5855,6 +5892,18 @@ mod tests {
         pool.success_since_throttle = true;
         pool.maybe_recover_limit(now + THROTTLE_RECOVERY + Duration::from_secs(1));
         assert_eq!(pool.conn_limit, 3, "must not exceed 403-discovered conn_cap");
+    }
+
+    #[test]
+    fn drive_handoff_retains_context_until_manual_paste() {
+        let url = "https://drive.usercontent.google.com/download?id=test&confirm=t&uuid=fresh&at=a%3Ab";
+        set_request_headers(url, RequestHeaders { referer: Some("https://example.org".into()),
+            user_agent: Some("Mock".into()), ..Default::default() }).unwrap();
+        assert_eq!(request_headers_for(url, url).unwrap().user_agent.as_deref(), Some("Mock"));
+        let rotated = url.replace("fresh", "rotated");
+        assert!(request_headers_for(&rotated, &rotated).is_none());
+        clear_request_headers(url);
+        assert!(request_headers_for(url, url).is_none());
     }
 
     #[test]
