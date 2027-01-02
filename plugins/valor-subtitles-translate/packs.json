@@ -1,0 +1,164 @@
+{
+  "en-fr": {
+    "repo": "manancode/opus-mt-en-fr-ctranslate2-android",
+    "revision": "0f178fafba1269d603f365850c5b891e72a59db4",
+    "license": "Apache-2.0",
+    "files": {
+      "config.json": [
+        223,
+        "8f6496adfc930cbfecbe8281112197705c488fab47d34b4829b06d7f478909af"
+      ],
+      "model.bin": [
+        76714395,
+        "236b63e3029611a328693d704067ebdd75b800e5b3011cdec3dad4287fd29a36"
+      ],
+      "shared_vocabulary.json": [
+        1052697,
+        "a157eb51a42817dd1ae4bc46cecf66e591ab32641df936da292bd09f2728631b"
+      ],
+      "source.spm": [
+        778395,
+        "173e9f493a668fe396d599e28d414a201193094e6ffd7a4678e5aab0f6d3d838"
+      ],
+      "target.spm": [
+        802397,
+        "78d0e717c77053f1c4b856d8661d9cb87c64f083a35418c087b9146300e4f585"
+      ]
+    }
+  },
+  "fr-en": {
+    "repo": "manancode/opus-mt-fr-en-ctranslate2-android",
+    "revision": "bc6e31a3c68b52f5b87a5a00707a9c7c0c7c3a8c",
+    "license": "Apache-2.0",
+    "files": {
+      "config.json": [
+        223,
+        "8f6496adfc930cbfecbe8281112197705c488fab47d34b4829b06d7f478909af"
+      ],
+      "model.bin": [
+        76714395,
+        "8c070c110a94dca4693be7c93ecbfdd09bce99eefbf902b1e7b45cbea2a10fd4"
+      ],
+      "shared_vocabulary.json": [
+        1052697,
+        "a157eb51a42817dd1ae4bc46cecf66e591ab32641df936da292bd09f2728631b"
+      ],
+      "source.spm": [
+        802397,
+        "78d0e717c77053f1c4b856d8661d9cb87c64f083a35418c087b9146300e4f585"
+      ],
+      "target.spm": [
+        778395,
+        "173e9f493a668fe396d599e28d414a201193094e6ffd7a4678e5aab0f6d3d838"
+      ]
+    }
+  },
+  "en-hi": {
+    "repo": "manancode/opus-mt-en-hi-ctranslate2-android",
+    "revision": "17cce1395c7b9f75e07a0778cfd00c982a79ec53",
+    "license": "Apache-2.0",
+    "files": {
+      "config.json": [
+        223,
+        "8f6496adfc930cbfecbe8281112197705c488fab47d34b4829b06d7f478909af"
+      ],
+      "model.bin": [
+        77981115,
+        "29c1207b3ee52185d4e2cc8333d7a1d9b277b103747b9e0c1efbfc29828f6250"
+      ],
+      "shared_vocabulary.json": [
+        1799187,
+        "076550916e3005e2d5d2255b918d56b77b0b125f837f92a927c972a7d532defb"
+      ],
+      "source.spm": [
+        812240,
+        "fd4e951487aed00bae6a6c2ee4ef5d8d1db05fd098b19b608046c9334b58d24d"
+      ],
+      "target.spm": [
+        1067935,
+        "f5529d3a72f8c1d5f7e357f1b6fd30e3cf58f6e1ba0401db135a118ac92f4a76"
+      ]
+    }
+  },
+  "hi-en": {
+    "repo": "manancode/opus-mt-hi-en-ctranslate2-android",
+    "revision": "bbc44f011f8c05cb11d8bce808305bb1e6380183",
+    "license": "Apache-2.0",
+    "files": {
+      "config.json": [
+        223,
+        "8f6496adfc930cbfecbe8281112197705c488fab47d34b4829b06d7f478909af"
+      ],
+      "model.bin": [
+        77553155,
+        "d6230c2d1789548608efcc79e93fd34e04e8b3204c61e2ddd8e14c15c12d10f9"
+      ],
+      "shared_vocabulary.json": [
+        1762919,
+        "8a3899651f1e77c19851fb9981981b7fc02c72e7e53cbed6458d1be051cdd581"
+      ],
+      "source.spm": [
+        1057690,
+        "dd20c408ec4568361d32b41080e3f6fa5b82895135bd25c2747b2c145e42d07b"
+      ],
+      "target.spm": [
+        813128,
+        "5e29ae4dc88885934c6c9de3aa93755484485d8b4eb545ee5f46821621c11671"
+      ]
+    }
+  },
+  "en-es": {
+    "repo": "manancode/opus-mt-en-es-ctranslate2-android",
+    "revision": "48e9476d8298d0b29f2f1d315a3e650399ae5abc",
+    "license": "Apache-2.0",
+    "files": {
+      "config.json": [
+        223,
+        "8f6496adfc930cbfecbe8281112197705c488fab47d34b4829b06d7f478909af"
+      ],
+      "model.bin": [
+        79567635,
+        "30c5c2de08329c61860777fbe471e2dd413f64adbde543b2848b5ac3b5d6f865"
+      ],
+      "shared_vocabulary.json": [
+        1276136,
+        "040e48c9d00734f48506e052695837720bd1f6aa01c70636cde83038362baf19"
+      ],
+      "source.spm": [
+        801636,
+        "4dd547c24816a335e7b0b2e63376a8f1b3cbfc671eda5ab808dd44fdadaa8791"
+      ],
+      "target.spm": [
+        825924,
+        "e236ee6d866b635c0142114f8647f39831f9d92534aa2aad75c942f6a78ad0e3"
+      ]
+    }
+  },
+  "en-ru": {
+    "repo": "manancode/opus-mt-en-ru-ctranslate2-android",
+    "revision": "8693481face72247976d2a7da8610ed4c75d9e83",
+    "license": "Apache-2.0",
+    "files": {
+      "config.json": [
+        223,
+        "8f6496adfc930cbfecbe8281112197705c488fab47d34b4829b06d7f478909af"
+      ],
+      "model.bin": [
+        78276475,
+        "f5ae1da30bcb61e877c549be8fb5a434193893eb97509ccd0b954465f9a8f80c"
+      ],
+      "shared_vocabulary.json": [
+        2300269,
+        "bf1812383ed402163a2ed1b553e175e7db96a54ed68b6c15566018fdf945ed99"
+      ],
+      "source.spm": [
+        802781,
+        "16bebef1389a0b8ab452772c4e35b9e605e5713f8ac7baa71ca701394eaa086d"
+      ],
+      "target.spm": [
+        1080169,
+        "745998e51ba5b058e38b7ac7765c25c43ed5c1c39cc92b27163b9b2e323c9d7c"
+      ]
+    }
+  }
+}

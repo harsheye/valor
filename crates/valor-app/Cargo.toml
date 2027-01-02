@@ -5,6 +5,7 @@ edition.workspace = true
 license-file.workspace = true
 
 [dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "net", "process", "io-util", "time", "sync", "macros"] }
 percent-encoding = "2"
 raw-window-handle = "0.6"
 discord-rich-presence = "1.2"
@@ -83,4 +84,3 @@ cc = "1"
 
 [dev-dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
-tokio = { version = "1", features = ["rt-multi-thread", "net"] }

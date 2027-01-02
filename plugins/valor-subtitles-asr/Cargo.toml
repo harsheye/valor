@@ -1,0 +1,23 @@
+[package]
+name = "valor-subtitles-asr"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+csv = "1"
+directories = "6"
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "macros", "signal", "time"] }
+flate2 = "1"
+tinyasr = { path = "vendor/tinyasr" }
+
+[profile.dev.package.tinyasr]
+opt-level = 3
+
+[workspace]
+exclude = ["vendor/tinyasr"]

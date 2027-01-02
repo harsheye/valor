@@ -21,6 +21,7 @@ mod updates;
 mod episode_mapping;
 mod music;
 mod track_popup;
+mod asr;
 mod community;
 #[cfg(target_os = "macos")]
 mod playback_priority;
@@ -236,6 +237,7 @@ pub struct ValorShellApp {
     music: music::Music,
     community: community::Popups,
     track_popup: track_popup::TrackPopup,
+    asr: asr::Captions,
     player: PlayerService,
     playback_power: crate::power::PowerWakeLock,
     hero_preview: valor_player::HeroPreviewService,
@@ -1082,6 +1084,7 @@ impl ValorShellApp {
             music: music::Music::new(db.clone()),
             community: community::Popups::load(db_path.with_file_name("community.json")),
             track_popup: Default::default(),
+            asr: Default::default(),
             lan: lan::Scheduler::new(db.clone()),
             db,
             state,
@@ -4919,6 +4922,7 @@ impl eframe::App for ValorShellApp {
         let fill = player_transition(&ctx, "cinema_fill",
             self.player_ui.cinema_zoom == CinemaZoom::Fill, reduced);
         let mini_video_active = available && (mini_requested || mini_t > 0.);
+        self.asr.update(&snapshot);
         let in_player = snapshot.state != PlaybackState::Idle && !mini_video_active;
         #[cfg(target_os = "macos")]
         wallpaper::show(&ctx, &self.state.settings, &snapshot);
@@ -6080,6 +6084,9 @@ impl eframe::App for ValorShellApp {
                 &mut send,
                 Some(&mut artwork),
             );
+            if !waiting && pip_dim == 0.0 {
+                self.asr.show(&mut player_ui, video_rect, &snapshot, self.player_ui.overlays_visible);
+            }
             if waiting && snapshot.video_width > 0 && player_error_display.is_none() {
                 let art = self.opening_art.as_ref().and_then(|fp| self.state.tmdb_library_details.get(fp));
                 if let Some(path) = art.and_then(|info| info.backdrop_path.as_ref().or(info.poster_path.as_ref())) {
