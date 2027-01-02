@@ -13,7 +13,7 @@ target/release/valor-subtitles-translate models install en-fr
 target/release/valor-subtitles-translate models verify en-fr
 ```
 
-For local development, set VALOR_TRANSLATE_PLUGIN to the absolute executable path in the environment of the new Rusti process. For normal discovery put the executable next to valor-subtitles-asr in the local application data directory under Valor/plugins/ai-subtitles. On macOS this is ~/Library/Application Support/Valor/plugins/ai-subtitles. On Windows use LocalAppData and .exe extensions. Restart Rusti. The player needs its separate ASR plugin and an installed speech model.
+For local development, set VALOR_TRANSLATE_PLUGIN to the absolute executable path in the environment of the new Rusti process. For normal installation, use **Settings → Integrations → Add plugin**. See the [build and installation guide](../README.md) for executable paths and model setup. The player needs its separate ASR plugin and an installed speech model.
 
 Start AI subtitles on a video without subtitles. After the source language resolves, open the AI subtitles panel and select a target with an installed pack. Choose Original, Translated or Both. Stop translation unloads the worker. Pending or unavailable translations fall back to the original. SRT and WebVTT export in the player remains for the original captions.
 

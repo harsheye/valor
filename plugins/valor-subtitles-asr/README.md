@@ -1,6 +1,6 @@
 # valor-subtitles-asr
 
-Optional Rusti plugin. Includes native TinyASR, a local PCM service and model management. Build with a recent stable Rust toolchain.
+See the [Valor plugin guide](../README.md) for release builds and installation through Settings. This optional plugin runs locally. Includes native TinyASR, a local PCM service and model management. Build with a recent stable Rust toolchain.
 
 ```sh
 cargo build --locked
