@@ -1,0 +1,81 @@
+English|Español|Français|Deutsch|Italiano|Português|Nederlands|Polski|Türkçe|Русский|Українська|Svenska|Bahasa Indonesia
+Home|Inicio|Accueil|Startseite|Inizio|Início|Start|Główna|Ana sayfa|Главная|Головна|Hem|Beranda
+Library|Biblioteca|Bibliothèque|Mediathek|Raccolta|Biblioteca|Bibliotheek|Biblioteka|Kitaplık|Медиатека|Медіатека|Bibliotek|Pustaka
+Movies|Películas|Films|Filme|Film|Filmes|Films|Filmy|Filmler|Фильмы|Фільми|Filmer|Film
+Series|Series|Séries|Serien|Serie|Séries|Series|Seriale|Diziler|Сериалы|Серіали|Serier|Serial
+Videos|Vídeos|Vidéos|Videos|Video|Vídeos|Video's|Filmy wideo|Videolar|Видео|Відео|Videor|Video
+Music|Música|Musique|Musik|Musica|Música|Muziek|Muzyka|Müzik|Музыка|Музика|Musik|Musik
+Playlists|Listas|Listes de lecture|Wiedergabelisten|Playlist|Listas|Afspeellijsten|Playlisty|Çalma listeleri|Плейлисты|Плейлисти|Spellistor|Daftar putar
+History|Historial|Historique|Verlauf|Cronologia|Histórico|Geschiedenis|Historia|Geçmiş|История|Історія|Historik|Riwayat
+Settings|Ajustes|Paramètres|Einstellungen|Impostazioni|Configurações|Instellingen|Ustawienia|Ayarlar|Настройки|Налаштування|Inställningar|Pengaturan
+Search|Buscar|Rechercher|Suchen|Cerca|Pesquisar|Zoeken|Szukaj|Ara|Поиск|Пошук|Sök|Cari
+Network|Red|Réseau|Netzwerk|Rete|Rede|Netwerk|Sieć|Ağ|Сеть|Мережа|Nätverk|Jaringan
+Folders|Carpetas|Dossiers|Ordner|Cartelle|Pastas|Mappen|Foldery|Klasörler|Папки|Папки|Mappar|Folder
+Add item|Añadir elemento|Ajouter un élément|Eintrag hinzufügen|Aggiungi elemento|Adicionar item|Item toevoegen|Dodaj element|Öğe ekle|Добавить|Додати|Lägg till objekt|Tambah item
+General|General|Général|Allgemein|Generale|Geral|Algemeen|Ogólne|Genel|Общие|Загальні|Allmänt|Umum
+Interface language|Idioma de la interfaz|Langue de l’interface|Oberflächensprache|Lingua interfaccia|Idioma da interface|Interfacetaal|Język interfejsu|Arayüz dili|Язык интерфейса|Мова інтерфейсу|Gränssnittsspråk|Bahasa antarmuka
+Appearance|Apariencia|Apparence|Darstellung|Aspetto|Aparência|Uiterlijk|Wygląd|Görünüm|Оформление|Оформлення|Utseende|Tampilan
+Playback|Reproducción|Lecture|Wiedergabe|Riproduzione|Reprodução|Afspelen|Odtwarzanie|Oynatma|Воспроизведение|Відтворення|Uppspelning|Pemutaran
+Picture|Imagen|Image|Bild|Immagine|Imagem|Beeld|Obraz|Görüntü|Изображение|Зображення|Bild|Gambar
+Audio|Audio|Audio|Audio|Audio|Áudio|Audio|Dźwięk|Ses|Звук|Звук|Ljud|Audio
+Subtitles|Subtítulos|Sous-titres|Untertitel|Sottotitoli|Legendas|Ondertitels|Napisy|Altyazılar|Субтитры|Субтитри|Undertexter|Takarir
+Streaming|Transmisión|Diffusion|Streaming|Streaming|Transmissão|Streaming|Transmisja|Akış|Трансляция|Трансляція|Strömning|Streaming
+Integrations|Integraciones|Intégrations|Integrationen|Integrazioni|Integrações|Integraties|Integracje|Entegrasyonlar|Интеграции|Інтеграції|Integrationer|Integrasi
+Permissions|Permisos|Autorisations|Berechtigungen|Permessi|Permissões|Machtigingen|Uprawnienia|İzinler|Разрешения|Дозволи|Behörigheter|Izin
+Privacy|Privacidad|Confidentialité|Datenschutz|Privacy|Privacidade|Privacy|Prywatność|Gizlilik|Приватность|Приватність|Integritet|Privasi
+Text size|Tamaño de texto|Taille du texte|Textgröße|Dimensione testo|Tamanho do texto|Tekstgrootte|Rozmiar tekstu|Metin boyutu|Размер текста|Розмір тексту|Textstorlek|Ukuran teks
+About Valor|Acerca de Valor|À propos de Valor|Über Valor|Info su Valor|Sobre o Valor|Over Valor|O Valor|Valor hakkında|О Valor|Про Valor|Om Valor|Tentang Valor
+Play|Reproducir|Lire|Abspielen|Riproduci|Reproduzir|Afspelen|Odtwórz|Oynat|Воспроизвести|Відтворити|Spela|Putar
+Pause|Pausar|Pause|Pause|Pausa|Pausar|Pauzeren|Wstrzymaj|Duraklat|Пауза|Пауза|Pausa|Jeda
+Stop|Detener|Arrêter|Stopp|Interrompi|Parar|Stoppen|Zatrzymaj|Durdur|Остановить|Зупинити|Stoppa|Berhenti
+Resume|Reanudar|Reprendre|Fortsetzen|Riprendi|Retomar|Hervatten|Wznów|Sürdür|Продолжить|Продовжити|Återuppta|Lanjutkan
+Next|Siguiente|Suivant|Weiter|Avanti|Próximo|Volgende|Następny|Sonraki|Далее|Далі|Nästa|Berikutnya
+Previous|Anterior|Précédent|Zurück|Precedente|Anterior|Vorige|Poprzedni|Önceki|Назад|Назад|Föregående|Sebelumnya
+Volume|Volumen|Volume|Lautstärke|Volume|Volume|Volume|Głośność|Ses düzeyi|Громкость|Гучність|Volym|Volume
+Mute|Silenciar|Couper le son|Stummschalten|Disattiva audio|Silenciar|Dempen|Wycisz|Sessize al|Выключить звук|Вимкнути звук|Stäng av ljud|Bisukan
+Unmute|Activar sonido|Réactiver le son|Ton einschalten|Attiva audio|Ativar som|Geluid aan|Włącz dźwięk|Sesi aç|Включить звук|Увімкнути звук|Slå på ljud|Aktifkan suara
+Fullscreen|Pantalla completa|Plein écran|Vollbild|Schermo intero|Tela cheia|Volledig scherm|Pełny ekran|Tam ekran|На весь экран|На весь екран|Helskärm|Layar penuh
+Queue|Cola|File d’attente|Warteschlange|Coda|Fila|Wachtrij|Kolejka|Sıra|Очередь|Черга|Kö|Antrean
+Add to queue|Añadir a la cola|Ajouter à la file|Zur Warteschlange|Aggiungi alla coda|Adicionar à fila|In wachtrij zetten|Dodaj do kolejki|Sıraya ekle|Добавить в очередь|Додати до черги|Lägg till i kön|Tambah ke antrean
+Continue Watching|Seguir viendo|Continuer à regarder|Weiterschauen|Continua a guardare|Continuar assistindo|Verder kijken|Oglądaj dalej|İzlemeye devam et|Продолжить просмотр|Продовжити перегляд|Fortsätt titta|Lanjutkan menonton
+Back|Atrás|Retour|Zurück|Indietro|Voltar|Terug|Wstecz|Geri|Назад|Назад|Tillbaka|Kembali
+Cancel|Cancelar|Annuler|Abbrechen|Annulla|Cancelar|Annuleren|Anuluj|İptal|Отмена|Скасувати|Avbryt|Batal
+Save|Guardar|Enregistrer|Speichern|Salva|Salvar|Opslaan|Zapisz|Kaydet|Сохранить|Зберегти|Spara|Simpan
+Close|Cerrar|Fermer|Schließen|Chiudi|Fechar|Sluiten|Zamknij|Kapat|Закрыть|Закрити|Stäng|Tutup
+Open|Abrir|Ouvrir|Öffnen|Apri|Abrir|Openen|Otwórz|Aç|Открыть|Відкрити|Öppna|Buka
+Delete|Eliminar|Supprimer|Löschen|Elimina|Excluir|Verwijderen|Usuń|Sil|Удалить|Видалити|Ta bort|Hapus
+Remove|Quitar|Retirer|Entfernen|Rimuovi|Remover|Verwijderen|Usuń|Kaldır|Убрать|Прибрати|Ta bort|Hapus
+Add|Añadir|Ajouter|Hinzufügen|Aggiungi|Adicionar|Toevoegen|Dodaj|Ekle|Добавить|Додати|Lägg till|Tambah
+Edit|Editar|Modifier|Bearbeiten|Modifica|Editar|Bewerken|Edytuj|Düzenle|Изменить|Змінити|Redigera|Edit
+Reset|Restablecer|Réinitialiser|Zurücksetzen|Ripristina|Redefinir|Herstellen|Resetuj|Sıfırla|Сбросить|Скинути|Återställ|Atur ulang
+Apply|Aplicar|Appliquer|Anwenden|Applica|Aplicar|Toepassen|Zastosuj|Uygula|Применить|Застосувати|Tillämpa|Terapkan
+Done|Listo|Terminé|Fertig|Fine|Concluído|Klaar|Gotowe|Bitti|Готово|Готово|Klar|Selesai
+Download|Descargar|Télécharger|Herunterladen|Scarica|Baixar|Downloaden|Pobierz|İndir|Скачать|Завантажити|Hämta|Unduh
+Retry|Reintentar|Réessayer|Erneut versuchen|Riprova|Tentar de novo|Opnieuw proberen|Ponów|Yeniden dene|Повторить|Повторити|Försök igen|Coba lagi
+Language|Idioma|Langue|Sprache|Lingua|Idioma|Taal|Język|Dil|Язык|Мова|Språk|Bahasa
+Window|Ventana|Fenêtre|Fenster|Finestra|Janela|Venster|Okno|Pencere|Окно|Вікно|Fönster|Jendela
+Interface theme|Tema de la interfaz|Thème de l’interface|Design|Tema interfaccia|Tema da interface|Interfacethema|Motyw interfejsu|Arayüz teması|Тема интерфейса|Тема інтерфейсу|Gränssnittstema|Tema antarmuka
+Reduce motion|Reducir movimiento|Réduire les animations|Bewegung reduzieren|Riduci movimento|Reduzir movimento|Minder beweging|Ogranicz ruch|Hareketi azalt|Уменьшить движение|Зменшити рух|Minska rörelse|Kurangi gerakan
+Video|Vídeo|Vidéo|Video|Video|Vídeo|Video|Wideo|Video|Видео|Відео|Video|Video
+Always on top|Siempre encima|Toujours au premier plan|Immer im Vordergrund|Sempre in primo piano|Sempre em primeiro plano|Altijd bovenaan|Zawsze na wierzchu|Her zaman üstte|Поверх всех окон|Поверх усіх вікон|Alltid överst|Selalu di atas
+Automation|Automatización|Automatisation|Automatisierung|Automazione|Automação|Automatisering|Automatyzacja|Otomasyon|Автоматизация|Автоматизація|Automatisering|Otomatisasi
+Resume playback|Reanudar reproducción|Reprendre la lecture|Wiedergabe fortsetzen|Riprendi riproduzione|Retomar reprodução|Afspelen hervatten|Wznów odtwarzanie|Oynatmayı sürdür|Продолжить воспроизведение|Продовжити відтворення|Återuppta uppspelning|Lanjutkan pemutaran
+Play next episode|Reproducir siguiente episodio|Lire l’épisode suivant|Nächste Folge abspielen|Riproduci episodio successivo|Reproduzir próximo episódio|Volgende aflevering afspelen|Odtwórz kolejny odcinek|Sonraki bölümü oynat|Включить следующую серию|Увімкнути наступну серію|Spela nästa avsnitt|Putar episode berikutnya
+Skip intros|Saltar introducciones|Passer les intros|Vorspann überspringen|Salta introduzioni|Pular aberturas|Intro’s overslaan|Pomijaj intro|Girişleri atla|Пропускать заставки|Пропускати заставки|Hoppa över intro|Lewati intro
+Skip outros|Saltar créditos|Passer le générique|Abspann überspringen|Salta titoli di coda|Pular créditos|Aftiteling overslaan|Pomijaj napisy końcowe|Kapanışı atla|Пропускать титры|Пропускати титри|Hoppa över eftertexter|Lewati penutup
+Audio output|Salida de audio|Sortie audio|Audioausgabe|Uscita audio|Saída de áudio|Audio-uitvoer|Wyjście audio|Ses çıkışı|Вывод звука|Виведення звуку|Ljudutgång|Keluaran audio
+Start muted|Iniciar sin sonido|Démarrer sans son|Stumm starten|Avvia senza audio|Iniciar sem som|Gedempt starten|Uruchom bez dźwięku|Sessiz başlat|Запуск без звука|Запуск без звуку|Starta utan ljud|Mulai tanpa suara
+Preferred language|Idioma preferido|Langue préférée|Bevorzugte Sprache|Lingua preferita|Idioma preferido|Voorkeurstaal|Preferowany język|Tercih edilen dil|Предпочитаемый язык|Бажана мова|Önskat språk|Bahasa pilihan
+Show subtitles|Mostrar subtítulos|Afficher les sous-titres|Untertitel anzeigen|Mostra sottotitoli|Mostrar legendas|Ondertitels tonen|Pokaż napisy|Altyazıları göster|Показывать субтитры|Показувати субтитри|Visa undertexter|Tampilkan takarir
+Local network|Red local|Réseau local|Lokales Netzwerk|Rete locale|Rede local|Lokaal netwerk|Sieć lokalna|Yerel ağ|Локальная сеть|Локальна мережа|Lokalt nätverk|Jaringan lokal
+Watched folders|Carpetas supervisadas|Dossiers surveillés|Überwachte Ordner|Cartelle monitorate|Pastas monitoradas|Bewaakte mappen|Monitorowane foldery|İzlenen klasörler|Отслеживаемые папки|Відстежувані папки|Bevakade mappar|Folder terpantau
+Shows|Series|Séries|Serien|Serie|Séries|Series|Seriale|Diziler|Сериалы|Серіали|Serier|Serial
+My List|Mi lista|Ma liste|Meine Liste|La mia lista|Minha lista|Mijn lijst|Moja lista|Listem|Мой список|Мій список|Min lista|Daftar saya
+Tracks|Pistas|Pistes|Titel|Brani|Faixas|Nummers|Utwory|Parçalar|Треки|Треки|Spår|Lagu
+Favourites|Favoritos|Favoris|Favoriten|Preferiti|Favoritos|Favorieten|Ulubione|Favoriler|Избранное|Обране|Favoriter|Favorit
+Recently added|Añadido recientemente|Ajouts récents|Zuletzt hinzugefügt|Aggiunti di recente|Adicionados recentemente|Recent toegevoegd|Ostatnio dodane|Son eklenenler|Недавно добавлено|Нещодавно додані|Nyligen tillagda|Baru ditambahkan
+View all|Ver todo|Tout voir|Alle anzeigen|Mostra tutto|Ver tudo|Alles bekijken|Zobacz wszystko|Tümünü gör|Показать все|Показати все|Visa alla|Lihat semua
+See history|Ver historial|Voir l’historique|Verlauf anzeigen|Vedi cronologia|Ver histórico|Geschiedenis bekijken|Zobacz historię|Geçmişi gör|Вся история|Уся історія|Visa historik|Lihat riwayat
+All library|Toda la biblioteca|Toute la bibliothèque|Gesamte Mediathek|Tutta la raccolta|Toda a biblioteca|Hele bibliotheek|Cała biblioteka|Tüm kitaplık|Вся медиатека|Уся медіатека|Hela biblioteket|Seluruh pustaka
+Scans & exclusions|Análisis y exclusiones|Analyses et exclusions|Scans und Ausschlüsse|Scansioni ed esclusioni|Varreduras e exclusões|Scans en uitsluitingen|Skanowanie i wykluczenia|Tarama ve hariç tutma|Сканирование и исключения|Сканування та винятки|Skanning och undantag|Pindai dan pengecualian
+Suggest a feature|Sugerir una función|Proposer une fonction|Funktion vorschlagen|Suggerisci una funzione|Sugerir recurso|Functie voorstellen|Zaproponuj funkcję|Özellik öner|Предложить функцию|Запропонувати функцію|Föreslå funktion|Usulkan fitur

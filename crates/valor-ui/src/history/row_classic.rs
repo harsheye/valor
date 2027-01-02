@@ -57,7 +57,7 @@ pub fn render_history_row(
     let resume_target = item.resolve_resume_target(&state.live_temp_links, &state.saved_torrent_links, now_unix);
     let unavailable = resume_target.as_ref().err().copied();
     let replay = item.marked_done || item.progress >= 0.90;
-    let resume_lbl = unavailable.unwrap_or(if replay { "Replay" } else { "Resume" });
+    let resume_lbl = unavailable.unwrap_or(if replay { "Replay" } else { crate::tr("Resume") });
     let resume_btn = TextButton::accent_tint(resume_lbl);
     let resume_w = resume_btn.measure_width(ui.ctx(), 14.0, scale);
 

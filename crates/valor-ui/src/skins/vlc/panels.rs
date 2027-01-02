@@ -51,7 +51,7 @@ pub(super) fn close_icon_button(ui: &mut Ui, pal: &VlcPalette) -> bool {
     );
     cresp
         .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text("Close")
+        .on_hover_text(crate::tr("Close"))
         .clicked()
 }
 
@@ -434,11 +434,11 @@ pub(super) fn saved_playlists(
     rail_ui.vertical_centered(|ui| {
         ui.spacing_mut().item_spacing.y = 8.;
         for (idx, icon, tip) in [
-            (255u8, VlcIcon::Home, "Home"),
-            (1, VlcIcon::Videos, "Videos"),
-            (2, VlcIcon::Music, "Music"),
-            (3, VlcIcon::Network, "Network"),
-            (0, VlcIcon::Playlist, "Playlists"),
+            (255u8, VlcIcon::Home, crate::tr("Home")),
+            (1, VlcIcon::Videos, crate::tr("Videos")),
+            (2, VlcIcon::Music, crate::tr("Music")),
+            (3, VlcIcon::Network, crate::tr("Network")),
+            (0, VlcIcon::Playlist, crate::tr("Playlists")),
             (4, VlcIcon::Recent, "Recent"),
         ] {
             let active = s.sidebar_section == idx;
@@ -525,12 +525,12 @@ pub(super) fn saved_playlists(
         .show(&mut pane, |ui| {
             ui.set_min_size((drawer_rect.size() - vec2(13., 20.)).max(Vec2::ZERO));
             let section_name = match s.sidebar_section {
-                255 => "Home",
-                1 => "Videos",
-                2 => "Music",
-                3 => "Network",
+                255 => crate::tr("Home"),
+                1 => crate::tr("Videos"),
+                2 => crate::tr("Music"),
+                3 => crate::tr("Network"),
                 4 => "Recent",
-                _ => "Playlists",
+                _ => crate::tr("Playlists"),
             };
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.;
@@ -765,7 +765,7 @@ pub(super) fn saved_playlists(
                         VlcIcon::Search,
                         15.,
                         s.sidebar_search_open || !s.playlist_filter.is_empty(),
-                        "Search",
+                        crate::tr("Search"),
                     ) {
                         s.sidebar_search_open = !s.sidebar_search_open;
                         if !s.sidebar_search_open {
@@ -859,7 +859,7 @@ pub(super) fn saved_playlists(
             if s.sidebar_search_open || !s.playlist_filter.is_empty() {
                 ui.add(
                     egui::TextEdit::singleline(&mut s.playlist_filter)
-                        .hint_text("Search")
+                        .hint_text(crate::tr("Search"))
                         .desired_width(f32::INFINITY),
                 );
                 ui.add_space(4.);
@@ -888,7 +888,7 @@ pub(super) fn saved_playlists(
                             if ui
                                 .horizontal(|ui| {
                                     ui.label(
-                                        RichText::new("Continue Watching")
+                                        RichText::new(crate::tr("Continue Watching"))
                                             .size(12.5)
                                             .strong()
                                             .color(pal.text_primary),
@@ -925,7 +925,7 @@ pub(super) fn saved_playlists(
                                         |ui| {
                                             if bar::icon_menu_item(
                                                 ui,
-                                                "Play",
+                                                crate::tr("Play"),
                                                 VlcIcon::Play,
                                                 pal.accent,
                                                 "",
@@ -979,7 +979,7 @@ pub(super) fn saved_playlists(
                                         |ui| {
                                             if bar::icon_menu_item(
                                                 ui,
-                                                "Play",
+                                                crate::tr("Play"),
                                                 VlcIcon::Play,
                                                 pal.accent,
                                                 "",
@@ -1101,7 +1101,7 @@ pub(super) fn saved_playlists(
                                         |ui| {
                                             if bar::icon_menu_item(
                                                 ui,
-                                                "Play",
+                                                crate::tr("Play"),
                                                 VlcIcon::Play,
                                                 pal.accent,
                                                 "",
@@ -1165,7 +1165,7 @@ pub(super) fn saved_playlists(
                         ui.painter().text(
                             add_r.left_center() + vec2(32., 0.),
                             Align2::LEFT_CENTER,
-                            "Add",
+                            crate::tr("Add"),
                             FontId::proportional(13.),
                             pal.text_primary,
                         );
@@ -1372,7 +1372,7 @@ pub(super) fn saved_playlists(
                                             ui.set_width(220.);
                                             if bar::icon_menu_item(
                                                 ui,
-                                                "Play",
+                                                crate::tr("Play"),
                                                 VlcIcon::Play,
                                                 pal.accent,
                                                 "",
@@ -1529,7 +1529,7 @@ pub(super) fn saved_playlists(
                     let mut next_view = None;
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 2.;
-                        if sidebar_action_row(ui, &pal, VlcIcon::Add, "Add") {
+                        if sidebar_action_row(ui, &pal, VlcIcon::Add, crate::tr("Add")) {
                             c.action_mut().vlc_action = Some(ShellAction::AddFolderPicker);
                         }
                         if s.sidebar_music_view.is_none() && query.is_empty() {
@@ -1649,7 +1649,7 @@ pub(super) fn saved_playlists(
                                         |ui| {
                                             if bar::icon_menu_item(
                                                 ui,
-                                                "Play",
+                                                crate::tr("Play"),
                                                 VlcIcon::Play,
                                                 pal.accent,
                                                 "",
@@ -1772,7 +1772,7 @@ pub(super) fn saved_playlists(
                                         |ui| {
                                             if bar::icon_menu_item(
                                                 ui,
-                                                "Play",
+                                                crate::tr("Play"),
                                                 VlcIcon::Play,
                                                 pal.accent,
                                                 "",
@@ -1839,7 +1839,7 @@ pub(super) fn saved_playlists(
                                     |ui| {
                                         if bar::icon_menu_item(
                                             ui,
-                                            "Play",
+                                            crate::tr("Play"),
                                             VlcIcon::Play,
                                             pal.accent,
                                             "",
@@ -1975,7 +1975,7 @@ pub(super) fn saved_playlists(
                                         Some((name.trim().to_owned(), Vec::new()));
                                     dismiss = true;
                                 }
-                                dismiss |= ui.button("Cancel").clicked();
+                                dismiss |= ui.button(crate::tr("Cancel")).clicked();
                             });
                             if dismiss {
                                 s.new_playlist = None;
@@ -2032,7 +2032,7 @@ pub(super) fn saved_playlists(
                                             ui.set_width(210.);
                                             if bar::icon_menu_item(
                                                 ui,
-                                                "Play",
+                                                crate::tr("Play"),
                                                 VlcIcon::Play,
                                                 pal.accent,
                                                 "",
@@ -2308,7 +2308,7 @@ pub(super) fn playlist(
                         ui,
                         &tk,
                         &mut s.right_panel_tab,
-                        &["Queue", "Bookmarks", "Chapters"],
+                        &[crate::tr("Queue"), "Bookmarks", "Chapters"],
                     );
                     ui.add_space(1.);
                     egui::Frame::new()
@@ -2766,7 +2766,7 @@ pub(super) fn playlist(
                                                             ui.set_width(164.);
                                                             if bar::icon_menu_item(
                                                                 ui,
-                                                                "Play",
+                                                                crate::tr("Play"),
                                                                 VlcIcon::Play,
                                                                 pal.accent,
                                                                 "",
@@ -3164,22 +3164,22 @@ pub(super) fn quick_panel(
                         let pal = palette(ui);
                         ui.allocate_ui_with_layout(vec2(width, 50.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             ui.add_space(20.);
-                            if borderless_icon_button(ui, &pal, VlcIcon::Back, 18., false, "Back") {
+                            if borderless_icon_button(ui, &pal, VlcIcon::Back, 18., false, crate::tr("Back")) {
                                 s.quick_advanced = None;
                             }
-                            let tab = ["Playback", "Video", "Audio", "Subtitles"][s.quick_panel_tab as usize];
+                            let tab = [crate::tr("Playback"), "Video", crate::tr("Audio"), crate::tr("Subtitles")][s.quick_panel_tab as usize];
                             ui.label(RichText::new(format!("Advanced {tab}")).font(fonts::inter_medium(16.)).color(tk.fg_a1));
                         });
                     } else if tracks {
                         let mut tab = s.quick_panel_tab - 4;
-                        panel_tabs(ui, &tk, &mut tab, &["Video", "Audio", "Subtitles"]);
+                        panel_tabs(ui, &tk, &mut tab, &["Video", crate::tr("Audio"), crate::tr("Subtitles")]);
                         s.quick_panel_tab = tab + 4;
                     } else {
                         panel_tabs(
                             ui,
                             &tk,
                             &mut s.quick_panel_tab,
-                            &["Playback", "Video", "Audio", "Subtitles"],
+                            &[crate::tr("Playback"), "Video", crate::tr("Audio"), crate::tr("Subtitles")],
                         );
                     }
                     ui.add_space(1.);

@@ -480,7 +480,7 @@ fn settings(ui: &mut Ui, draft: &mut ShareModalState) {
     let access = segments(
         ui,
         draft.access.as_str(),
-        &[("open", "Network"), ("password", "Password"), ("private", "Direct")],
+        &[("open", crate::tr("Network")), ("password", "Password"), ("private", "Direct")],
     );
     if draft.access != access {
         draft.access = access.to_owned();
@@ -610,7 +610,7 @@ pub(super) fn show(
                     ui.painter().rect_filled(cancel, 6, tk.bg_a2);
                 }
                 crate::skins::vlc::icons::draw_svg_icon(ui.painter(), cancel.center(), 32., tokens.danger_text, "close");
-                close = hit.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Cancel").clicked();
+                close = hit.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(crate::tr("Cancel")).clicked();
                 let narrow = bar.width() < 320.;
                 let create = if narrow {
                     ui.allocate_exact_size(vec2(bar.width(), 36.), Sense::hover()).0
@@ -648,7 +648,7 @@ pub(super) fn show(
             ui.horizontal(|ui| {
                 ui.allocate_ui_with_layout(vec2(ui.available_width()-if theme.is_some() { 0. } else { 52. },44.),Layout::top_down(Align::Min),|ui|{
                     let active = if matches!(draft.scope_kind.as_str(),"folder"|"item") {draft.scope_kind.as_str()} else {"all"};
-                    let tab=segments(ui,active,&[("all","Library"),("folder","Folder"),("item","File")]);
+                    let tab=segments(ui,active,&[("all",crate::tr("Library")),("folder","Folder"),("item","File")]);
                     if tab!=active {scope=if tab=="all" {"movies"} else {tab}.to_owned();}
                 });
                 if theme.is_none() { close = style::dismiss_cross(ui); }

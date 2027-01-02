@@ -109,7 +109,7 @@ pub(super) fn header(
     icons::draw_svg_icon(top.painter(), logo_r.center(), 28., Color32::WHITE, "valor-mark");
     if logo_resp
         .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text("Home")
+        .on_hover_text(crate::tr("Home"))
         .clicked()
     {
         c.action_mut().leave_to_home = true;
@@ -205,7 +205,7 @@ pub(super) fn header(
                 .path
                 .as_ref()
                 .and_then(|p| p.parent()?.file_name()?.to_str())
-                .unwrap_or("Videos"),
+                .unwrap_or(crate::tr("Videos")),
             fonts::inter_regular(14.),
             if back_resp.hovered() {
                 pal.text_primary
@@ -298,7 +298,7 @@ pub(super) fn header(
         right_ui.spacing_mut().item_spacing.x = 0.;
         for (icon, tip, kind) in [
             (VlcIcon::Close, "Close window", 0u8),
-            (VlcIcon::Fullscreen, "Fullscreen", 3),
+            (VlcIcon::Fullscreen, crate::tr("Fullscreen"), 3),
             (VlcIcon::Maximize, "Maximize", 2),
             (VlcIcon::Minimize, "Minimize", 1),
         ] {
@@ -468,7 +468,7 @@ pub(super) fn context(
 
     if icon_menu_item(
         ui,
-        if c.playing { "Pause" } else { "Play" },
+        if c.playing { crate::tr("Pause") } else { crate::tr("Play") },
         if c.playing {
             VlcIcon::Pause
         } else {
@@ -479,7 +479,7 @@ pub(super) fn context(
     ) {
         c.toggle();
     }
-    if icon_menu_item(ui, "Stop", VlcIcon::Stop, pal.accent, "S") {
+    if icon_menu_item(ui, crate::tr("Stop"), VlcIcon::Stop, pal.accent, "S") {
         c.exit();
     }
     if icon_menu_item(ui, "Previous Item", VlcIcon::Prev, pal.accent, "P") {
@@ -513,13 +513,13 @@ pub(super) fn context(
     ) {
         s.toggle_chrome(c);
     }
-    icon_submenu(ui, "Playback", VlcIcon::Playback, pal.icon_default, |ui| {
+    icon_submenu(ui, crate::tr("Playback"), VlcIcon::Playback, pal.icon_default, |ui| {
         menus::menu_playback_compact(ui, c, s);
     });
     icon_submenu(ui, "Video", VlcIcon::Video, pal.icon_default, |ui| {
         menus::menu(ui, "Video", c, s, opened);
     });
-    icon_submenu(ui, "Audio", VlcIcon::Audio, pal.accent, |ui| {
+    icon_submenu(ui, crate::tr("Audio"), VlcIcon::Audio, pal.accent, |ui| {
         menus::menu(ui, "Audio", c, s, opened);
     });
     icon_submenu(
@@ -962,7 +962,7 @@ pub(super) fn controls(
             } else {
                 VlcIcon::VolumeHigh
             },
-            "Mute",
+            crate::tr("Mute"),
             false,
         ) {
             c.set_muted(!c.muted);
@@ -1344,14 +1344,14 @@ pub(super) fn controls(
             600.,
             if wide { 127. } else { 156. },
             VlcIcon::Subtitles,
-            "Subtitles",
+            crate::tr("Subtitles"),
             6,
         ),
         (
             680.,
             if wide { 169. } else { 190. },
             VlcIcon::Audio,
-            "Audio",
+            crate::tr("Audio"),
             5,
         ),
     ] {
@@ -1379,7 +1379,7 @@ pub(super) fn controls(
         } else {
             VlcIcon::VolumeHigh
         };
-        if key(ui, mute_x, vol_icon, "Mute", c.muted) {
+        if key(ui, mute_x, vol_icon, crate::tr("Mute"), c.muted) {
             c.set_muted(!c.muted);
         }
         volume_wedge(
@@ -1482,12 +1482,12 @@ fn render_unified_control(
         _ => false,
     };
     let tip = match id {
-        "play" if c.playing => "Pause",
-        "play" => "Play",
-        "mute" if c.muted => "Unmute",
-        "mute" => "Mute",
+        "play" if c.playing => crate::tr("Pause"),
+        "play" => crate::tr("Play"),
+        "mute" if c.muted => crate::tr("Unmute"),
+        "mute" => crate::tr("Mute"),
         "fullscreen" if c.fullscreen => "Exit fullscreen",
-        "fullscreen" => "Fullscreen",
+        "fullscreen" => crate::tr("Fullscreen"),
         "queue" => "Queue & Chapters",
         _ => label,
     };

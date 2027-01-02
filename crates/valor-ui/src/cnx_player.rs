@@ -727,7 +727,7 @@ pub fn show_cnx_player(
         draw_cnx_icon(ui.painter(), Rect::from_center_size(exp_r.center(), vec2(13.0, 13.0)), CnxIcon::Fullscreen, TEXT_PRIMARY, 1.75);
         if exp_resp.clicked() { action.toggle_pip = true; }
 
-        let c_resp = ui.allocate_rect(close_r, Sense::click()).on_hover_text("Close");
+        let c_resp = ui.allocate_rect(close_r, Sense::click()).on_hover_text(crate::tr("Close"));
         if c_resp.hovered() { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
         ui.painter().rect_filled(close_r, CornerRadius::same(8), Color32::from_rgba_unmultiplied(26, 22, 19, 190));
         draw_cnx_icon(ui.painter(), Rect::from_center_size(close_r.center(), vec2(12.0, 12.0)), CnxIcon::CloseX, TEXT_PRIMARY, 1.75);
@@ -1193,7 +1193,7 @@ pub fn show_cnx_player(
             (50.0, CnxIcon::Forward10, "Forward 10s", 2u8),
             (93.0, CnxIcon::Next, "Next", 3u8),
         ];
-        if !layout.is_narrow { center_btns.push((135.0, CnxIcon::StopSquare, "Stop", 4u8)); }
+        if !layout.is_narrow { center_btns.push((135.0, CnxIcon::StopSquare, crate::tr("Stop"), 4u8)); }
         for (dx, ico, tip, kind) in center_btns {
             let br = Rect::from_center_size(pos2(cx + dx, ctrl_y), vec2(40.0, 40.0));
             if cnx_icon_button(ui, Id::unique(("ctr", kind)), br, ico, 22.0, false, true, 1.0, tip).clicked() {
@@ -1573,7 +1573,7 @@ pub(crate) fn show_viewing_panel(
                         let (rr, r_resp) = ui.allocate_exact_size(vec2(60.0, 30.0), Sense::click());
                         if r_resp.hovered() { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
                         ui.painter().rect_filled(rr, CornerRadius::same(R_BTN), if r_resp.hovered() { SURFACE_HOVER } else { SURFACE_RAISED });
-                        ui.painter().text(rr.center(), Align2::CENTER_CENTER, "Reset", font_outfit_semibold(12.0), TEXT_PRIMARY);
+                        ui.painter().text(rr.center(), Align2::CENTER_CENTER, crate::tr("Reset"), font_outfit_semibold(12.0), TEXT_PRIMARY);
                         if r_resp.clicked() {
                             state.viewing_preset = "off".into();
                             state.picture_lighting = 0;
@@ -1609,7 +1609,7 @@ pub(crate) fn show_viewing_panel(
                 Id::unique("view_tabs"),
                 &[
                     (Some(CnxIcon::VideoTab), "Video"),
-                    (Some(CnxIcon::PlaybackTab), "Playback"),
+                    (Some(CnxIcon::PlaybackTab), crate::tr("Playback")),
                     (Some(CnxIcon::ChaptersTab), "Chapters"),
                     (Some(CnxIcon::InfoTab), "Info"),
                 ],
@@ -1782,7 +1782,7 @@ pub(crate) fn show_viewing_panel(
                             ui.set_height(34.0);
                             ui.label(RichText::new("Zoom").font(font_outfit_medium(12.5)).color(TEXT_PRIMARY));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if cnx_chip_button(ui, "Reset", (state.view_zoom).abs() < 0.01, false) {
+                                if cnx_chip_button(ui, crate::tr("Reset"), (state.view_zoom).abs() < 0.01, false) {
                                     state.view_zoom = 0.0;
                                     view_changed = true;
                                 }
@@ -2042,7 +2042,7 @@ pub(crate) fn show_subs_audio_panel(
                 if let Some(picked) = cnx_segmented(
                     ui,
                     Id::unique("sa_tabs"),
-                    &[(Some(CnxIcon::Captions), "Subtitles"), (Some(CnxIcon::Volume), "Audio")],
+                    &[(Some(CnxIcon::Captions), crate::tr("Subtitles")), (Some(CnxIcon::Volume), crate::tr("Audio"))],
                     cur_tab,
                     212.0,
                     false,
@@ -2059,7 +2059,7 @@ pub(crate) fn show_subs_audio_panel(
                     let (rr, r_resp) = ui.allocate_exact_size(vec2(60.0, 30.0), Sense::click());
                     if r_resp.hovered() { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
                     ui.painter().rect_filled(rr, CornerRadius::same(R_BTN), if r_resp.hovered() { SURFACE_HOVER } else { SURFACE_RAISED });
-                    ui.painter().text(rr.center(), Align2::CENTER_CENTER, "Reset", font_outfit_semibold(12.0), TEXT_PRIMARY);
+                    ui.painter().text(rr.center(), Align2::CENTER_CENTER, crate::tr("Reset"), font_outfit_semibold(12.0), TEXT_PRIMARY);
                     if r_resp.clicked() {
                         state.audio_delay_secs = 0.0;
                         state.sub_delay_secs = 0.0;
@@ -2219,7 +2219,7 @@ fn render_sa_right_pane(
         });
         ui.add_space(20.0);
 
-        ui.label(RichText::new("Text size").font(font_outfit_regular(11.0)).color(TEXT_SECONDARY));
+        ui.label(RichText::new(crate::tr("Text size")).font(font_outfit_regular(11.0)).color(TEXT_SECONDARY));
         ui.add_space(8.0);
         let mut look_changed = false;
         ui.horizontal(|ui| {
@@ -2327,7 +2327,7 @@ fn render_sa_right_pane(
             ui.label(RichText::new("Equaliser").font(font_outfit_medium(13.0)).color(TEXT_PRIMARY));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let presets = ["Disabled", "Cinema", "Music", "Voice", "Bass"];
-                if let Some(i) = cnx_select(ui, Id::unique("eq_pre_sel"), 208.0_f32.min(pane_w - 80.0), 32.0, &state.eq_preset, &presets, false) {
+                if let Some(i) = cnx_select(ui, Id::unique("eq_pre_sel"), 208.0_f32.min(pane_w - 80.0), 32.0, crate::tr(&state.eq_preset), &presets.map(crate::tr), false) {
                     state.eq_preset = presets[i].into();
                     state.eq_bands = match i {
                         1 => [3.0, 2.0, 1.0, 0.0, 0.0, 1.0, 2.0, 2.0, 1.0, 1.0],
@@ -2469,7 +2469,7 @@ fn show_queue_panel(
 
             cui.horizontal(|ui| {
                 ui.set_height(36.0);
-                ui.label(RichText::new("Queue").font(font_outfit_semibold(16.0)).color(primary));
+                ui.label(RichText::new(crate::tr("Queue")).font(font_outfit_semibold(16.0)).color(primary));
                 ui.label(RichText::new(format!("({})", snapshot.queue.len())).font(font_mono(12.0)).color(secondary));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let (pill_r, _) = ui.allocate_exact_size(vec2(66.0, 36.0), Sense::hover());

@@ -110,7 +110,7 @@ pub(super) fn show(
                 ),
                 ("queue", "Manage lists…"),
                 if remote {
-                    ("plus", "Add to queue")
+                    ("plus", crate::tr("Add to queue"))
                 } else {
                     ("cloud", "Share")
                 },

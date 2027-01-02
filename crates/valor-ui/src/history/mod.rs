@@ -983,7 +983,7 @@ fn render_clear_confirm_popover(
             let btn_y = r.max.y - pad - 30.0 * scale;
             let cancel_r = Rect::from_min_size(pos2(r.min.x + pad, btn_y), vec2(92.0 * scale, 30.0 * scale));
             let confirm_r = Rect::from_min_size(pos2(r.max.x - pad - 96.0 * scale, btn_y), vec2(96.0 * scale, 30.0 * scale));
-            if TextButton::subtle("Cancel").show(ui, cancel_r, scale).clicked() {
+            if TextButton::subtle(crate::tr("Cancel")).show(ui, cancel_r, scale).clicked() {
                 state.history_ui.clear_confirm_open = false;
             }
             if TextButton::danger_subtle("Clear all").show(ui, confirm_r, scale).clicked() {

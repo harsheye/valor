@@ -569,9 +569,9 @@ pub(super) fn controls(
     ui.visuals_mut().override_text_color = Some(t.text_primary);
     ui.horizontal(|ui| {
         let (icon, label) = if snap.muted {
-            (CnxIcon::Mute, "Unmute")
+            (CnxIcon::Mute, crate::tr("Unmute"))
         } else {
-            (CnxIcon::Volume, "Mute")
+            (CnxIcon::Volume, crate::tr("Mute"))
         };
         if cast_icon(ui, icon, label, t.text_primary).clicked() {
             actions.push(CastUiAction::ToggleMute);
@@ -616,7 +616,7 @@ pub(super) fn controls(
             .map(|(i, label)| (i, label.as_str()))
             .collect::<Vec<_>>();
         let mut current = snap.selected_audio;
-        select(ui, "Audio", &mut current, &choices, t);
+        select(ui, crate::tr("Audio"), &mut current, &choices, t);
         if current != snap.selected_audio {
             actions.push(CastUiAction::SelectAudio(current));
             ui.close();
@@ -637,7 +637,7 @@ pub(super) fn controls(
                 .map(|(i, label)| (Some(i), label.as_str())),
         );
         let mut current = snap.selected_subtitle;
-        select(ui, "Subtitles", &mut current, &choices, t);
+        select(ui, crate::tr("Subtitles"), &mut current, &choices, t);
         if current != snap.selected_subtitle {
             actions.push(CastUiAction::SelectSubtitle(current));
             ui.close();

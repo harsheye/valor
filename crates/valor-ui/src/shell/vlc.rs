@@ -125,7 +125,7 @@ fn navigation(ui: &mut Ui, bar: Rect, state: &mut ShellState, action: &mut Shell
     let y = bar.center().y;
     let home = ui.interact(Rect::from_center_size(pos2(x,y), vec2(32.,32.)),
         Id::unique("vlc_header_home"), Sense::click())
-        .on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Home");
+        .on_hover_cursor(CursorIcon::PointingHand).on_hover_text(crate::tr("Home"));
     if home.hovered() || home.has_focus() {
         ui.painter().rect_filled(home.rect, 4, tk.bg_a1);
     }
@@ -293,6 +293,7 @@ pub(super) fn rail(
                 ),
                 ("Add item", "add", "add", NavItem::Scans, None),
             ] {
+                let label = crate::tr(label);
                 let on = state.selected_nav == nav
                     && tab.is_none_or(|t| {
                         if t == LibraryTab::Videos {
@@ -386,7 +387,7 @@ pub(super) fn rail(
                         ui.painter().text(
                             pill.left_center() + vec2(32., 0.),
                             Align2::LEFT_CENTER,
-                            sub_label,
+                            crate::tr(sub_label),
                             fonts::inter_regular(13.),
                             if sub_on { tk.fg_1 } else { tk.fg_a2 },
                         );
@@ -741,7 +742,7 @@ fn shelf_heading(ui: &mut Ui, width: f32, pad: f32, title: &str) {
         width,
         pad,
         47.,
-        title,
+        crate::tr(title),
         20.,
         crate::skins::vlc::palette(ui).text_primary,
     );
@@ -946,9 +947,9 @@ fn videos_page(
     let sort_id = Id::unique(("vlc_library_sort", s.library_tab as u8));
     let mut sort_mode: u8 = ui.data(|d| d.get_temp(sort_id)).unwrap_or(0);
     let page_title = match s.library_tab {
-        LibraryTab::Movies => "Movies",
-        LibraryTab::Series => "Series",
-        _ => "Videos",
+        LibraryTab::Movies => crate::tr("Movies"),
+        LibraryTab::Series => crate::tr("Series"),
+        _ => crate::tr("Videos"),
     };
     let count_sub = match s.library_tab {
         LibraryTab::Series => format!("{} show{}", cards.len(), if cards.len() == 1 { "" } else { "s" }),
@@ -1184,14 +1185,14 @@ pub(crate) fn folder_header(
         ui.add_space(pad);
         let tk = crate::skins::vlc::palette(ui).tokens;
         if segs.len() <= 2 {
-            if back_button(ui, "Library") {
+            if back_button(ui, crate::tr("Library")) {
                 state.selected_folder = None;
                 state.open_settings();
                 state.settings_section = 5;
             }
             ui.label(RichText::new("›").size(13.).color(tk.fg_a3));
             let folders_btn = ui
-                .add(egui::Button::new(RichText::new("Folders").size(13.).color(crate::skins::vlc::palette(ui).text_secondary)).frame(false))
+                .add(egui::Button::new(RichText::new(crate::tr("Folders")).size(13.).color(crate::skins::vlc::palette(ui).text_secondary)).frame(false))
                 .on_hover_cursor(CursorIcon::PointingHand);
             if folders_btn.clicked() {
                 state.selected_folder = None;
@@ -1240,7 +1241,7 @@ pub(crate) fn folder_header(
                         );
                         hit.on_hover_cursor(CursorIcon::PointingHand).clicked()
                     };
-                    if row(ui, "folder", "Folders") {
+                    if row(ui, "folder", crate::tr("Folders")) {
                         state.selected_folder = None;
                         state.selected_nav = NavItem::Scans;
                         ui.close();

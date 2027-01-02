@@ -47,7 +47,7 @@ fn header(ui: &mut Ui, state: &mut ShellState, t: &ShellTokens, action: &mut She
     let outcome = state.sync_outcome();
     let stacked = width < 460.;
     let (row, _) = ui.allocate_exact_size(vec2(width, if stacked { 92. } else { 50. }), Sense::hover());
-    let text = ui.painter().layout_no_wrap("Network".into(), FontId::proportional(if stacked {24.} else {28.}), t.text_primary);
+    let text = ui.painter().layout_no_wrap(crate::tr("Network").into(), FontId::proportional(if stacked {24.} else {28.}), t.text_primary);
     let title = Align2::LEFT_CENTER.anchor_size(row.left_top() + vec2(0.,23.), text.size());
     crate::motion::paint_text_reveal(ui, text, title.min, t.text_primary, 0.);
     paint_status_badge_at(ui.painter(),title.right_center()+vec2(12.,0.),Align2::LEFT_CENTER,status_label,status_tone,t);

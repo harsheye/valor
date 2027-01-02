@@ -73,9 +73,9 @@ pub fn controls(
         );
         let play = Pos2::new(rect.left() + pad + 10., rect.bottom() - 26.);
         let (hint, icon) = if playing {
-            ("Pause", CinemaIcon::Pause)
+            (crate::tr("Pause"), CinemaIcon::Pause)
         } else {
-            ("Play", CinemaIcon::Play)
+            (crate::tr("Play"), CinemaIcon::Play)
         };
         actions.toggle = button("mini_play_pause", hint, play, icon, 24.);
         if duration > 0. {

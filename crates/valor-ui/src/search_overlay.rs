@@ -1217,7 +1217,7 @@ pub fn render_search_overlay(
                             ui.painter().galley(rect.min + vec2(20., 67.), meta_g, Color32::from_gray(195));
 
                             let mut controls = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(rect.min + vec2(20.,108.),vec2(114.,32.))));
-                            let play = crate::skins::vlc::components::button(&mut controls,&crate::skins::vlc::palette(ui).tokens,114.,Some("play"),if start>0. {"Resume"} else {"Play"},true).clicked();
+                            let play = crate::skins::vlc::components::button(&mut controls,&crate::skins::vlc::palette(ui).tokens,114.,Some("play"),if start>0. {crate::tr("Resume")} else {crate::tr("Play")},true).clicked();
                             if play || response.clicked() {
                                 state.close_popup();
                                 state.search_dropdown_dismissed = true;

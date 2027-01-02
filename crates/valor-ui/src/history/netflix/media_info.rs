@@ -80,7 +80,7 @@ pub(crate) fn media_info(
                 fields.push(("Video", v.clone()));
             }
             if let Some(a) = &h.audio_codec {
-                fields.push(("Audio", a.clone()));
+                fields.push((crate::tr("Audio"), a.clone()));
             }
         }
     }

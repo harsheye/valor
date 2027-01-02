@@ -636,7 +636,7 @@ const SEARCH_TERMS: [&str; 9] = [
     "Cast to device and media server|Resolution height|Bitrate|Encoder transcoding|HDR conversion|Force stereo|Normalize volume|Stream or burn subtitles",
     "Watched folders add remove open|Folder Scans rescan|Exclude folders restore exclusions",
     "TMDB|OMDb|Trakt scrobble ratings|Discord|OpenSubtitles hash auto download|IntroDB|TheIntroDB|Player lyrics|Check connections",
-    "Start in compact mode|Show the file name in the title bar|Show controls in fullscreen|Reduce motion|Appearance theme skin import reset|Accent color colour picker|Text size|Clear watch history|Keep watch history privacy|Playback progress|About Valor version updates|What’s new release notes|Replay tour|Quit Valor|Default apps",
+    "Interface language|Start in compact mode|Show the file name in the title bar|Show controls in fullscreen|Reduce motion|Appearance theme skin import reset|Accent color colour picker|Text size|Clear watch history|Keep watch history privacy|Playback progress|About Valor version updates|What’s new release notes|Replay tour|Quit Valor|Default apps",
     "Local network discovery firewall|Scan devices casting|Launch at login startup sign in|Run in background|Files watched folders removable drives",
 ];
 
@@ -653,7 +653,7 @@ pub(crate) fn search_matches(query: &str) -> Vec<(usize, &'static str)> {
                 .split('|')
                 .chain([cat.title])
                 .find(|term| {
-                    let text = format!("{} {term}", cat.title).to_lowercase();
+                    let text = format!("{} {} {term} {}", cat.title, crate::tr(cat.title), crate::tr(term)).to_lowercase();
                     query.split_whitespace().all(|word| text.contains(word))
                 })
                 .map(|term| (idx, term))
@@ -692,7 +692,7 @@ fn render_header(
     };
     let compact = ui.available_width() < 510.;
     ui.allocate_ui_with_layout(vec2(ui.available_width(), 40.), Layout::left_to_right(Align::Center), |ui| {
-        ui.label(RichText::new(if tokens.skin.id == "tissuepaper" {cat.title} else {"Settings"})
+        ui.label(RichText::new(if tokens.skin.id == "tissuepaper" {crate::tr(cat.title)} else {crate::tr("Settings")})
             .font(crate::cnx_theme::font_outfit_semibold(if compact { 23. } else { 28. }))
             .color(tokens.text_primary));
         if !compact {
@@ -758,7 +758,7 @@ fn render_header(
         ui.horizontal_wrapped(|ui| {
             for (idx, term) in results {
                 let title = SETTINGS_CATEGORIES[idx].title;
-                if ui.button(format!("{title}  ·  {term}")).clicked() || enter {
+                if ui.button(format!("{}  ·  {}", crate::tr(title), crate::tr(term))).clicked() || enter {
                     state.settings_section = idx;
                     target = Some(term);
                     state.settings_search.clear();
@@ -811,7 +811,7 @@ fn render_tab_strip(
         .iter()
         .map(|cat| {
             ui.fonts_mut(|f| {
-                f.layout_no_wrap(cat.title.into(), font.clone(), tokens.text_primary)
+                f.layout_no_wrap(crate::tr(cat.title).into(), font.clone(), tokens.text_primary)
                     .size()
                     .x
             }) + icon_sz
@@ -837,14 +837,14 @@ fn render_tab_strip(
                 let selected = idx == active_idx;
                 let font = font.clone();
                 let galley = ui.ctx().fonts_mut(|f| {
-                    f.layout_no_wrap(cat.title.to_string(), font.clone(), tokens.text_primary)
+                    f.layout_no_wrap(crate::tr(cat.title).to_string(), font.clone(), tokens.text_primary)
                 });
                 let pad_x = padding;
                 let tab_w = (pad_x * 2.0 + icon_sz + gap + galley.size().x).ceil();
                 let tab_h = if compact { 34.0 } else { 42.0 };
 
                 let (tab_rect, resp) = ui.allocate_exact_size(vec2(tab_w, tab_h), Sense::click());
-                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, cat.title));
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, crate::tr(cat.title)));
                 if resp.hovered() {
                     ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                 }
@@ -886,7 +886,7 @@ fn render_tab_strip(
             ui.painter().text(
                 pos2(icon_rect.right() + gap, tab_rect.center().y),
                 Align2::LEFT_CENTER,
-                cat.title,
+                crate::tr(cat.title),
                 font,
                 fg,
             );
@@ -917,7 +917,7 @@ fn group_heading(ui: &mut Ui, title: &str, tokens: &ShellTokens) {
         ui.scroll_to_cursor(Some(Align::Min));
     }
     ui.label(
-        RichText::new(title)
+        RichText::new(crate::tr(title))
             .font(crate::cnx_theme::font_outfit_semibold(19.0))
             .color(tokens.text_primary),
     );
@@ -1003,7 +1003,7 @@ fn flat_select_row(
     let select_w = (w * 0.54).clamp(150.0, 260.0);
     let mut picked = None;
     ui.allocate_ui_with_layout(vec2(w, 40.0), Layout::left_to_right(Align::Center), |ui| {
-        ui.label(RichText::new(label).size(14.5).color(tokens.text_primary));
+        ui.label(RichText::new(crate::tr(label)).size(14.5).color(tokens.text_primary));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             picked = cnx_select(ui, id, select_w, 34.0, current, options, false);
         });
@@ -1015,7 +1015,7 @@ fn flat_toggle_row(ui: &mut Ui, tokens: &ShellTokens, id: Id, label: &str, on: &
     let w = ui.available_width();
     let mut changed = false;
     ui.allocate_ui_with_layout(vec2(w, 40.0), Layout::left_to_right(Align::Center), |ui| {
-        ui.label(RichText::new(label).size(14.5).color(tokens.text_primary));
+        ui.label(RichText::new(crate::tr(label)).size(14.5).color(tokens.text_primary));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             changed = toggle(ui, id, on, label, tokens).changed();
         });
@@ -1038,7 +1038,7 @@ fn flat_icon_toggle_row(
         let (ir, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
         icons.paint_icon(ui, icon, ir, tokens.text_secondary);
         ui.add_space(6.0);
-        ui.label(RichText::new(label).size(14.5).color(tokens.text_primary));
+        ui.label(RichText::new(crate::tr(label)).size(14.5).color(tokens.text_primary));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             changed = toggle(ui, id, on, label, tokens).changed();
         });
@@ -1490,7 +1490,7 @@ fn cache_capacity(
 ) -> bool {
     let mut dragging = false;
     ui.horizontal(|ui| {
-        ui.label(RichText::new(label).size(13.).color(tokens.text_secondary));
+        ui.label(RichText::new(crate::tr(label)).size(13.).color(tokens.text_secondary));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             dragging = ui
                 .add(
@@ -1563,7 +1563,7 @@ fn network_cache_controls(
                 }
                 let title = if disk { "Disk cache" } else { "RAM buffer" };
                 ui.label(
-                    RichText::new(title)
+                    RichText::new(crate::tr(title))
                         .font(crate::cnx_theme::font_outfit_semibold(17.))
                         .color(tokens.text_primary),
                 );
@@ -1823,7 +1823,7 @@ fn render_playback_tab(
                 ui.allocate_ui_with_layout(vec2(width, 56.),Layout::left_to_right(Align::Center),|ui| {
                     ui.vertical(|ui| {
                         ui.set_max_width((width - 72.).max(80.));
-                        ui.label(RichText::new(label).color(tokens.text_primary).strong());
+                        ui.label(RichText::new(crate::tr(label)).color(tokens.text_primary).strong());
                         ui.label(RichText::new(hint).color(tokens.text_secondary).size(12.));
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center),|ui| {
@@ -2018,7 +2018,7 @@ fn render_playback_tab(
     ui.horizontal_wrapped(|ui| {
         ui.colored_label(tokens.text_secondary, "Related settings");
         for idx in [1, 2, 3] {
-            if ui.link(SETTINGS_CATEGORIES[idx].title).clicked() {
+            if ui.link(crate::tr(SETTINGS_CATEGORIES[idx].title)).clicked() {
                 state.settings_section = idx;
             }
         }
@@ -2379,7 +2379,7 @@ fn render_picture_tab(
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ghost_icon_link(ui, tokens, icons, "refresh", "Reset").clicked() {
+                if ghost_icon_link(ui, tokens, icons, "refresh", crate::tr("Reset")).clicked() {
                     state.settings.tone_mapping_mode = "auto".to_string();
                     state.settings.decoding_mode = "auto-safe".to_string();
                     state.settings.timeline_peek = true;
@@ -2419,7 +2419,7 @@ fn render_audio_tab(
                             .color(tokens.text_primary),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ghost_icon_link(ui, tokens, icons, "refresh", "Reset").clicked() {
+                        if ghost_icon_link(ui, tokens, icons, "refresh", crate::tr("Reset")).clicked() {
                             state.settings.music_eq = valor_core::settings::MusicEq::default();
                         }
                         let cur_preset = EQ_PRESETS
@@ -2551,7 +2551,7 @@ fn render_audio_tab(
             let lang_w = (ui.available_width() * 0.54).clamp(150.0, 260.0);
             ui.allocate_ui_with_layout(vec2(w, 42.0), Layout::left_to_right(Align::Center), |ui| {
                 ui.label(
-                    RichText::new("Preferred language")
+                    RichText::new(crate::tr("Preferred language"))
                         .size(14.5)
                         .color(tokens.text_primary),
                 );
@@ -2876,7 +2876,7 @@ fn render_subtitles_tab(
                 );
                 *slider_is_dragging |= response.dragged();
             }
-            ui.colored_label(tokens.text_secondary, "Preferred language");
+            ui.colored_label(tokens.text_secondary, crate::tr("Preferred language"));
             let cur_lang = if !state.settings.subtitles_overlay
                 || state.settings.default_sub_lang.eq_ignore_ascii_case("off")
             {
@@ -2936,7 +2936,7 @@ fn render_subtitles_tab(
                 ui.painter().text(
                     lr.left_center(),
                     Align2::LEFT_CENTER,
-                    "Text size",
+                    crate::tr("Text size"),
                     FontId::proportional(14.5),
                     tokens.text_primary,
                 );
@@ -3024,7 +3024,7 @@ fn render_subtitles_tab(
                     tokens.text_primary
                 };
                 ui.painter()
-                    .text(r.center(), Align2::CENTER_CENTER, "Reset", font, col);
+                    .text(r.center(), Align2::CENTER_CENTER, crate::tr("Reset"), font, col);
                 ui.painter().hline(
                     (r.left() + 6.0)..=(r.right() - 6.0),
                     r.bottom() - 3.0,
@@ -3394,14 +3394,14 @@ fn render_library_tab(
                             {
                                 out = Some(ShellAction::ScanFolder(path.clone()));
                             }
-                            if ui.button("Open").clicked() {
+                            if ui.button(crate::tr("Open")).clicked() {
                                 out = Some(ShellAction::OpenWatchedFolder(path.clone()));
                             }
                             if ui.button("Exclude subfolder…").clicked() {
                                 out = Some(ShellAction::ExcludeSubfolderInRoot(path.clone()));
                             }
                             if ui
-                                .button(RichText::new("Remove").color(tokens.danger_text))
+                                .button(RichText::new(crate::tr("Remove")).color(tokens.danger_text))
                                 .clicked()
                             {
                                 out = Some(ShellAction::RemoveFolder(path.clone()));
@@ -3648,7 +3648,7 @@ fn render_integrations_tab(
     use IntegrationDialogKind::*;
     two_columns(ui, tokens, 0.5, |col, ui| {
         let title = if col == 0 { "Metadata & activity" } else { "Subtitles & timestamps" };
-        ui.label(RichText::new(title).font(crate::cnx_theme::font_outfit_semibold(17.5)).color(tokens.text_primary));
+        ui.label(RichText::new(crate::tr(title)).font(crate::cnx_theme::font_outfit_semibold(17.5)).color(tokens.text_primary));
         ui.add_space(6.);
         let services: &[_] = if col == 0 {
             &[(Tmdb, "settings.tmdb", "TMDB"), (Omdb, "settings.omdb", "OMDb"),
@@ -3960,6 +3960,16 @@ fn render_general_tab(
     two_columns(ui, tokens, 0.5, |col_idx, ui| match col_idx {
         0 => {
             group_heading(ui, "Appearance", tokens);
+            let languages = crate::skins::vlc::languages::names();
+            let choices = languages.iter().map(String::as_str).collect::<Vec<_>>();
+            if let Some(index) = flat_select_row(
+                ui, tokens, Id::unique("interface_language"), "Interface language",
+                &state.settings.vlc_language, &choices,
+            ) {
+                state.settings.vlc_language.clone_from(&languages[index]);
+                crate::skins::vlc::languages::select(&languages[index]);
+                ui.ctx().request_repaint();
+            }
             out_action = appearance_with_icons(ui, state, tokens, Some(icons));
 
             ui.add_space(16.0);
@@ -3968,7 +3978,7 @@ fn render_general_tab(
                 Layout::left_to_right(Align::Center),
                 |ui| {
                     ui.label(
-                        RichText::new("Text size")
+                        RichText::new(crate::tr("Text size"))
                             .size(14.5)
                             .color(tokens.text_primary),
                     );
@@ -4302,7 +4312,7 @@ fn render_permissions_tab(
                         let (ir, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
                         icons.paint_icon(ui, icon, ir, tokens.text_primary);
                         ui.add_space(8.0);
-                        ui.label(RichText::new(label).size(14.5).color(tokens.text_primary));
+                        ui.label(RichText::new(crate::tr(label)).size(14.5).color(tokens.text_primary));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if val == "Connected" {
                                 let (cr, _) =
@@ -4591,7 +4601,7 @@ fn render_integration_dialog(
                         let title_width = (ui.available_width() - 42.).max(60.);
                         ui.add_sized(
                             vec2(title_width, 32.),
-                            egui::Label::new(RichText::new(title)
+                            egui::Label::new(RichText::new(crate::tr(title))
                                 .font(crate::cnx_theme::font_outfit_semibold(20.))
                                 .color(tokens.text_primary)).truncate().halign(Align::Min),
                         );
@@ -4763,7 +4773,7 @@ fn render_integration_dialog(
                                     {
                                         *out_action = ShellAction::PollTraktDeviceToken;
                                     }
-                                    if outline_icon_button(ui, tokens, None, None, "Cancel", 84.0)
+                                    if outline_icon_button(ui, tokens, None, None, crate::tr("Cancel"), 84.0)
                                         .clicked()
                                     {
                                         state.trakt_device_code = None;
@@ -4840,7 +4850,7 @@ fn render_integration_dialog(
                             *out_action = ShellAction::CheckApiConnection(kind.service().into());
                             *dialog = None;
                         }
-                        if outline_icon_button(ui, tokens, None, None, "Done", 78.).clicked() {
+                        if outline_icon_button(ui, tokens, None, None, crate::tr("Done"), 78.).clicked() {
                             *dialog = None;
                         }
                     });
@@ -4983,7 +4993,7 @@ fn render_confirmation_dialog(
                 .show(ui, |ui| {
                     ui.set_width(modal_w - 48.0);
                     ui.label(
-                        RichText::new(title)
+                        RichText::new(crate::tr(title))
                             .size(18.0)
                             .strong()
                             .color(tokens.text_primary),
@@ -5018,7 +5028,7 @@ fn render_confirmation_dialog(
                             }
                             *confirm_dialog = None;
                         }
-                        if action_button(ui, "Cancel", ButtonVariant::Default, tokens).clicked() {
+                        if action_button(ui, crate::tr("Cancel"), ButtonVariant::Default, tokens).clicked() {
                             *confirm_dialog = None;
                         }
                     });
@@ -5058,7 +5068,7 @@ fn render_shortcuts_dialog(ui: &mut Ui, tokens: &ShellTokens, skin_id: &str, sho
                             );
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if action_button(ui, "Close", ButtonVariant::Default, tokens).clicked()
+                            if action_button(ui, crate::tr("Close"), ButtonVariant::Default, tokens).clicked()
                             {
                                 *shortcuts_open = false;
                             }
@@ -5115,7 +5125,7 @@ fn render_shortcuts_dialog(ui: &mut Ui, tokens: &ShellTokens, skin_id: &str, sho
 
 fn shortcut_group(ui: &mut Ui, tokens: &ShellTokens, title: &str, rows: &[(&str, &[&str])]) {
     ui.label(
-        RichText::new(title)
+        RichText::new(crate::tr(title))
             .size(13.5)
             .strong()
             .color(tokens.accent),
@@ -5123,7 +5133,7 @@ fn shortcut_group(ui: &mut Ui, tokens: &ShellTokens, title: &str, rows: &[(&str,
     ui.add_space(8.0);
     for &(label, keys) in rows {
         ui.horizontal(|ui| {
-            ui.label(RichText::new(label).size(13.0).color(tokens.text_primary));
+            ui.label(RichText::new(crate::tr(label)).size(13.0).color(tokens.text_primary));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 for &k in keys.iter().rev() {
@@ -5483,6 +5493,36 @@ mod tests {
                 assert!(has("Settings") && has("Reset playback"), "{skin}");
             }
         }
+    }
+
+    #[test]
+    fn translated_settings_across_themes() {
+        for skin in ["cnx", "netflix", "oled-black", "amber-dark", "tissuepaper", "vlc"] {
+            let ctx = egui::Context::default();
+            let tokens = ShellTokens::from_skin_id(skin);
+            let icons = IconRegistry::new();
+            let mut state = ShellState::new();
+            state.settings.skin_id = skin.into();
+            state.settings.vlc_language = "Deutsch".into();
+            crate::skins::vlc::languages::select(&state.settings.vlc_language);
+            state.settings_reduce_motion = true;
+            state.open_settings();
+            state.settings_section = 7;
+            let renderer = ShellRenderer::new(&tokens, &icons);
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1440., 940.))),
+                ..Default::default()
+            }, |ui| { renderer.show(ui, &mut state, 0, 0); });
+            out.textures_delta.clear();
+            let labels = out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text()),
+                _ => None,
+            }).collect::<Vec<_>>();
+            assert!(labels.contains(&"Allgemein"), "{skin}: {labels:?}");
+            assert!(labels.contains(&"Oberflächensprache"), "{skin}: {labels:?}");
+            assert_eq!(state.settings.vlc_language, "Deutsch");
+        }
+        crate::skins::vlc::languages::select("English");
     }
 
     #[test]

@@ -711,7 +711,7 @@ pub(super) fn snapshot_with_durations(
             .and_then(|m| m.audio_codec.clone())
             .filter(|c| !c.trim().is_empty());
         let source_label = if network {
-            "Network".to_owned()
+            crate::tr("Network").to_owned()
         } else {
             media.map(|m| format_source_label(&m.file_path, width, height)).unwrap_or_default()
         };

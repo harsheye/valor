@@ -1727,7 +1727,7 @@ impl<'a> ShellRenderer<'a> {
         let settings_active = state.in_settings();
         let settings_resp = ui
             .allocate_rect(settings_r, Sense::click())
-            .on_hover_text("Settings")
+            .on_hover_text(crate::tr("Settings"))
             .on_hover_cursor(CursorIcon::PointingHand);
         paint_focus(ui.painter(), settings_r, CornerRadius::same(8), settings_resp.has_focus());
         self.icons.paint_icon(
@@ -1936,10 +1936,10 @@ impl<'a> ShellRenderer<'a> {
                 || state.selected_folder.is_some()
                 || this_pc_active);
         let tabs = [
-            (crate::view_models::LibraryTab::Movies, "Movies"),
-            (crate::view_models::LibraryTab::Series, "Series"),
-            (crate::view_models::LibraryTab::Playlists, "Playlists"),
-            (crate::view_models::LibraryTab::Videos, "Videos"),
+            (crate::view_models::LibraryTab::Movies, crate::tr("Movies")),
+            (crate::view_models::LibraryTab::Series, crate::tr("Series")),
+            (crate::view_models::LibraryTab::Playlists, crate::tr("Playlists")),
+            (crate::view_models::LibraryTab::Videos, crate::tr("Videos")),
         ];
         if on_library_or_this_pc && gap_for_tabs >= 216.0 {
             drew_lib_tabs = true;
@@ -2115,7 +2115,7 @@ impl<'a> ShellRenderer<'a> {
                     t.text_secondary
                 };
                 let label = if group == 0 {
-                    ["Tracks", "Favourites", "Queue", "Playlists"][i]
+                    [crate::tr("Tracks"), crate::tr("Favourites"), crate::tr("Queue"), crate::tr("Playlists")][i]
                 } else {
                     ["Grid", "List"][i]
                 };
@@ -2256,7 +2256,7 @@ impl<'a> ShellRenderer<'a> {
                 Pos2::new(rect.center().x, slot_y),
                 vec2(btn_size, btn_size),
             );
-            let resp = ui.allocate_rect(hit, Sense::click()).on_hover_text(tooltip);
+            let resp = ui.allocate_rect(hit, Sense::click()).on_hover_text(crate::tr(tooltip));
             if selected {
                 let bar = Rect::from_min_size(
                     Pos2::new(rect.min.x, hit.center().y - 10.0),
@@ -2582,7 +2582,7 @@ impl<'a> ShellRenderer<'a> {
                 ui.painter().text(
                     Pos2::new(text_x + dx, r.center().y),
                     Align2::LEFT_CENTER,
-                    label,
+                    crate::tr(label),
                     FontId::proportional(15.0),
                     label_color.gamma_multiply(opacity),
                 );
@@ -2675,9 +2675,9 @@ impl<'a> ShellRenderer<'a> {
         }
 
         let hist_label = if state.history_count > 0 {
-            format!("History ({})", state.history_count)
+            format!("{} ({})", crate::tr("History"), state.history_count)
         } else {
-            "History".to_string()
+            crate::tr("History").to_string()
         };
         if row(ui, state, &mut y, Some("nav.history"), &hist_label, "", is(Row::History), is(Row::History)) {
             go(state, ui, NavItem::History, None, false, &mut action);
@@ -2905,16 +2905,16 @@ impl<'a> ShellRenderer<'a> {
             (name, "folder")
         } else {
             match state.selected_nav {
-                NavItem::Home => ("Home".to_string(), "home"),
-                NavItem::Library => ("Library".to_string(), "nav.library"),
-                NavItem::Music => ("Music".into(), "transport.audio"),
-                NavItem::Playlists => ("Playlists".to_string(), "folder-plus"),
+                NavItem::Home => (crate::tr("Home").to_string(), "home"),
+                NavItem::Library => (crate::tr("Library").to_string(), "nav.library"),
+                NavItem::Music => (crate::tr("Music").into(), "transport.audio"),
+                NavItem::Playlists => (crate::tr("Playlists").to_string(), "folder-plus"),
                 NavItem::Servers => ("Servers".to_string(), "globe"),
-                NavItem::History => ("History".to_string(), "history"),
+                NavItem::History => (crate::tr("History").to_string(), "history"),
                 NavItem::Scans => ("Scans".to_string(), "folder-open"),
                 NavItem::Stats => ("Stats".to_string(), "dock.studio"),
                 NavItem::Theme => ("Themes".to_string(), "nav.theme"),
-                NavItem::Settings => ("Settings".to_string(), "settings"),
+                NavItem::Settings => (crate::tr("Settings").to_string(), "settings"),
             }
         };
 
@@ -3384,7 +3384,7 @@ impl<'a> ShellRenderer<'a> {
                                         ui.spacing_mut().item_spacing = vec2(16., 14.);
                                         let cols = if ui.available_width() >= 500. { 4. } else { 2. };
                                         let metric_w = ((ui.available_width() + 16.) / cols).floor() - 16.;
-                                        for (label,value) in [("Folders",state.root_folders.len().to_string()),("Media files",valid_scanned.len().to_string()),("Excluded",state.excluded_paths.len().to_string()),("Total size",if total_scanned_bytes==0 {"0 B".into()} else {format_file_size(total_scanned_bytes)})] {
+                                        for (label,value) in [(crate::tr("Folders"),state.root_folders.len().to_string()),("Media files",valid_scanned.len().to_string()),("Excluded",state.excluded_paths.len().to_string()),("Total size",if total_scanned_bytes==0 {"0 B".into()} else {format_file_size(total_scanned_bytes)})] {
                                             ui.vertical(|ui| {
                                                 ui.set_width(metric_w);
                                                 ui.label(egui::RichText::new(label).size(12.).color(self.tokens.text_secondary));
@@ -3465,7 +3465,7 @@ impl<'a> ShellRenderer<'a> {
 
                         ui.add_space(18.0);
                         let stats = [
-                            ("Folders", state.root_folders.len().to_string(), "folder", self.tokens.accent),
+                            (crate::tr("Folders"), state.root_folders.len().to_string(), "folder", self.tokens.accent),
                             ("Media files", valid_scanned.len().to_string(), "film-strip", self.tokens.success),
                             ("Excluded", state.excluded_paths.len().to_string(), "eye-slash", self.tokens.warning),
                         ];
@@ -3657,7 +3657,7 @@ impl<'a> ShellRenderer<'a> {
                                                 true,
                                             );
                                             let btn_open = mk_btn(
-                                                "Open",
+                                                crate::tr("Open"),
                                                 self.tokens.field_fill,
                                                 Stroke::new(1.0, self.tokens.divider),
                                                 self.tokens.text_primary,
@@ -3671,7 +3671,7 @@ impl<'a> ShellRenderer<'a> {
                                                 false,
                                             );
                                             let btn_rm = mk_btn(
-                                                "Remove",
+                                                crate::tr("Remove"),
                                                 self.tokens.danger_bg,
                                                 Stroke::new(1.0, self.tokens.danger_border),
                                                 self.tokens.danger_text,
@@ -4541,13 +4541,13 @@ impl<'a> ShellRenderer<'a> {
         let items = [
             (
                 "home",
-                "Home",
+                crate::tr("Home"),
                 state.selected_nav == NavItem::Home && state.selected_folder.is_none() && !this_pc_active,
                 0usize,
             ),
             (
                 "nav.library",
-                "Library",
+                crate::tr("Library"),
                 (state.selected_nav == NavItem::Library || state.selected_nav == NavItem::Playlists)
                     && state.selected_folder.is_none()
                     && !this_pc_active,
@@ -4555,7 +4555,7 @@ impl<'a> ShellRenderer<'a> {
             ),
             (
                 "history",
-                "History",
+                crate::tr("History"),
                 state.selected_nav == NavItem::History && state.selected_folder.is_none(),
                 2usize,
             ),
@@ -4567,7 +4567,7 @@ impl<'a> ShellRenderer<'a> {
             ),
             (
                 "globe",
-                "Network",
+                crate::tr("Network"),
                 state.selected_nav == NavItem::Servers && state.selected_folder.is_none(),
                 4usize,
             ),
@@ -5412,7 +5412,7 @@ impl<'a> ShellRenderer<'a> {
                                     if icon_button(ui,"close","Close filters",false) { open=false; }
                                     ui.separator();
                                     use crate::view_models::LibraryTab;
-                                    for (tab,label,icon) in [(LibraryTab::Movies,"Movies","video"),(LibraryTab::Series,"Shows","tv"),(LibraryTab::Videos,"Media","play")] {
+                                    for (tab,label,icon) in [(LibraryTab::Movies,crate::tr("Movies"),"video"),(LibraryTab::Series,crate::tr("Shows"),"tv"),(LibraryTab::Videos,"Media","play")] {
                                         if icon_button(ui,icon,label,state.library_tab==tab) {
                                             state.library_tab=tab;
                                             state.library_tab_user_picked = true;
@@ -7588,7 +7588,7 @@ impl<'a> ShellRenderer<'a> {
                         use crate::showcase::{lane,Entry};
                         let start=|m:&MediaItem|positions.get(&m.fingerprint).filter(|p|!p.completed).map_or(0.,|p|p.position_secs);
                         if !continue_items.is_empty(){
-                        if render_section_header(ui, "Continue watching", "See history →") {
+                        if render_section_header(ui, crate::tr("Continue watching"), &format!("{} →", crate::tr("See history"))) {
                             state.selected_nav = NavItem::History;
                             state.selected_folder = None;
                             action = ShellAction::SelectNav(NavItem::History);
@@ -7600,14 +7600,14 @@ impl<'a> ShellRenderer<'a> {
                             lane(ui,state,textures,&mut action,"continue",&entries);
                         }
                         if !recent_items.is_empty(){
-                        if render_section_header(ui, "Recently added", "All library →") {
+                        if render_section_header(ui, crate::tr("Recently added"), &format!("{} →", crate::tr("All library"))) {
                             open_all_library(ui, state);
                         }
                             crate::showcase::indexed_lane(ui, state, textures, &mut action, "recent",
                                 recent_items.len(), |i| home_entry(recent_items[i]));
                         }
                         if !fav_items.is_empty(){
-                        if render_section_header(ui, "Favourites", "View all →") {
+                        if render_section_header(ui, crate::tr("Favourites"), &format!("{} →", crate::tr("View all"))) {
                             open_favourites(ui, state);
                         }
                             let entries=fav_items.iter().map(|m|{
@@ -7625,7 +7625,7 @@ impl<'a> ShellRenderer<'a> {
                     let cols = (((avail_w + card_gap) / (min_card_w + card_gap)).floor() as usize).max(1);
                     let card_w = ((avail_w - (cols - 1) as f32 * card_gap) / cols as f32).clamp(190.0, 380.0);
                     if !continue_items.is_empty() {
-                        if render_section_header(ui, "Continue watching", "See history →") {
+                        if render_section_header(ui, crate::tr("Continue watching"), &format!("{} →", crate::tr("See history"))) {
                             state.selected_nav = NavItem::History;
                             state.selected_folder = None;
                             action = ShellAction::SelectNav(NavItem::History);
@@ -7781,7 +7781,7 @@ impl<'a> ShellRenderer<'a> {
                     }
 
                     if !recent_items.is_empty() {
-                        if render_section_header(ui, "Recently added", "All library →") {
+                        if render_section_header(ui, crate::tr("Recently added"), &format!("{} →", crate::tr("All library"))) {
                             open_all_library(ui, state);
                         }
                         let card_h = thumb_h + 74.0;
@@ -7868,7 +7868,7 @@ impl<'a> ShellRenderer<'a> {
                     }
 
                     if !fav_items.is_empty() {
-                        if render_section_header(ui, "Favourites", "View all →") {
+                        if render_section_header(ui, crate::tr("Favourites"), &format!("{} →", crate::tr("View all"))) {
                             open_favourites(ui, state);
                         }
                         let card_h = thumb_h + 74.0;

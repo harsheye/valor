@@ -256,7 +256,7 @@ pub(super) fn servers(
                 |ui, slot| match slot {
                     CardSlot::HeaderActions => {
                         let id = egui::Id::unique("net_server_row_menu");
-                        let options: &[&str] = &["Edit server", "Delete"];
+                        let options: &[&str] = &["Edit server", crate::tr("Delete")];
                         match network_actions(ui, t, id, &srv.id, options).as_deref() {
                             Some("Edit server") => edit = Some(srv.clone()),
                             Some("Delete") => *action = ShellAction::DeleteServer(srv.id.clone()),
@@ -266,7 +266,7 @@ pub(super) fn servers(
                             ui,
                             ("srv_open", &srv.id),
                             Some("folder-open"),
-                            "Open",
+                            crate::tr("Open"),
                             ButtonVariant::Default,
                             t,
                         )
@@ -297,7 +297,7 @@ pub(super) fn servers(
                             ui,
                             ("srv_err_retry", &srv.id),
                             Some("arrows-clockwise"),
-                            "Retry",
+                            crate::tr("Retry"),
                             ButtonVariant::Primary,
                             t,
                         )
@@ -389,7 +389,7 @@ pub(super) fn rules(
             let (kind, glyph) = match rule.scope_kind.as_str() {
                 "folder" => ("Folder", "folder"),
                 "item" => ("File", "film-strip"),
-                _ => ("Library", "books"),
+                _ => (crate::tr("Library"), "books"),
             };
             let access = if rule.access_mode == "password" {
                 "Password"
@@ -433,14 +433,14 @@ pub(super) fn rules(
                         return;
                     }
                     let id = egui::Id::unique("net_share_row_menu");
-                    if network_actions(ui, t, id, &rule.id, &["Remove"]).is_some() {
+                    if network_actions(ui, t, id, &rule.id, &[crate::tr("Remove")]).is_some() {
                         *action = ShellAction::DeleteValorShareRule(rule.id.clone());
                     }
                     if !used && !expired {
                         let (glyph, label) = if rule.enabled {
-                            ("pause", "Pause")
+                            ("pause", crate::tr("Pause"))
                         } else {
-                            ("play", "Resume")
+                            ("play", crate::tr("Resume"))
                         };
                         if net_action_button(
                             ui,

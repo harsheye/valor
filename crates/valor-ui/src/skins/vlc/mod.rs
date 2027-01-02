@@ -466,9 +466,9 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
             state.last_playing = None;
         } else if audio != tracks.1 || sub != tracks.2 {
             let (name, list, id) = if audio != tracks.1 {
-                ("Audio", &controller.audio_tracks, tracks.1)
+                (crate::tr("Audio"), &controller.audio_tracks, tracks.1)
             } else {
-                ("Subtitles", &controller.subtitle_tracks, tracks.2)
+                (crate::tr("Subtitles"), &controller.subtitle_tracks, tracks.2)
             };
             let text = list
                 .iter()

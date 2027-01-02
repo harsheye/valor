@@ -105,7 +105,7 @@ pub fn show(ctx: &egui::Context, state: &mut ShellState, action: &mut ShellActio
         }
         ui.separator();
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            close |= ui.add_sized([88.,34.], Button::new("Close").fill(crate::more::HOVER).corner_radius(17)).clicked();
+            close |= ui.add_sized([88.,34.], Button::new(crate::tr("Close")).fill(crate::more::HOVER).corner_radius(17)).clicked();
         });
     });
     if close || modal.should_close() {

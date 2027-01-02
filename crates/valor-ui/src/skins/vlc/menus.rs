@@ -251,10 +251,10 @@ pub(super) fn app_menu(
         s.custom_controls_draft = s.active_controls().to_vec();
         s.dialog = Some(Dialog::Customize);
     }
-    if bar::icon_menu_item(ui, "Settings", VlcIcon::Settings, pal.icon_default, "Ctrl + P") {
+    if bar::icon_menu_item(ui, crate::tr("Settings"), VlcIcon::Settings, pal.icon_default, "Ctrl + P") {
         s.dialog = Some(Dialog::Preferences);
     }
-    if bar::icon_menu_item(ui, "About Valor", VlcIcon::Info, pal.icon_default, "Shift + F1") {
+    if bar::icon_menu_item(ui, crate::tr("About Valor"), VlcIcon::Info, pal.icon_default, "Shift + F1") {
         s.dialog = Some(Dialog::About);
     }
 }
@@ -263,7 +263,7 @@ pub(super) fn profiles(ui: &mut Ui, c: &mut PlayerController<'_>, s: &mut VlcSta
     let pal=palette(ui);
     for name in ["Movies","Shows","Music","Work"] {
         let selected=s.profile_name==name || (s.profile_name.is_empty() && name=="Movies");
-        if bar::icon_menu_item(ui,name,VlcIcon::Profile,if selected {pal.accent} else {pal.icon_default},if selected {"Active"} else {""}) {
+        if bar::icon_menu_item(ui,crate::tr(name),VlcIcon::Profile,if selected {pal.accent} else {pal.icon_default},if selected {"Active"} else {""}) {
             s.profile_name=name.into();
             s.quick_panel_open=false;
             s.playlist_open=matches!(name,"Shows"|"Music");
@@ -374,16 +374,16 @@ pub(super) fn menu(
             }
         }
         "Playback" => {
-            if item(ui, if c.playing { "Pause" } else { "Play" }) {
+            if item(ui, if c.playing { crate::tr("Pause") } else { crate::tr("Play") }) {
                 c.toggle();
             }
-            if item(ui, "Stop") {
+            if item(ui, crate::tr("Stop")) {
                 c.exit();
             }
-            if item(ui, "Previous") {
+            if item(ui, crate::tr("Previous")) {
                 c.prev();
             }
-            if item(ui, "Next") {
+            if item(ui, crate::tr("Next")) {
                 c.next();
             }
             components::submenu(ui, "Title", |ui| {
@@ -567,7 +567,7 @@ pub(super) fn menu(
                     c.set_volume(c.volume + delta);
                 }
             }
-            if item(ui, if c.muted { "Unmute" } else { "Mute" }) {
+            if item(ui, if c.muted { crate::tr("Unmute") } else { crate::tr("Mute") }) {
                 c.set_muted(!c.muted);
             }
             if item(ui, "Audio and subtitle settings…") {
@@ -597,7 +597,7 @@ pub(super) fn menu(
                     }
                 }
             });
-            if item(ui, "Fullscreen") {
+            if item(ui, crate::tr("Fullscreen")) {
                 c.toggle_fullscreen();
             }
             if item(ui, "Fit window") {
@@ -782,12 +782,12 @@ fn media_information(ui: &mut Ui, c: &mut PlayerController<'_>, pal: &VlcPalette
                 icons::draw_svg_icon(ui.painter(), rect.center(), 20., pal.text_primary, icon);
                 resp.clicked()
             };
-            close = action("close", "Close");
+            close = action("close", crate::tr("Close"));
             let url = meta.filter(|m| m.url.is_remote && !m.original_url.is_empty()).map(|m| m.original_url.as_str())
                 .or_else(|| snap.path.as_deref().filter(|p| valor_player::is_network_source(p)).and_then(|p| p.to_str()));
             let copy = url.is_some() && action("link", "Copy original URL");
             if can_download(snap) || player.downloading {
-                let label = if !player.downloading { "Download" } else if player.download_is_resumable { "Pause download" } else { "Cancel download" };
+                let label = if !player.downloading { crate::tr("Download") } else if player.download_is_resumable { "Pause download" } else { "Cancel download" };
                 download = action(if player.downloading { "stop" } else { "download" }, label);
             }
             if let Some(url) = url.filter(|_| copy) { ui.ctx().copy_text(url.to_owned()); }
@@ -849,7 +849,7 @@ fn media_information(ui: &mut Ui, c: &mut PlayerController<'_>, pal: &VlcPalette
                 if let Some(codec) = &snap.video_codec { row(ui, "Codec", codec); }
             }
             for track in &snap.tracks {
-                let kind = match track.kind.as_str() { "audio" => "Audio", "sub" => "Subtitles", "video" => "Video", other => other };
+                let kind = match track.kind.as_str() { "audio" => crate::tr("Audio"), "sub" => crate::tr("Subtitles"), "video" => "Video", other => other };
                 row(ui, kind, &label(track));
             }
             if snap.tracks.is_empty() && snap.video_width == 0 { ui.label("Track details unavailable"); }
@@ -1051,7 +1051,7 @@ pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut V
                             ui.spacing_mut().item_spacing.y = 8.;
                             ui.horizontal(|ui| {
                                 ui.add_space(12.);
-                                if components::button(ui, &tk, 180., Some("arrow-left"), "Back", false).clicked() {
+                                if components::button(ui, &tk, 180., Some("arrow-left"), crate::tr("Back"), false).clicked() {
                                     ctx.data_mut(|d| d.remove::<bool>(synced_id));
                                     close = true;
                                 }
@@ -1352,9 +1352,9 @@ pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut V
                     .map(str::to_owned)
                     .collect();
                 let valid = !urls.is_empty();
-                let action_label = if enqueue_mode { "Add to Queue" } else { "Play" };
+                let action_label = if enqueue_mode { "Add to Queue" } else { crate::tr("Play") };
                 ui.horizontal(|ui| {
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(crate::tr("Cancel")).clicked() {
                         s.network_enqueue = false;
                         close = true;
                     }
@@ -1436,13 +1436,13 @@ pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut V
                 });
                 let trimmed = s.new_playlist.as_deref().unwrap_or("").trim().to_owned();
                 ui.horizontal(|ui| {
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(crate::tr("Cancel")).clicked() {
                         s.new_playlist = None;
                         s.new_playlist_files.clear();
                         close = true;
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if panels::accent_button(ui, &pal, "Save", !trimmed.is_empty()) {
+                        if panels::accent_button(ui, &pal, crate::tr("Save"), !trimmed.is_empty()) {
                             c.action_mut().vlc_playlist =
                                 Some((trimmed, std::mem::take(&mut s.new_playlist_files)));
                             s.new_playlist = None;
@@ -1502,10 +1502,10 @@ pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut V
                     });
                 }
                 ui.horizontal(|ui| {
-                    if ui.button("Reset").clicked() {
+                    if ui.button(crate::tr("Reset")).clicked() {
                         s.delays = [0.; 2];
                     }
-                    if ui.button("Apply").clicked() {
+                    if ui.button(crate::tr("Apply")).clicked() {
                         c.ui_state_mut().audio_delay_secs = s.delays[0];
                         c.ui_state_mut().sub_delay_secs = s.delays[1];
                         c.raw_command(Cmd::SetAudioDelay {
@@ -1606,7 +1606,7 @@ pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut V
                                     c.seek(bm.start_secs);
                                     close = true;
                                 }
-                                if ui.button("Remove").clicked() {
+                                if ui.button(crate::tr("Remove")).clicked() {
                                     c.ui_state_mut().bookmarks.retain(|b| b.id != bm.id);
                                     c.action_mut().bookmarks_deleted.push(bm.id);
                                 }
@@ -1618,9 +1618,9 @@ pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut V
         ui.add_space(10.);
         ui.horizontal(|ui| {
             let label = if matches!(dialog, Dialog::Sync | Dialog::Time) {
-                "Cancel"
+                crate::tr("Cancel")
             } else {
-                "Close"
+                crate::tr("Close")
             };
             let btn_w = 88.;
             let lead = ((ui.available_width() - btn_w) * 0.5).max(0.);
@@ -1667,11 +1667,11 @@ fn welcome_modal(
             });
             ui.add_space(18.);
             ui.horizontal(|ui| {
-                if ui.button("Close").clicked() {
+                if ui.button(crate::tr("Close")).clicked() {
                     *close = true;
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if panels::accent_button(ui, pal, "Next", true) {
+                    if panels::accent_button(ui, pal, crate::tr("Next"), true) {
                         s.welcome_step = 1;
                     }
                 });
@@ -1736,11 +1736,11 @@ fn welcome_modal(
             });
             ui.add_space(14.);
             ui.horizontal(|ui| {
-                if ui.button("Back").clicked() {
+                if ui.button(crate::tr("Back")).clicked() {
                     s.welcome_step = 0;
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if panels::accent_button(ui, pal, "Next", true) {
+                    if panels::accent_button(ui, pal, crate::tr("Next"), true) {
                         s.welcome_step = 2;
                     }
                 });
@@ -1758,7 +1758,7 @@ fn welcome_modal(
             ui.add_space(12.);
             for (left_k, left_v, right_k, right_v) in [
                 ("Play / Pause", "Space", "Toggle Fullscreen", "F"),
-                ("Seek Backward / Forward", "← / →", "Volume", "↑ / ↓"),
+                ("Seek Backward / Forward", "← / →", crate::tr("Volume"), "↑ / ↓"),
                 ("Previous / Next Item", "P / N", "Show / Hide Queue", "L"),
                 ("Effects & Filters", "E", "Viewing Options", "V"),
             ] {
@@ -1780,7 +1780,7 @@ fn welcome_modal(
             }
             ui.add_space(14.);
             ui.horizontal(|ui| {
-                if ui.button("Back").clicked() {
+                if ui.button(crate::tr("Back")).clicked() {
                     s.welcome_step = 1;
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

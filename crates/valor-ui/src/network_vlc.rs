@@ -64,7 +64,7 @@ pub(super) fn render(
                 ui.painter().text(
                     r.left_center() + vec2(30., 0.),
                     Align2::LEFT_CENTER,
-                    "Network",
+                    crate::tr("Network"),
                     FontId::proportional(16.),
                     tk.fg_a1,
                 );

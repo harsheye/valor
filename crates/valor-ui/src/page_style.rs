@@ -30,7 +30,7 @@ fn media_fields(state: &ShellState, m: &MediaItem) -> Vec<(&'static str, String)
         fields.push(("Video", codec.clone()));
     }
     if let Some(codec) = &m.audio_codec {
-        fields.push(("Audio", codec.clone()));
+        fields.push((crate::tr("Audio"), codec.clone()));
     }
     if let Some(date) = meta.recorded {
         fields.push(("Recorded", date.format("%d %b %Y · %H:%M").to_string()));
@@ -73,7 +73,7 @@ pub fn dialogs(
                 ui.strong(format!("{}{episode}", payload.title));
                 ui.label("This will add another play to your Trakt watch history.");
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(crate::tr("Cancel")).clicked() {
                         ui.close();
                     }
                     confirmed = ui
@@ -181,7 +181,7 @@ pub fn dialogs(
                     }
                 });
             ui.separator();
-            if ui.button("Close").clicked() {
+            if ui.button(crate::tr("Close")).clicked() {
                 ui.close();
             }
         });

@@ -75,7 +75,7 @@ pub(crate) fn choice(ui: &mut Ui, label: &str, subtitle: Option<&str>, active: b
 
 pub(crate) fn dismiss_cross(ui: &mut Ui) -> bool {
     let (r, response) = ui.allocate_exact_size(vec2(36., 36.), Sense::click());
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Close"));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, crate::tr("Close")));
     let hot = response.hovered() || response.has_focus();
     let stroke = Stroke::new(if hot { 2.8 } else { 2.2 }, Color32::from_rgb(255, 63, 79));
     for delta in [vec2(7.,7.),vec2(7.,-7.)] {

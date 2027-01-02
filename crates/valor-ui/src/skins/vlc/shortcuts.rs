@@ -261,8 +261,8 @@ impl Editor {
         });
         if !self.error.is_empty(){ui.colored_label(tk.accent_main,&self.error);}
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
-            if panels::accent_button(ui,pal,"Save",self.editing.is_none()&&self.error.is_empty()){return Some(true);}
-            if components::button(ui,tk,96.,None,"Cancel",false).clicked(){return Some(false);}
+            if panels::accent_button(ui,pal,crate::tr("Save"),self.editing.is_none()&&self.error.is_empty()){return Some(true);}
+            if components::button(ui,tk,96.,None,crate::tr("Cancel"),false).clicked(){return Some(false);}
             None
         }).inner
     }

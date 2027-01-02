@@ -297,7 +297,7 @@ impl Controls<'_> {
         }
         ui.add_space(18.);
         ui.heading(if self.archive.series.is_empty() {
-            "Movies"
+            crate::tr("Movies")
         } else {
             "Titles"
         });

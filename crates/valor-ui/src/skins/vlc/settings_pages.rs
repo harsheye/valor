@@ -746,7 +746,7 @@ fn lastfm_controls_share_account_state_without_saving_credentials() {
 
 pub fn render_privacy_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut PrivacyState) -> bool {
     let mut changed = false;
-    section_header(ui, tk, "History");
+    section_header(ui, tk, crate::tr("History"));
     setting_row_spec(ui, tk, 36.0, "Never remember items matching", Some("Exclude paths from local watch history and play counts. Separate fragments with ; and use * for wildcards. Resume and Trakt are separate."), |ui| {
         let response = text_input(ui, tk, 310.0, 36.0, &mut st.exclude_pattern, "Private; *.sample.mkv", true);
         changed |= response.changed();
@@ -773,7 +773,7 @@ pub fn render_privacy_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut Privacy
     });
     setting_row_spec(ui, tk, 36.0, "Last.fm browser authorization", Some("Sign in on Last.fm. Valor saves the session in macOS Keychain."), |ui| {
         use LastFmAction::*;
-        let (label, action) = if status.connecting { ("Cancel", Cancel) }
+        let (label, action) = if status.connecting { (crate::tr("Cancel"), Cancel) }
             else if connected { ("Disconnect", Disconnect) } else { ("Connect", Connect) };
         ui.add_enabled_ui(cfg!(target_os = "macos") && (!status.busy || status.connecting || connected), |ui| {
             if small_action_button_w(ui, 116., label, tk.bg_a4, tk.fg_1, tk.bg_a2).clicked() {
@@ -903,7 +903,7 @@ pub fn render_controls_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut Contro
     const HSCROLL: &[DropdownItem<'static>] = &[DropdownItem::text("Seek"), DropdownItem::text("Volume")];
 
     setting_row_spec(ui, tk, 32.0, "Reset all shortcuts", None, |ui| {
-        st.reset_shortcuts = small_action_button_w(ui, 310.0, "Reset", tk.bg_a4, tk.fg_a2, tk.bg_a2).clicked();
+        st.reset_shortcuts = small_action_button_w(ui, 310.0, crate::tr("Reset"), tk.bg_a4, tk.fg_a2, tk.bg_a2).clicked();
     });
 
     ui.add_space(20.0);
@@ -2385,10 +2385,10 @@ impl Default for ExtensionsState {
 
 pub fn render_extensions_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut ExtensionsState) -> bool {
     section_header(ui, tk, "Add-ons");
-    text_input(ui, tk, ui.available_width(), 36.0, &mut st.search, "Search", true);
+    text_input(ui, tk, ui.available_width(), 36.0, &mut st.search, crate::tr("Search"), true);
     ui.add_space(12.0);
     let query = st.search.trim().to_lowercase();
-    let packs = super::languages::names().into_iter().skip(2)
+    let packs = super::languages::external_names().into_iter()
         .filter(|name| name.to_lowercase().contains(&query)).collect::<Vec<_>>();
     if packs.is_empty() {
         ui.label(if query.is_empty() { "No external language packs loaded." } else { "No matching packs." });

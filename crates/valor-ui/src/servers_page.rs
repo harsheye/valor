@@ -362,7 +362,7 @@ fn net_button(
     } else if show_done {
         done_label
     } else if show_retry {
-        "Retry"
+        crate::tr("Retry")
     } else {
         idle_label
     };
@@ -375,7 +375,7 @@ fn net_button(
     let icon_pad = if has_icon { 22.0 } else { 0.0 };
     let mut w = (galley.size().x + 30.0 + icon_pad).max(78.0);
     if busy_label != idle_label || done_label != idle_label {
-        for label in [idle_label, busy_label, done_label, "Retry"] {
+        for label in [idle_label, busy_label, done_label, crate::tr("Retry")] {
             let text = ui.painter().layout_no_wrap(label.into(), font.clone(), tokens.text_primary);
             w = w.max(text.size().x + 52.);
         }
@@ -870,7 +870,7 @@ fn network_folders(ui: &mut Ui, state: &mut ShellState, t: &ShellTokens, action:
                         status_badge(ui, "Mounted", StatusTone::Success, t);
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
-                            if net_action_button(ui, ("mount_rm", idx), None, "Remove", ButtonVariant::Danger, t).clicked() {
+                            if net_action_button(ui, ("mount_rm", idx), None, crate::tr("Remove"), ButtonVariant::Danger, t).clicked() {
                                 *action = ShellAction::RemoveFolder(path.clone());
                             }
                             if net_action_button(ui, ("mount_re", idx), Some("arrows-clockwise"), "Reconnect", ButtonVariant::Default, t).clicked() {
@@ -1133,7 +1133,7 @@ fn render_this_pc_server_section(
                                 state.settings.valor_share.enabled = false;
                                 *action = ShellAction::SaveValorShareSettings;
                             }
-                            if net_action_button(ui, "pc_cancel_stop", None, "Cancel", ButtonVariant::Default, tokens).clicked() {
+                            if net_action_button(ui, "pc_cancel_stop", None, crate::tr("Cancel"), ButtonVariant::Default, tokens).clicked() {
                                 state.network_confirm_stop_open = false;
                             }
                         },
@@ -1873,7 +1873,7 @@ fn render_connected_servers_section(
                     ui.set_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                        if net_action_button(ui, "srv_browse_back", Some("arrow-left"), "Back", ButtonVariant::Default, tokens).clicked() {
+                        if net_action_button(ui, "srv_browse_back", Some("arrow-left"), crate::tr("Back"), ButtonVariant::Default, tokens).clicked() {
                             if state.network_folder.is_empty() {
                                 state.network_browsing_server_id = None;
                             } else {

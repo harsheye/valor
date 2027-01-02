@@ -187,11 +187,11 @@ pub(super) fn card(
     controls.spacing_mut().item_spacing.x = 6.;
     let w = (controls.available_width() - 12.) / 3.;
     let playable = data.item_count > 0;
-    if button(&mut controls, "Play", w, true, playable) {
+    if button(&mut controls, crate::tr("Play"), w, true, playable) {
         PlaylistCardOutcome::Play(data.id.into())
     } else if button(&mut controls, "Shuffle", w, false, playable) {
         PlaylistCardOutcome::Shuffle(data.id.into())
-    } else if button(&mut controls, "Edit", w, false, true) {
+    } else if button(&mut controls, crate::tr("Edit"), w, false, true) {
         PlaylistCardOutcome::Edit(data.id.into())
     } else if resp.on_hover_text(data.name).clicked() {
         PlaylistCardOutcome::Open(data.id.into())
@@ -211,7 +211,7 @@ pub(super) fn back(ui: &mut Ui) -> bool {
     ui.painter().text(
         r.left_center() + vec2(23., 0.),
         Align2::LEFT_CENTER,
-        "Playlists",
+        crate::tr("Playlists"),
         FontId::proportional(15.),
         ink,
     );
@@ -253,7 +253,7 @@ fn modal_heading(ui: &mut Ui, title: &str, width: f32) -> bool {
         .circle_filled(c, 16., if close.hovered() { TRACK } else { BG });
     icon(ui, c, CnxIcon::CloseX, 16., TEXT);
     ui.add_space(8.);
-    close.on_hover_text("Close").clicked()
+    close.on_hover_text(crate::tr("Close")).clicked()
 }
 
 fn field(ui: &mut Ui, name: &mut String) -> bool {

@@ -363,7 +363,7 @@ impl Tester {
                 if ui
                     .add_sized(
                         vec2(compare_w, ctrl_h),
-                        egui::Button::new(RichText::new("Cancel").size(13.).color(t.text_primary))
+                        egui::Button::new(RichText::new(crate::tr("Cancel")).size(13.).color(t.text_primary))
                             .fill(t.field_fill)
                             .stroke(Stroke::new(1., t.field_border))
                             .corner_radius(ctrl_r),

@@ -516,7 +516,7 @@ impl EpisodeRow {
             let mut btn_ui = ui.new_child(egui::UiBuilder::new().max_rect(r));
             let btn_id = ui.scope_id().with(("ep_btn", series_key, ep.season, ep.episode));
             let clicked = if has_playable_file {
-                ActionButton::primary(btn_id, Some(ButtonIcon::Play), "Play")
+                ActionButton::primary(btn_id, Some(ButtonIcon::Play), crate::tr("Play"))
                     .min_width(btn_w)
                     .show(&mut btn_ui)
                     .clicked()

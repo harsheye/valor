@@ -219,7 +219,7 @@ pub fn feature(
         button_painter.text(
             play.center() + vec2(11., 0.),
             Align2::CENTER_CENTER,
-            if start > 0. { "Resume" } else { "Play" },
+            if start > 0. { crate::tr("Resume") } else { crate::tr("Play") },
             FontId::proportional(16.),
             Color32::BLACK,
         );
@@ -939,7 +939,7 @@ pub fn previews(
         );
         painter.circle_stroke(center, radius, Stroke::new(1., Color32::GRAY));
         if n == 1 || n == 3 {
-            crate::more::action_help(&b, if n == 1 { "Add to playlist" } else { "Add to queue" });
+            crate::more::action_help(&b, if n == 1 { "Add to playlist" } else { crate::tr("Add to queue") });
         }
         let saved = state.favourites.contains(&item.fingerprint);
         let icon = match n {

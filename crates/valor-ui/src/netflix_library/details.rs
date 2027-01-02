@@ -450,9 +450,9 @@ fn show_inner(
                         let label = if !playable {
                             "Unavailable"
                         } else if sec > 0. {
-                            "Resume"
+                            crate::tr("Resume")
                         } else {
-                            "Play"
+                            crate::tr("Play")
                         };
                         if playable {
                             crate::icons::paint_asset(
@@ -500,7 +500,7 @@ fn show_inner(
                             ),
                             (
                                 "queue",
-                                "Add to queue",
+                                crate::tr("Add to queue"),
                                 false,
                                 ShellAction::EnqueueMedia(vec![item.file_path.clone().into()]),
                             ),
@@ -568,7 +568,7 @@ fn show_inner(
                                             fingerprint: item.fingerprint.clone(), duration: item.duration, watched: !watched,
                                         }
                                     };
-                                } else if row(menu, "nav.history", "History") {
+                                } else if row(menu, "nav.history", crate::tr("History")) {
                                     state.history_search = title.clone();
                                     action = ShellAction::SelectNav(crate::shell_state::NavItem::History);
                                     close = true;
@@ -885,7 +885,7 @@ fn show_inner(
                                 .collect::<Vec<_>>()
                                 .join(" · "),
                             );
-                            field(ui, "Audio", item.audio_codec.as_deref().unwrap_or_default());
+                            field(ui, crate::tr("Audio"), item.audio_codec.as_deref().unwrap_or_default());
                             field(
                                 ui,
                                 "File",
@@ -925,7 +925,7 @@ fn show_inner(
                         },
                     );
                     crate::icons::paint_asset(ui.painter(), r.shrink(9.), "back", Color32::WHITE);
-                    back = b.on_hover_text("Back").clicked();
+                    back = b.on_hover_text(crate::tr("Back")).clicked();
                 }
                 close |= close_button(ui, origin, modal_rect);
             }

@@ -198,21 +198,21 @@ impl NavTabKind {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Movies => "Movies",
-            Self::Shows => "Shows",
-            Self::Videos => "Videos",
-            Self::Playlists => "Playlists",
-            Self::MyList => "My List",
+            Self::Movies => crate::tr("Movies"),
+            Self::Shows => crate::tr("Shows"),
+            Self::Videos => crate::tr("Videos"),
+            Self::Playlists => crate::tr("Playlists"),
+            Self::MyList => crate::tr("My List"),
         }
     }
 
     fn heading(self) -> &'static str {
         match self {
-            Self::Movies => "Movies",
-            Self::Shows => "Shows",
-            Self::Videos => "Videos",
-            Self::Playlists => "Playlists",
-            Self::MyList => "My List",
+            Self::Movies => crate::tr("Movies"),
+            Self::Shows => crate::tr("Shows"),
+            Self::Videos => crate::tr("Videos"),
+            Self::Playlists => crate::tr("Playlists"),
+            Self::MyList => crate::tr("My List"),
         }
     }
 }

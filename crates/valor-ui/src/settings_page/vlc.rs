@@ -358,7 +358,7 @@ pub(super) fn render(
                 let sw = ui.available_width().max(80.0);
                 let (back_r, back_resp) = ui.allocate_exact_size(vec2(sw, 30.0), Sense::click());
                 let back_resp = back_resp.on_hover_cursor(CursorIcon::PointingHand);
-                back_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Back"));
+                back_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, crate::tr("Back")));
                 if back_resp.hovered() {
                     ui.painter().rect_filled(back_r, CornerRadius::same(6), pal.nav_hover_bg);
                 }
@@ -376,7 +376,7 @@ pub(super) fn render(
                 ui.painter().text(
                     pos2(back_r.left() + 28.0, back_r.center().y),
                     Align2::LEFT_CENTER,
-                    "Back",
+                    crate::tr("Back"),
                     FontId::proportional(13.0),
                     back_fg,
                 );
@@ -386,7 +386,7 @@ pub(super) fn render(
                 }
                 ui.add_space(10.0);
                 let (box_r, _) = ui.allocate_exact_size(vec2(sw, 32.), Sense::hover());
-                let resp = crate::search_overlay::vlc_input(ui, box_r, search_id, &mut state.settings_search, "Search");
+                let resp = crate::search_overlay::vlc_input(ui, box_r, search_id, &mut state.settings_search, crate::tr("Search"));
                 let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                 if !state.settings_search.trim().is_empty() {
                     let results = search_matches(&state.settings_search);
@@ -525,7 +525,7 @@ pub(super) fn render(
                                 icons,
                                 Id::unique(("settings_nav_item", cat_idx)),
                                 icon_name,
-                                label,
+                                crate::tr(label),
                                 active,
                                 &pal,
                             );
@@ -560,7 +560,7 @@ pub(super) fn render(
                     if ui.button("← Back").clicked() {
                         state.leave_settings();
                     }
-                    let labels: Vec<&str> = SETTINGS_CATEGORIES.iter().map(|c| if c.id=="picture" {"Video"} else {c.title}).collect();
+                    let labels: Vec<&str> = SETTINGS_CATEGORIES.iter().map(|c| crate::tr(if c.id=="picture" {"Video"} else {c.title})).collect();
                     if let Some(i) = dark_select(
                         ui,
                         Id::unique("settings_compact_nav"),
@@ -575,12 +575,12 @@ pub(super) fn render(
                     }
                     ui.add_space(6.0);
                     let w = ui.available_width().max(80.0);
-                    let resp = dark_input(ui, search_id, &mut state.settings_search, "Search", w, &pal);
+                    let resp = dark_input(ui, search_id, &mut state.settings_search, crate::tr("Search"), w, &pal);
                     enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                 });
                 if !state.settings_search.trim().is_empty() {
                     for (idx, term) in search_matches(&state.settings_search).into_iter().take(4) {
-                        if ui.button(format!("{} · {}", SETTINGS_CATEGORIES[idx].title, crate::skins::vlc::languages::label(term))).clicked()
+                        if ui.button(format!("{} · {}", crate::tr(SETTINGS_CATEGORIES[idx].title), crate::skins::vlc::languages::label(term))).clicked()
                             || enter
                         {
                             state.settings_section = idx;
@@ -711,6 +711,7 @@ pub(super) fn render(
                         );
                     }
                     "general" => {
+                        crate::skins::vlc::settings::language_picker(ui, &tk, &mut state.settings.vlc_language);
                         if let Some(act) =
                             render_general_tab(ui, state, mt, &pal, icons, &mut confirm_dialog)
                         {
@@ -1404,7 +1405,7 @@ fn render_picture_tab(
         },
     );
     kv_row(ui, icons, pal, "Reset picture", None, 36.0, |ui, _| {
-        if dark_button(ui, "Reset", 92.0, pal).clicked() {
+        if dark_button(ui, crate::tr("Reset"), 92.0, pal).clicked() {
             inline_options(ui, |_, _, all| {
                 let video = &mut all.video;
                 video.hue = 0.; video.brightness = 0.; video.contrast = 0.;
@@ -1494,7 +1495,7 @@ fn render_audio_tab(
     });
 
     ui.add_space(18.0);
-    section_title(ui, "Volume", pal);
+    section_title(ui, crate::tr("Volume"), pal);
     let max_vol = i32::from(state.settings.vlc_output.normalized().max_volume);
     let max_lbl = format!("{max_vol}%");
     let mid_lbl = format!("{}%", max_vol / 2);
@@ -1606,7 +1607,7 @@ fn render_audio_tab(
     *slider_is_dragging |= vertical_eq_panel(ui, icons, &mut state.settings.music_eq, pal);
     ui.add_space(10.0);
     kv_row(ui, icons, pal, "Reset equalizer", None, 36.0, |ui, _| {
-        if dark_button(ui, "Reset", 92.0, pal).clicked() {
+        if dark_button(ui, crate::tr("Reset"), 92.0, pal).clicked() {
             state.settings.music_eq = valor_core::settings::MusicEq::default();
         }
     });
@@ -1892,7 +1893,7 @@ fn render_subtitles_tab(
     }
 
     kv_row(ui, icons, pal, "Reset subtitle defaults", None, 36.0, |ui, _| {
-        if dark_button(ui, "Reset", 92.0, pal).clicked() {
+        if dark_button(ui, crate::tr("Reset"), 92.0, pal).clicked() {
             state.settings.subtitle_font = "Inter".to_string();
             state.settings.vlc_mono_font.clear();
             state.settings.subtitle_scale_pct = 100;
@@ -2031,7 +2032,7 @@ fn render_streaming_tab(
     });
 
     ui.add_space(18.0);
-    section_title(ui, "Streaming", pal);
+    section_title(ui, crate::tr("Streaming"), pal);
     kv_row(ui, icons, pal, "Maximum resolution", Some("Upper height limit for transcoded HLS streams."), 36.0, |ui, w| {
         let labels: Vec<&str> = heights.iter().map(|(_, l)| *l).collect();
         let idx = heights.iter().position(|(v, _)| *v == server.max_stream_height).unwrap_or(0);
@@ -2108,7 +2109,7 @@ fn render_library_tab(
         if accent_button(ui, "+ Add folder", 112.0, pal).clicked() {
             out = Some(ShellAction::AddFolderPicker);
         }
-        if dark_button(ui, "Folders", 92., pal).clicked() {
+        if dark_button(ui, crate::tr("Folders"), 92., pal).clicked() {
             state.leave_settings();
             state.selected_nav = crate::shell_state::NavItem::Scans;
             out = Some(ShellAction::SelectNav(state.selected_nav));
@@ -2187,7 +2188,7 @@ fn render_library_tab(
                             out = Some(ShellAction::ScanFolder(path.clone()));
                         }
                     });
-                    if dark_button(ui, "Open", 68.0, pal).clicked() {
+                    if dark_button(ui, crate::tr("Open"), 68.0, pal).clicked() {
                         out = Some(ShellAction::OpenWatchedFolder(path.clone()));
                     }
                     if dark_button(ui, "Exclude subfolder…", 136.0, pal).clicked() {
@@ -2196,7 +2197,7 @@ fn render_library_tab(
                     let rm_resp = ui
                         .add(
                             egui::Button::new(
-                                RichText::new("Remove").size(12.5).color(pal.danger_text),
+                                RichText::new(crate::tr("Remove")).size(12.5).color(pal.danger_text),
                             )
                             .fill(pal.surface_elevated)
                             .stroke(Stroke::new(1.0, pal.border))
@@ -2564,8 +2565,8 @@ fn render_general_tab(
 ) -> Option<ShellAction> {
     let mut out_action = None;
 
-    section_title(ui, "Window", pal);
     let settings = &mut state.settings;
+    section_title(ui, "Window", pal);
     for (label, value) in [
         ("Start in compact mode", &mut settings.vlc_start_compact),
         ("Show the file name in the title bar", &mut settings.vlc_show_file_in_title),
@@ -2666,7 +2667,7 @@ fn render_general_tab(
         ui,
         icons,
         pal,
-        "Text size",
+        crate::tr("Text size"),
         Some("Adjust interface typography scaling."),
         36.0,
         |ui, w| {
@@ -3420,7 +3421,11 @@ fn player_options(ui: &mut Ui, tk: &crate::skins::vlc::tokens::VlcThemeTokens, c
     for &page in pages {
         ui.add_space(12.);
         ui.push_id(("player_options", page as u8), |ui| {
-            prefs::render_settings_page(ui, tk, page, &mut global, &mut local);
+            if page == General {
+                prefs::diagnostics(ui, tk, &mut global);
+            } else {
+                prefs::render_settings_page(ui, tk, page, &mut global, &mut local);
+            }
         });
     }
     local.save_effects(&mut s.player_audio_effects, &mut s.player_picture);

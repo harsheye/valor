@@ -83,7 +83,7 @@ pub(super) fn show(
     let close_resp = ui
         .interact(close_r, ui.scope_id().with("cust_close"), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text("Close");
+        .on_hover_text(crate::tr("Close"));
     if close_resp.hovered() {
         p.rect_filled(close_r, 6, t.bg_a1);
     }
@@ -338,7 +338,7 @@ pub(super) fn show(
     );
     let cancel_r = Rect::from_min_size(pos2(start.x + 20., footer_y + 18.), vec2(84., 32.));
     let save_r = Rect::from_min_size(pos2(panel.right() - 104., footer_y + 18.), vec2(84., 32.));
-    for (save, r, label) in [(false, cancel_r, "Cancel"), (true, save_r, "Save")] {
+    for (save, r, label) in [(false, cancel_r, crate::tr("Cancel")), (true, save_r, crate::tr("Save"))] {
         let resp = ui
             .interact(r, ui.scope_id().with(("footer", label)), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);

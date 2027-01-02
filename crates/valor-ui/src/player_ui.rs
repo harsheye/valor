@@ -1527,7 +1527,7 @@ pub fn show(
             state.more_options_open = false;
             state.panel = None;
         }
-        if top_btn(ui, "top_queue", rect.right() - 32.0, "dock.queue", "Queue", state.panel == Some(PlayerPanel::Queue)).clicked() {
+        if top_btn(ui, "top_queue", rect.right() - 32.0, "dock.queue", crate::tr("Queue"), state.panel == Some(PlayerPanel::Queue)).clicked() {
             state.panel = if state.panel == Some(PlayerPanel::Queue) { None } else { Some(PlayerPanel::Queue) };
             panel_just_opened = true;
         }
@@ -2139,7 +2139,7 @@ pub fn show(
                                     .show(ui, |ui| {
                                         ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
-                                            for (idx, lbl) in [(1u8, "Subtitles"), (0u8, "Audio")] {
+                                            for (idx, lbl) in [(1u8, crate::tr("Subtitles")), (0u8, crate::tr("Audio"))] {
                                                 let active = state.tracks_popover_tab == idx;
                                                 if ui.add(
                                                     egui::Button::new(RichText::new(lbl).size(12.0).strong().color(if active { cnx_dark_txt } else { Color32::from_gray(225) }))
@@ -2163,7 +2163,7 @@ pub fn show(
                                         state.subtitles_popup_open = false;
                                     }
                                     if ui.add(
-                                        egui::Button::new(RichText::new("Reset").size(11.5).color(Color32::WHITE))
+                                        egui::Button::new(RichText::new(crate::tr("Reset")).size(11.5).color(Color32::WHITE))
                                             .fill(cnx_surface)
                                             .stroke(Stroke::new(1.0, cnx_border))
                                             .corner_radius(CornerRadius::same(6))
@@ -2257,7 +2257,7 @@ pub fn show(
                                             ] {
                                                 let act = state.eq_preset == pname;
                                                 if ui.add(
-                                                    egui::Button::new(RichText::new(pname).size(10.5).color(if act { cnx_dark_txt } else { Color32::from_gray(220) }))
+                                                    egui::Button::new(RichText::new(crate::tr(pname)).size(10.5).color(if act { cnx_dark_txt } else { Color32::from_gray(220) }))
                                                         .fill(if act { cnx_peach } else { cnx_surface })
                                                         .stroke(Stroke::new(1.0, cnx_border))
                                                         .corner_radius(CornerRadius::same(6)),
@@ -2522,7 +2522,7 @@ pub fn show(
             let playing = snapshot.state == PlaybackState::Playing;
             let play_resp = OverlayButton::transport(ui.scope_id().with("transport_play"), play_btn_rect)
                 .icon(if playing { "transport.pause" } else { "transport.play" })
-                .tooltip(if playing { "Pause" } else { "Play" })
+                .tooltip(if playing { crate::tr("Pause") } else { crate::tr("Play") })
                 .show(ui, theme, icons);
             if play_resp.clicked() {
                 command_sender(PlayerCommand::Toggle {
@@ -2746,7 +2746,7 @@ pub fn show(
                 state.more_options_open = false;
                 panel_just_opened = true;
             }
-            if item_btn(ui, "Queue") {
+            if item_btn(ui, crate::tr("Queue")) {
                 state.panel = Some(PlayerPanel::Queue);
                 state.more_options_open = false;
                 panel_just_opened = true;
@@ -2844,11 +2844,11 @@ pub fn show(
                         });
                         ui.label(message);
                         ui.horizontal(|ui| {
-                            if ui.button("Retry").clicked() {
+                            if ui.button(crate::tr("Retry")).clicked() {
                                 action.retry_playback = true;
                                 command_sender(PlayerCommand::Retry { token: snapshot.token });
                             }
-                            if ui.button("Back").clicked() {
+                            if ui.button(crate::tr("Back")).clicked() {
                                 action.leave = true;
                             }
                         });
@@ -3181,7 +3181,7 @@ pub fn show(
                                             state.panel = None;
                                         }
                                         if ui.add(
-                                            egui::Button::new(RichText::new("Reset").size(11.5).color(Color32::WHITE))
+                                            egui::Button::new(RichText::new(crate::tr("Reset")).size(11.5).color(Color32::WHITE))
                                                 .fill(cnx_surface)
                                                 .stroke(Stroke::new(1.0, cnx_border))
                                                 .corner_radius(CornerRadius::same(6))
@@ -3222,7 +3222,7 @@ pub fn show(
                                         ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
                                             let tab_w = (ui.available_width() - 12.0) / 4.0;
-                                            for (idx, lbl) in [(0u8, "Video"), (1u8, "Playback"), (2u8, "Chapters"), (3u8, "Info")] {
+                                            for (idx, lbl) in [(0u8, "Video"), (1u8, crate::tr("Playback")), (2u8, "Chapters"), (3u8, "Info")] {
                                                 let active = state.viewing_tab == idx;
                                                 if ui.add(
                                                     egui::Button::new(
@@ -3717,7 +3717,7 @@ pub fn show(
                                                 Stroke::NONE,
                                                 egui::StrokeKind::Inside,
                                             );
-                                            ui.painter().text(play_rect.center(), Align2::CENTER_CENTER, "Play", FontId::proportional(11.5), Color32::WHITE);
+                                            ui.painter().text(play_rect.center(), Align2::CENTER_CENTER, crate::tr("Play"), FontId::proportional(11.5), Color32::WHITE);
                                             if play_resp.clicked() {
                                                 command_sender(PlayerCommand::JumpToQueue { token: snapshot.token, index });
                                             }
@@ -4086,7 +4086,7 @@ pub fn show(
                                 egui::ScrollArea::vertical()
                                     .max_height(tracks_height)
                                     .show(ui, |ui| {
-                                        ui.label(RichText::new("Audio").size(14.0).strong().color(Color32::WHITE));
+                                        ui.label(RichText::new(crate::tr("Audio")).size(14.0).strong().color(Color32::WHITE));
                                         ui.add_space(4.0);
                                         let audio_tracks: Vec<_> = snapshot.tracks.iter().filter(|track| track.kind == "audio").collect();
                                         if audio_tracks.is_empty() {
@@ -4109,7 +4109,7 @@ pub fn show(
                                         ui.separator();
                                         ui.add_space(8.0);
                                         ui.horizontal(|ui| {
-                                            ui.label(RichText::new("Subtitles").size(14.0).strong().color(Color32::WHITE));
+                                            ui.label(RichText::new(crate::tr("Subtitles")).size(14.0).strong().color(Color32::WHITE));
                                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                                 if ui.small_button("Off").clicked() { command_sender(PlayerCommand::DisableSubtitles { token: snapshot.token }); }
                                                 ui.add_space(6.0);

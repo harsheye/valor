@@ -302,7 +302,7 @@ fn render_picker(ui: &mut Ui, window_rect: Rect, state: &mut ShellState, tokens:
                     let device = state.cast_snapshot.device.as_ref()
                         .map(|d| d.name.as_str()).unwrap_or("Device");
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.add(egui::Button::new(RichText::new("Cancel").strong().color(tokens.text_primary))
+                        if ui.add(egui::Button::new(RichText::new(crate::tr("Cancel")).strong().color(tokens.text_primary))
                             .fill(tokens.control_track).stroke(Stroke::new(1., tokens.divider_strong))
                             .corner_radius(8).min_size(vec2(84., 32.))).clicked() {
                             state.cast_actions.push(CastUiAction::Disconnect);

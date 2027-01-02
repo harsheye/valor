@@ -1230,14 +1230,14 @@ pub fn render_audio_subtitles_panel(
             ui.painter().text(
                 Pos2::new(panel_rect.left() + tk.px(34.0), panel_rect.top() + pad_top),
                 Align2::LEFT_TOP,
-                "Audio",
+                crate::tr("Audio"),
                 FontId::proportional(tk.px(34.0)),
                 fg,
             );
             ui.painter().text(
                 Pos2::new(panel_rect.left() + audio_w + tk.px(28.0), panel_rect.top() + pad_top),
                 Align2::LEFT_TOP,
-                "Subtitles",
+                crate::tr("Subtitles"),
                 FontId::proportional(tk.px(34.0)),
                 fg,
             );
@@ -1582,7 +1582,7 @@ pub fn render_stats_panel(
             if can_save || download.downloading {
                 let rect = close_rect.translate(egui::vec2(-tk.px(50.), 0.));
                 let busy = download.downloading;
-                let label = if !busy { "Download" } else if download.download_is_resumable { "Pause download" } else { "Cancel download" };
+                let label = if !busy { crate::tr("Download") } else if download.download_is_resumable { "Pause download" } else { "Cancel download" };
                 let resp = accessible_button(ui, rect, Id::unique("stats_download"), label, tk).on_hover_text(label);
                 download_clicked = resp.clicked();
                 if resp.hovered() { ui.painter().circle_filled(rect.center(), rect.width()/2., hov); }
@@ -1744,7 +1744,7 @@ pub fn render_stats_panel(
                             }
                         })
                         .unwrap_or_else(|| "—".into());
-                    kv(ui, "Audio", audio, None);
+                    kv(ui, crate::tr("Audio"), audio, None);
                     let size_bytes = snapshot.file_size_bytes.max(meta.map_or(0, |m| m.file_size_bytes));
                     if size_bytes > 0 {
                         kv(ui, "File size", crate::media_stats::fmt_bytes(size_bytes), None);

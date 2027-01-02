@@ -206,7 +206,7 @@ pub fn main_menu(ui: &mut Ui, tk: &VlcThemeTokens, profile_label: &str) -> Optio
         MenuEntry::submenu("icons/profile-two-tone.svg", &profile_text),
         MenuEntry::item("icons/hotkeys-two-tone.svg", "Keyboard Shortcuts"),
         MenuEntry::item("icons/paint-two-tone.svg", "Customize Player"),
-        MenuEntry::shortcut("icons/settings-two-tone.svg", "Settings", "Ctrl + P"),
+        MenuEntry::shortcut("icons/settings-two-tone.svg", crate::tr("Settings"), "Ctrl + P"),
         MenuEntry::shortcut("icons/info-two-tone.svg", "About VLC", "Shift + F1"),
     ];
     menu_panel(ui, tk, 375.0, &items)
@@ -216,7 +216,7 @@ pub fn profiles_submenu(ui: &mut Ui, tk: &VlcThemeTokens, active: usize) -> Opti
     let items = [
         MenuEntry::Item {
             icon: if active == 0 { Some("icons/check-active.svg") } else { None },
-            label: "Movies",
+            label: crate::tr("Movies"),
             right: OptionRight::None,
             state: OptionState::Default,
         },
@@ -228,7 +228,7 @@ pub fn profiles_submenu(ui: &mut Ui, tk: &VlcThemeTokens, active: usize) -> Opti
         },
         MenuEntry::Item {
             icon: if active == 2 { Some("icons/check-active.svg") } else { None },
-            label: "Music",
+            label: crate::tr("Music"),
             right: OptionRight::None,
             state: OptionState::Default,
         },

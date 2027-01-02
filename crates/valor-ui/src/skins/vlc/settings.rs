@@ -105,18 +105,18 @@ impl SettingsPage {
         }
     }
 
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
-            Self::General => "General",
+            Self::General => crate::tr("General"),
             Self::Interface => "Interface",
-            Self::Privacy => "Privacy",
+            Self::Privacy => crate::tr("Privacy"),
             Self::Controls => "Controls",
-            Self::Playback => "Playback",
+            Self::Playback => crate::tr("Playback"),
             Self::Video => "Video",
-            Self::Audio => "Audio",
-            Self::Subtitles => "Subtitles",
-            Self::Library => "Library",
-            Self::Network => "Network",
+            Self::Audio => crate::tr("Audio"),
+            Self::Subtitles => crate::tr("Subtitles"),
+            Self::Library => crate::tr("Library"),
+            Self::Network => crate::tr("Network"),
             Self::Performance => "Performance",
             Self::Recording => "Recording",
             Self::Extensions => "Extensions",
@@ -205,7 +205,7 @@ pub(crate) fn section_header(ui: &mut Ui, tk: &VlcThemeTokens, title: &str) {
     ui.painter().text(
         pos2(rect.left(), rect.center().y),
         Align2::LEFT_CENTER,
-        title,
+        crate::tr(title),
         fonts::inter_medium(16.0),
         tk.fg_2,
     );
@@ -304,7 +304,7 @@ pub(crate) fn reset_requested(ctx: &egui::Context, consume: bool) -> bool {
 }
 
 fn reset_button(ui: &mut Ui, tk: &VlcThemeTokens) {
-    if small_action_button(ui, "Reset", tk.bg_a4, tk.fg_1, tk.bg_a2).clicked() {
+    if small_action_button(ui, crate::tr("Reset"), tk.bg_a4, tk.fg_1, tk.bg_a2).clicked() {
         ui.data_mut(|data| data.insert_temp(Id::unique("vlc_confirm_reset_defaults"), true));
         ui.ctx().request_repaint();
     }
@@ -333,10 +333,30 @@ fn vlc_reset_requests_confirmation_once() {
 }
 
 pub fn render_global_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut GlobalSettingsState) -> bool {
+    let changed = language_picker(ui, tk, &mut st.language);
+    diagnostics(ui, tk, st);
+    changed
+}
+
+pub(crate) fn language_picker(ui: &mut Ui, tk: &VlcThemeTokens, language: &mut String) -> bool {
     let mut changed = false;
 
     let languages = super::languages::names();
     let items: Vec<_> = languages.iter().map(|name| DropdownItem::text(name)).collect();
+    section_header(ui, tk, "Language");
+    setting_row_spec(ui, tk, 36.0, "Interface language", Some("Applies across themes. Missing translations use English."), |ui| {
+        let mut index = languages.iter().position(|s| s == language).unwrap_or(0);
+        if compact_dropdown(ui, tk, Id::unique("gs_lang"), 310.0, &items, &mut index) {
+            language.clone_from(&languages[index]);
+            super::languages::select(language);
+            changed = true;
+        }
+    });
+    ui.add_space(20.);
+    changed
+}
+
+pub(crate) fn diagnostics(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut GlobalSettingsState) {
     const LOG_DETAILS: &[DropdownItem<'static>] = &[
         DropdownItem::text("Errors only"),
         DropdownItem::text("Warnings and errors"),
@@ -353,16 +373,6 @@ pub fn render_global_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut GlobalSe
         DropdownItem::text("Local0"),
     ];
 
-    section_header(ui, tk, "Language");
-    setting_row_spec(ui, tk, 36.0, "Interface language", Some("Changes VLC settings labels. Missing translations use English."), |ui| {
-        let mut index = languages.iter().position(|s| s == &st.language).unwrap_or(0);
-        if compact_dropdown(ui, tk, Id::unique("gs_lang"), 310.0, &items, &mut index) {
-            st.language.clone_from(&languages[index]);
-            super::languages::select(&st.language);
-            changed = true;
-        }
-    });
-    ui.add_space(20.);
     section_header(ui, tk, "Diagnostics");
     setting_row_spec(
         ui,
@@ -474,7 +484,7 @@ pub fn render_global_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut GlobalSe
             "Open configurations folder",
             Some("Reveal the folder where settings and cached preferences are stored."),
             |ui| {
-                if small_action_button(ui, "Open", tk.bg_a4, tk.fg_a2, tk.bg_a2).clicked() {
+                if small_action_button(ui, crate::tr("Open"), tk.bg_a4, tk.fg_a2, tk.bg_a2).clicked() {
                     ui.data_mut(|d| d.insert_temp(Id::unique("vlc_open_config"), true));
                     ui.ctx().request_repaint();
                 }
@@ -543,7 +553,6 @@ pub fn render_global_content(ui: &mut Ui, tk: &VlcThemeTokens, st: &mut GlobalSe
         );
     }
 
-    changed
 }
 
 pub fn render_settings_page(

@@ -212,7 +212,7 @@ pub(super) fn clear_confirm(
             let cancel_r = Rect::from_min_size(pos2(r.left() + 16., btn_y), vec2(108., 32.));
             let confirm_r = Rect::from_min_size(pos2(r.right() - 16. - 108., btn_y), vec2(108., 32.));
             let mut cancel_ui = ui.new_child(egui::UiBuilder::new().max_rect(cancel_r));
-            if crate::skins::vlc::components::button(&mut cancel_ui, &tk, 108., None, "Cancel", false)
+            if crate::skins::vlc::components::button(&mut cancel_ui, &tk, 108., None, crate::tr("Cancel"), false)
                 .clicked()
             {
                 state.history_ui.clear_confirm_open = false;
@@ -308,7 +308,7 @@ pub(super) fn show_toast(
 }
 fn history_kind_label(item: &HistoryItem) -> &'static str {
     match item.kind {
-        MediaKind::Show => "Series",
+        MediaKind::Show => crate::tr("Series"),
         MediaKind::Movie => "Movie",
         MediaKind::Video => "Video",
     }

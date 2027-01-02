@@ -666,7 +666,7 @@ fn select(ui: &mut Ui, t: &Theme, name: &str, current: &mut String, values: &[&s
 }
 
 fn appearance(ui: &mut Ui, t: &Theme, p: &mut data::Preferences) {
-    heading(ui, t, "Appearance");
+    heading(ui, t, crate::tr("Appearance"));
     select(ui, t, "Font", &mut p.sub_font, &["Inter", "Outfit", "Mono", "Segoe UI"]);
     let mut scale = f64::from(p.sub_scale);
     row(ui, t, &format!("Font size  {}%", p.sub_scale), 37.);
@@ -706,7 +706,7 @@ pub(super) fn advanced(ui: &mut Ui, t: &Theme, c: &mut PlayerController<'_>, tab
             toggle(ui, t, "Timeline previews", 48., &mut p.preview);
         }
         1 => {
-            heading(ui, t, "Picture");
+            heading(ui, t, crate::tr("Picture"));
             select(ui, t, "Tone mapping", &mut p.tone_mapping, &["auto", "clip", "hable", "mobius", "bt.2446a"]);
             if components::button(ui, t, ui.available_width(), None, "Take snapshot", false).clicked() {
                 c.action_mut().vlc_snapshot = true;

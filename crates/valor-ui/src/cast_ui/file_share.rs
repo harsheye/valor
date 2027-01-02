@@ -70,7 +70,7 @@ impl FileShare {
                 }
             } else if self.pending.is_some() {
                 ui.label("Creating link…");
-                if small_pill_button(ui, "Cancel", false, tokens).clicked() {
+                if small_pill_button(ui, crate::tr("Cancel"), false, tokens).clicked() {
                     self.pending = None;
                 }
             } else if small_pill_button(ui, "Share this file", true, tokens).clicked() {

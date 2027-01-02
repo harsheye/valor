@@ -209,7 +209,7 @@ fn dialog_with_recovery(ctx: &Context, raw: &str, clipboard: bool, retry: bool, 
                     let (rect, hit) = ui.allocate_exact_size(Vec2::splat(28.), Sense::click());
                     draw_svg_icon(ui.painter(), rect.center(), 18.,
                         if hit.hovered() || hit.has_focus() { tk.accent_main } else { tk.fg_a2 }, "close");
-                    if hit.on_hover_text("Close").clicked() { choice = Some(Choice::Back); }
+                    if hit.on_hover_text(crate::tr("Close")).clicked() { choice = Some(Choice::Back); }
                 });
                 ui.label(RichText::new(help).font(fonts::inter_regular(14.)).color(tk.fg_a1));
                 ui.separator();
@@ -240,7 +240,7 @@ fn dialog_with_recovery(ctx: &Context, raw: &str, clipboard: bool, retry: bool, 
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(code).monospace().strong().color(accent));
                 ui.label(
-                    RichText::new(if clipboard { "Clipboard" } else { "Playback" })
+                    RichText::new(if clipboard { "Clipboard" } else { crate::tr("Playback") })
                         .color(Color32::LIGHT_GRAY),
                 );
             });
@@ -277,7 +277,7 @@ fn dialog_with_recovery(ctx: &Context, raw: &str, clipboard: bool, retry: bool, 
                 }
                 if ui
                     .add(
-                        Button::new(if clipboard { "Dismiss" } else { "Back" })
+                        Button::new(if clipboard { "Dismiss" } else { crate::tr("Back") })
                             .min_size(vec2(84., 34.))
                             .corner_radius(8),
                     )

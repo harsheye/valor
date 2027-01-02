@@ -273,7 +273,7 @@ pub fn render_history_page(
                 p.rect_filled(Rect::from_min_size(c + vec2(i as f32 * 6. - 8., 8. - h), vec2(4., h)), 1, TEXT);
             }
             if !compact {
-                p.text(c + vec2(16., 0.), Align2::LEFT_CENTER, if open { "History" } else { "Activity" }, sf, TEXT);
+                p.text(c + vec2(16., 0.), Align2::LEFT_CENTER, if open { crate::tr("History") } else { "Activity" }, sf, TEXT);
             }
             if resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(label).clicked() {
                 state.history_ui.analytics_open = !open;
@@ -508,7 +508,7 @@ pub fn render_history_page(
                     ui.strong("Filters");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button("×").on_hover_text("Close filters").clicked() { ui.close(); }
-                        if ui.add_enabled(active_count > 0, egui::Button::new("Reset").frame(false)).clicked() {
+                        if ui.add_enabled(active_count > 0, egui::Button::new(crate::tr("Reset")).frame(false)).clicked() {
                             state.history_ui.status_filter = StatusFilter::Any;
                             state.history_ui.min_duration_secs = 0;
                             state.history_selected_day = None;
@@ -1055,7 +1055,7 @@ fn render_clear_confirm_popover_anchor(
             let cp = ui.painter();
             cp.rect_filled(cancel, crate::more::CONTROL_RADIUS, CARD);
             cp.rect_stroke(cancel, crate::more::CONTROL_RADIUS, Stroke::new(1.0, BORDER), StrokeKind::Inside);
-            cp.text(cancel.center(), Align2::CENTER_CENTER, "Cancel", f(12.5, false), TEXT);
+            cp.text(cancel.center(), Align2::CENTER_CENTER, crate::tr("Cancel"), f(12.5, false), TEXT);
             if cres.clicked() {
                 state.history_ui.clear_confirm_open = false;
             }

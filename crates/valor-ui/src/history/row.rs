@@ -52,9 +52,9 @@ fn play_label(item: &HistoryItem) -> &'static str {
     if is_completed(item) {
         "Replay"
     } else if item.paused_at_secs == 0 {
-        "Play"
+        crate::tr("Play")
     } else {
-        "Resume"
+        crate::tr("Resume")
     }
 }
 
@@ -641,7 +641,7 @@ pub fn render_history_row(
                 outcome = RowOutcome::Playlist(target_path.clone());
                 menu.close();
             }
-            if menu_item(menu, "queue", "Add to queue", false) {
+            if menu_item(menu, "queue", crate::tr("Add to queue"), false) {
                 outcome = RowOutcome::Enqueue(target_path.clone());
                 menu.close();
             }

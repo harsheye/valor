@@ -213,7 +213,7 @@ pub fn controls(ui: &mut Ui, eq: &mut MusicEq, t: &ShellTokens) -> bool {
     p.text(
         reset.center(),
         Align2::CENTER_CENTER,
-        "Reset",
+        crate::tr("Reset"),
         FontId::proportional(13.),
         t.text_primary,
     );

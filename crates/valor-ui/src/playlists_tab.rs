@@ -64,7 +64,7 @@ pub fn vlc_playlist_grid(
         let content_w = ui.available_width();
         ui.add_space(16.);
         let (header,_)=ui.allocate_exact_size(vec2(content_w,54.),Sense::hover());
-        ui.painter().text(pos2(header.left(),header.top()+16.),Align2::LEFT_CENTER,"Playlists",fonts::inter_semibold(24.),tk.fg_1);
+        ui.painter().text(pos2(header.left(),header.top()+16.),Align2::LEFT_CENTER,crate::tr("Playlists"),fonts::inter_semibold(24.),tk.fg_1);
         let count_lbl = format!("{} playlist{}",names.len(),if names.len()==1{""}else{"s"});
         ui.painter().text(pos2(header.left(),header.top()+42.),Align2::LEFT_CENTER,count_lbl,fonts::inter_regular(12.5),tk.fg_a2);
         let btn_r = Rect::from_min_size(pos2(header.right()-126.,header.top()+8.),vec2(126.,34.));
@@ -156,7 +156,7 @@ pub fn render_playlists_view(
         let selection = vlc_playlist_grid(ui, state, &names, |idx, resp| {
             let pl = &playlists[idx];
             resp.context_menu(|ui| {
-                if ui.button("Play").clicked() { *action = ShellAction::PlayPlaylist(pl.id.clone()); ui.close(); }
+                if ui.button(crate::tr("Play")).clicked() { *action = ShellAction::PlayPlaylist(pl.id.clone()); ui.close(); }
                 if ui.button("Shuffle").clicked() { *action = ShellAction::ShufflePlaylist(pl.id.clone()); ui.close(); }
             });
         });
@@ -399,7 +399,7 @@ pub fn render_playlists_view(
                     let create_clicked = ui.add_enabled(name_ok, egui::Button::new(
                         RichText::new("Create").strong().color(tokens.text_on_accent))
                         .fill(tokens.accent).corner_radius(8).min_size(vec2(96.,38.))).clicked();
-                    if ui.add(egui::Button::new("Cancel").frame(false).min_size(vec2(76.,38.))).clicked() {
+                    if ui.add(egui::Button::new(crate::tr("Cancel")).frame(false).min_size(vec2(76.,38.))).clicked() {
                         new_modal_open = false;
                     }
                     name_ok && (create_clicked || enter_pressed)
@@ -450,7 +450,7 @@ pub fn render_playlists_view(
                     if ActionButton::secondary(
                         ui.scope_id().with("pl_ren_cancel"),
                         None,
-                        "Cancel",
+                        crate::tr("Cancel"),
                     )
                     .show(ui)
                     .clicked()
@@ -941,7 +941,7 @@ pub fn render_add_to_playlist_modal(
                             ui.painter().text(
                                 pos2(pill_r.left() + 23.0, pill_r.center().y),
                                 Align2::LEFT_CENTER,
-                                if already_added { "Added" } else { "Add" },
+                                if already_added { "Added" } else { crate::tr("Add") },
                                 crate::cnx_theme::font_outfit_semibold(11.5),
                                 pill_fg,
                             );
@@ -1391,7 +1391,7 @@ let chev_st = Stroke::new(1.5, back_col);
                             );
                             }
                             let back_galley =
-                                ui.painter().layout_no_wrap("Playlists".to_string(), back_font, back_col);
+                                ui.painter().layout_no_wrap(crate::tr("Playlists").to_string(), back_font, back_col);
                             ui.painter().galley(
                                 pos2(back_r.min.x + 13.0, back_r.center().y - back_galley.size().y * 0.5),
                                 back_galley,
@@ -2328,7 +2328,7 @@ let xs = Stroke::new(1.6, x_col);
                             |ui| {
                                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
                                 let del_btn = egui::Button::new(
-                                    RichText::new("Delete")
+                                    RichText::new(crate::tr("Delete"))
                                         .size(13.0)
                                         .strong()
                                         .color(Color32::WHITE),
@@ -2347,7 +2347,7 @@ let xs = Stroke::new(1.6, x_col);
                                 }
 
                                 let cancel_btn = egui::Button::new(
-                                    RichText::new("Cancel")
+                                    RichText::new(crate::tr("Cancel"))
                                         .size(13.0)
                                         .color(tokens.text_primary),
                                 )

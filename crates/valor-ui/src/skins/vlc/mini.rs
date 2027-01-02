@@ -188,7 +188,7 @@ pub fn controls(
         p.text(
             head.center(),
             Align2::CENTER_CENTER,
-            "Queue",
+            crate::tr("Queue"),
             inter_regular(16.),
             tk.fg_a1,
         );

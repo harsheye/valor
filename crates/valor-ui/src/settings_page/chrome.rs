@@ -150,7 +150,7 @@ pub fn section_title(ui: &mut Ui, title: &str, pal: &SettingsPalette) {
         ui.scroll_to_cursor(Some(Align::Min));
     }
     ui.label(
-        RichText::new(title)
+        RichText::new(crate::tr(title))
             .font(crate::cnx_theme::font_outfit_semibold(16.))
             .color(pal.text_primary),
     );
@@ -201,7 +201,7 @@ pub fn kv_row<R>(
             ui.spacing_mut().item_spacing.y = 6.0;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                ui.label(RichText::new(label).size(13.0).color(label_color));
+                ui.label(RichText::new(crate::tr(label)).size(13.0).color(label_color));
                 if let Some(tip) = info {
                     info_badge(ui, icons, tip, pal);
                 }
@@ -222,7 +222,7 @@ pub fn kv_row<R>(
                         ui.spacing_mut().item_spacing.x = 7.0;
                         let g = layout_single_line_ellipsis(
                             ui.ctx(),
-                            label,
+                            crate::tr(label),
                             FontId::proportional(13.0),
                             label_color,
                             (left_w - if info.is_some() { 22.0 } else { 0.0 }).max(40.0),

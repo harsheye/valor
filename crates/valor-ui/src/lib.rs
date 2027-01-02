@@ -41,6 +41,7 @@ pub mod skin_bundle;
 mod skin_layout;
 pub use skin_layout::reload_skin_layouts;
 pub mod skins;
+pub(crate) use skins::vlc::languages::translate as tr;
 pub mod spinner;
 pub mod texture_cache;
 pub mod theme;

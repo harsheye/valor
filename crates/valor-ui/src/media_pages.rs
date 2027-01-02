@@ -2306,12 +2306,12 @@ pub fn render_library(
                                 let (r, play) = ui.allocate_exact_size(Vec2::new(114., 36.), Sense::click());
                                 ui.painter().rect_filled(r, 5, if play.hovered() {tk.accent_bright} else {tk.accent_main});
                                 crate::skins::vlc::icons::draw_svg_icon(ui.painter(),r.left_center()+Vec2::new(24.,0.),18.,tk.bg_b2,"play");
-                                ui.painter().text(r.center()+Vec2::new(8.,0.),Align2::CENTER_CENTER, if start>0. {"Resume"} else {"Play"},FontId::proportional(14.),tk.bg_b2);
+                                ui.painter().text(r.center()+Vec2::new(8.,0.),Align2::CENTER_CENTER, if start>0. {crate::tr("Resume")} else {crate::tr("Play")},FontId::proportional(14.),tk.bg_b2);
                                 if play.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                                     action=ShellAction::PlayMediaFromMiniBar{path:movie.file_path.clone().into(),start_secs:start,audio_only:false};
                                 }
                                 let fav = state.favourites.contains(&movie.fingerprint);
-                                for (icon,tip) in [("playlist","Add to playlist"),("queue","Add to queue"),(if fav {"favorite-active"}else{"favorite"},"Toggle favourite")] {
+                                for (icon,tip) in [("playlist","Add to playlist"),("queue",crate::tr("Add to queue")),(if fav {"favorite-active"}else{"favorite"},"Toggle favourite")] {
                                     let (r,resp)=ui.allocate_exact_size(Vec2::splat(36.),Sense::click());
                                     ui.painter().rect_filled(r,5,if resp.hovered(){tk.bg_a1}else{tk.bg_a4});
                                     crate::skins::vlc::icons::draw_svg_icon(ui.painter(),r.center(),20.,if icon=="favorite-active"{tk.accent_main}else{tk.fg_2},icon);
@@ -2331,7 +2331,7 @@ pub fn render_library(
                             if crate::icons::round_action(ui, "folder-plus", "Add to playlist", false, tokens.text_primary).clicked() {
                                 action = ShellAction::OpenAddToPlaylistModal(movie.file_path.clone());
                             }
-                            if crate::icons::round_action(ui, "queue", "Add to queue", false, tokens.text_primary).clicked() {
+                            if crate::icons::round_action(ui, "queue", crate::tr("Add to queue"), false, tokens.text_primary).clicked() {
                                 action = ShellAction::EnqueueMedia(vec![movie.file_path.clone().into()]);
                             }
                             let fav = state.favourites.contains(&movie.fingerprint);
@@ -2371,10 +2371,10 @@ pub fn render_library(
                 let mut active_tab_key = None;
                 let mut active_tab_rect = None;
                 for (tab, label, count) in [
-                    (LibraryTab::Movies, "Movies", movies.len()),
-                    (LibraryTab::Series, "Series", series.len()),
-                    (LibraryTab::Playlists, "Playlists", playlist_count),
-                    (LibraryTab::Videos, "Videos", other_videos.len()),
+                    (LibraryTab::Movies, crate::tr("Movies"), movies.len()),
+                    (LibraryTab::Series, crate::tr("Series"), series.len()),
+                    (LibraryTab::Playlists, crate::tr("Playlists"), playlist_count),
+                    (LibraryTab::Videos, crate::tr("Videos"), other_videos.len()),
                 ] {
                     let active = state.library_tab == tab
                         && state.library_subview == crate::shell_state::LibrarySubView::Category;
@@ -2466,10 +2466,10 @@ pub fn render_library(
     if state.settings.skin_id == "tissuepaper" && !favourites && state.selected_series.is_none() {
         let tab = state.library_tab;
         let title = match tab {
-            LibraryTab::Movies => "Movies",
-            LibraryTab::Series => "Series",
-            LibraryTab::Videos => "Videos",
-            LibraryTab::Playlists => "Playlists",
+            LibraryTab::Movies => crate::tr("Movies"),
+            LibraryTab::Series => crate::tr("Series"),
+            LibraryTab::Videos => crate::tr("Videos"),
+            LibraryTab::Playlists => crate::tr("Playlists"),
         };
         let feature = match tab {
             LibraryTab::Movies => movies.first().and_then(|m| active_items.iter()
@@ -3830,7 +3830,7 @@ fn render_series_detail_page(
                                 format!("S{active_season} · E{n}")
                             } else {
                                 let runtime=if minutes>0 {format!(" · {minutes}m")}else{String::new()};
-                                let status=if future {"Unaired"} else if disabled {"Unavailable"} else if ep.is_none() {"Locate file"} else if watched {"Watched"}else{"Play"};
+                                let status=if future {"Unaired"} else if disabled {"Unavailable"} else if ep.is_none() {"Locate file"} else if watched {"Watched"}else{crate::tr("Play")};
                                 format!("S{active_season:02}E{n:02}{runtime} · {status}")
                             };
                             let title_col = if !vlc_skin && netflix && (resp.hovered() || in_progress) {

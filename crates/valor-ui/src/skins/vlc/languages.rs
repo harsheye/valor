@@ -1,19 +1,60 @@
-use std::{cell::RefCell, collections::BTreeMap, fs, io::{self, Read}, path::Path};
+use std::{
+    cell::RefCell,
+    collections::BTreeMap,
+    fs,
+    io::{self, Read},
+    path::Path,
+};
 use valor_core::settings::Settings;
+
+struct Catalog {
+    names: Vec<&'static str>,
+    rows: BTreeMap<&'static str, Vec<&'static str>>,
+}
+
+static CATALOG: std::sync::LazyLock<Catalog> = std::sync::LazyLock::new(|| {
+    let mut lines = include_str!("../../interface.txt").lines();
+    let names = lines.next().unwrap().split('|').collect::<Vec<_>>();
+    let mut rows = BTreeMap::new();
+    for line in lines {
+        let cells = line.split('|').collect::<Vec<_>>();
+        assert_eq!(cells.len(), names.len());
+        assert!(cells.iter().all(|value| !value.trim().is_empty()));
+        assert!(rows.insert(cells[0], cells).is_none());
+    }
+    Catalog { names, rows }
+});
+
+pub(crate) fn translate(key: &str) -> &str {
+    LANG.with_borrow(|l| {
+        if l.column == 0 {
+            return key;
+        }
+        let lookup = if key == "Continue watching" {
+            "Continue Watching"
+        } else {
+            key
+        };
+        CATALOG.rows.get(lookup).map_or(key, |row| row[l.column])
+    })
+}
 
 type Labels = BTreeMap<String, String>;
 
 struct Languages {
     selected: String,
+    column: usize,
     packs: BTreeMap<String, Labels>,
     status: String,
 }
 
 impl Default for Languages {
     fn default() -> Self {
-        let spanish = serde_json::from_str(include_str!("es.json")).expect("built-in Spanish labels");
+        let spanish =
+            serde_json::from_str(include_str!("es.json")).expect("built-in Spanish labels");
         Self {
             selected: "English".into(),
+            column: 0,
             packs: BTreeMap::from([("Español".into(), spanish)]),
             status: String::new(),
         }
@@ -26,17 +67,40 @@ thread_local! {
 
 pub fn select(name: &str) {
     LANG.with_borrow_mut(|l| {
-        if l.selected != name { name.clone_into(&mut l.selected); }
+        if l.selected != name {
+            name.clone_into(&mut l.selected);
+            l.column = CATALOG.names.iter().position(|n| *n == name).unwrap_or(0);
+        }
     });
 }
 
 pub(crate) fn label(key: &str) -> String {
-    LANG.with_borrow(|l| l.packs.get(&l.selected).and_then(|p| p.get(key))
-        .cloned().unwrap_or_else(|| key.to_owned()))
+    LANG.with_borrow(|l| {
+        l.packs
+            .get(&l.selected)
+            .and_then(|p| p.get(key))
+            .cloned()
+            .unwrap_or_else(|| translate(key).to_owned())
+    })
 }
 
-pub(super) fn names() -> Vec<String> {
-    LANG.with_borrow(|l| std::iter::once("English".to_owned()).chain(l.packs.keys().cloned()).collect())
+pub(crate) fn names() -> Vec<String> {
+    CATALOG
+        .names
+        .iter()
+        .map(|s| s.to_string())
+        .chain(external_names())
+        .collect()
+}
+
+pub(super) fn external_names() -> Vec<String> {
+    LANG.with_borrow(|l| {
+        l.packs
+            .keys()
+            .filter(|n| !CATALOG.names.contains(&n.as_str()))
+            .cloned()
+            .collect()
+    })
 }
 
 pub(super) fn status() -> String {
@@ -52,37 +116,57 @@ fn read_pack(path: &Path) -> io::Result<Labels> {
         options.custom_flags(0x100 | 0x04);
     }
     let file = options.open(path)?;
-    if !file.metadata()?.is_file() { return Err(io::ErrorKind::InvalidInput.into()); }
+    if !file.metadata()?.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
     let mut bytes = Vec::new();
     file.take(65537).read_to_end(&mut bytes)?;
-    if bytes.len() > 65536 { return Err(io::ErrorKind::InvalidData.into()); }
+    if bytes.len() > 65536 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
     let labels: Labels = serde_json::from_slice(&bytes)?;
-    if labels.is_empty() || !labels.iter().all(|(k,v)| {
-        super::catalog::ROWS.iter().any(|row| row.2 == k)
-            && !v.trim().is_empty() && v.len() <= 240
-            && !v.chars().any(|c| c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
-    }) { return Err(io::ErrorKind::InvalidData.into()); }
+    if labels.is_empty()
+        || !labels.iter().all(|(k, v)| {
+            super::catalog::ROWS.iter().any(|row| row.2 == k)
+                && !v.trim().is_empty()
+                && v.len() <= 240
+                && !v.chars().any(|c| {
+                    c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+                })
+        })
+    {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
     Ok(labels)
 }
 
 fn scan(dir: &Path) -> io::Result<()> {
     fs::create_dir_all(dir)?;
-    if !dir.symlink_metadata()?.is_dir() { return Err(io::ErrorKind::InvalidInput.into()); }
+    if !dir.symlink_metadata()?.is_dir() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
     let mut next = Languages::default();
     let mut rejected = 0;
     for entry in fs::read_dir(dir)?.take(129) {
         let entry = entry?;
         let path = entry.path();
-        if path.extension().and_then(|s| s.to_str()) != Some("json") { continue; }
+        if path.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
         let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-        if !entry.file_type()?.is_file() || !(2..=32).contains(&name.len())
+        if !entry.file_type()?.is_file()
+            || !(2..=32).contains(&name.len())
             || !name.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-')
-            || name.eq_ignore_ascii_case("English") || next.packs.len() >= 17 {
+            || CATALOG.names.iter().any(|n| name.eq_ignore_ascii_case(n))
+            || next.packs.len() >= 17
+        {
             rejected += 1;
             continue;
         }
         match read_pack(&path) {
-            Ok(labels) => { next.packs.insert(name.into(), labels); }
+            Ok(labels) => {
+                next.packs.insert(name.into(), labels);
+            }
             Err(e) => {
                 tracing::warn!(cause = ?e.kind(), "Rejected VLC language pack");
                 rejected += 1;
@@ -92,15 +176,23 @@ fn scan(dir: &Path) -> io::Result<()> {
     let loaded = next.packs.len() - 1;
     tracing::info!(loaded, rejected, "Scanned VLC language packs");
     next.status = format!("{loaded} language packs loaded · {rejected} rejected");
-    LANG.with_borrow_mut(|l| { next.selected.clone_from(&l.selected); *l = next; });
+    LANG.with_borrow_mut(|l| {
+        next.column = l.column;
+        next.selected.clone_from(&l.selected);
+        *l = next;
+    });
     Ok(())
 }
 
 pub fn rescan() {
-    if let Err(e) = Settings::config_path().map_err(|_| io::ErrorKind::NotFound)
-        .and_then(|p| scan(&p.with_file_name("languages")).map_err(|e| e.kind())) {
+    if let Err(e) = Settings::config_path()
+        .map_err(|_| io::ErrorKind::NotFound)
+        .and_then(|p| scan(&p.with_file_name("languages")).map_err(|e| e.kind()))
+    {
         tracing::warn!(cause = ?e, "VLC language scan failed");
-        LANG.with_borrow_mut(|l| l.status = "Cannot read the languages folder. Check permissions and retry.".into());
+        LANG.with_borrow_mut(|l| {
+            l.status = "Cannot read the languages folder. Check permissions and retry.".into()
+        });
     }
 }
 
@@ -122,8 +214,10 @@ fn vlc_language_pack_isolation() {
     let saved: Settings = serde_json::from_str(&serde_json::to_string(&prefs).unwrap()).unwrap();
     select(&saved.vlc_language);
     assert_eq!(label("Brightness"), "Brightness");
-    if saved.vlc_load_addons { scan(dir.path()).unwrap(); }
-    assert_eq!(names(), ["English", "Español", "fr"]);
+    if saved.vlc_load_addons {
+        scan(dir.path()).unwrap();
+    }
+    assert_eq!(external_names(), ["fr"]);
     assert_eq!(label("Brightness"), "Luminosité");
     assert_eq!(label("Contrast"), "Contrast");
     fs::remove_file(file).unwrap();
@@ -131,8 +225,24 @@ fn vlc_language_pack_isolation() {
     assert_eq!(label("Brightness"), "Brightness");
     select("Español");
     LANG.with_borrow(|l| {
-        for row in super::catalog::ROWS { assert!(l.packs["Español"].contains_key(row.2)); }
+        for row in super::catalog::ROWS {
+            assert!(l.packs["Español"].contains_key(row.2));
+        }
     });
     assert_eq!(label("Brightness"), "Brillo");
     assert!(super::catalog::matches("brillo", "Video", "Brightness", ""));
+    select("English");
+}
+
+#[test]
+fn shared_interface_languages() {
+    for name in &CATALOG.names[1..] {
+        select(name);
+        assert_ne!(translate("Settings"), "Settings");
+        assert_eq!(label("Settings"), translate("Settings"));
+        assert_eq!(translate("Unknown text"), "Unknown text");
+    }
+    select("missing");
+    assert_eq!(translate("Home"), "Home");
+    select("English");
 }

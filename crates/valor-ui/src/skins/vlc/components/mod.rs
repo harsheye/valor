@@ -124,7 +124,7 @@ pub fn button(
         let p = ui.painter();
         p.rect_filled(rect, CornerRadius::same(4), bg);
         let font = fonts::inter_regular(14.0);
-        let galley = p.layout_no_wrap(label.to_owned(), font, fg);
+        let galley = p.layout_no_wrap(crate::tr(label).to_owned(), font, fg);
         let icon_w = if icon.is_some() { 20.0 + 6.0 } else { 0.0 };
         let total_w = icon_w + galley.size().x;
         let mut x = rect.center().x - total_w * 0.5;
@@ -183,7 +183,7 @@ pub fn setting_category(
         p.text(
             pos2(rect.left() + 40.0, rect.center().y),
             Align2::LEFT_CENTER,
-            label,
+            crate::tr(label),
             fonts::inter_regular(14.0),
             fg,
         );
