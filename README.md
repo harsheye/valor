@@ -19,8 +19,9 @@
   <a href="#install"><strong>Download</strong></a> &nbsp; · &nbsp;
   <a href="#first-playback">Quick start</a> &nbsp; · &nbsp;
   <a href="#interface">Gallery</a> &nbsp; · &nbsp;
-  <a href="docs/releases/v1.3.3.md">Release notes</a> &nbsp; · &nbsp;
+  <a href="docs/releases/v1.3.4.md">Release notes</a> &nbsp; · &nbsp;
   <a href="#build-from-source">Build</a> &nbsp; · &nbsp;
+  <a href="plugins/README.md">Build plugins</a> &nbsp; · &nbsp;
   <a href="#license">License</a>
 </p>
 
@@ -35,7 +36,7 @@
 | Windows · x64 portable | [ZIP archive](https://github.com/harsheye/valor/releases/latest/download/Valor-Windows-x64-Portable.zip) | Extract the entire folder and run `valor-app.exe`. |
 | Linux | [Build instructions](#build-from-source) | Build against your distribution’s libmpv. |
 
-The [v1.3.3 release](https://github.com/harsheye/valor/releases/tag/v1.3.3) includes [SHA-256 checksums](https://github.com/harsheye/valor/releases/download/v1.3.3/SHA256SUMS). The Mac app is ad hoc signed and has not been notarized by Apple. The Windows builds are unsigned.
+The [v1.3.4 release](https://github.com/harsheye/valor/releases/tag/v1.3.4) includes [SHA-256 checksums](https://github.com/harsheye/valor/releases/download/v1.3.4/SHA256SUMS). The Mac app is ad hoc signed and has not been notarized by Apple. The Windows builds are unsigned.
 
 ## First playback
 
@@ -56,15 +57,14 @@ The [v1.3.3 release](https://github.com/harsheye/valor/releases/tag/v1.3.3) incl
 
 Choose a theme in **Settings → Appearance**. Use **Export theme** to save a `.valorskin` archive, then edit its palette in `skin.json`. The [skin guide](docs/skin-studio.md) walks through a layout change using the [starter kit](https://github.com/harsheye/valor/releases/latest/download/Valor-Skins.zip).
 
-## What’s new in 1.3.3
+## What’s new in 1.3.4
 
-- **Queue undo.** Undo a browser queue addition from the confirmation shown for four seconds.
-- **Audio recovery.** New and refreshed streams recover from an empty track selection. VLC Classic and OLED can remember an output device. Netflix follows the system output.
-- **Buffering.** The progress indicator keeps its last measured value through brief gaps in reporting.
-- **Browser handoff.** Repeat Drive handoffs replace older pending links for the same file. A freshly pasted URL takes precedence over an older saved signature.
-- **Feedback.** Open **Settings → General → Suggest a feature** to review a draft on GitHub before posting. The optional GitHub star reminder can be snoozed or dismissed permanently.
+- **Offline subtitles.** Generate captions from speech, translate them or show both languages. [Build the optional plugins and install models](plugins/README.md).
+- **Add plugin.** Open **Settings → Integrations** to add a supported subtitle executable or JSON language pack. Valor detects installed plugins without a restart.
+- **Interface languages.** Choose from 13 languages in **Settings → General**. Common controls are translated across themes. Untranslated text stays in English.
+- **GitHub reminder.** The dialog now follows each theme and stacks its buttons on narrow windows.
 
-See the [full release notes](docs/releases/v1.3.3.md) for extension update instructions and playback changes.
+See the [release notes](docs/releases/v1.3.4.md) for subtitle requirements, fixes and downloads.
 
 ## Playback and library
 
