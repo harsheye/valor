@@ -1,22 +1,67 @@
-MIT License
+Valor Source License 1.0
 
-Copyright (c) 2026 harsheye
-Copyright (c) 2026 Valor Media Player Authors (assets/shaders/sharpen.glsl)
+Copyright (c) 2026–2027 harsheye
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+1. Scope
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+"Software" means the Valor source code, binaries, documentation and other
+material that a copyright holder offers under this license. A "Modified
+Version" is a work based on the Software, including a fork, port, rebrand
+or adaptation. "You" includes individuals and organizations.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+2. Permission
+
+Subject to the conditions below, each copyright holder grants you a
+worldwide, royalty-free, non-exclusive license to use, study, copy, modify,
+build, run and distribute the Software and Modified Versions in source or
+binary form. Internal use by a business is permitted.
+
+3. No sales or paid licenses
+
+You may not sell, rent, lease, license for a fee, or otherwise require
+payment for a copy of, access to, or the right to use the Software or a
+Modified Version. This includes paid downloads, activation keys, app store
+fees charged to users, subscriptions and mandatory purchases of another
+product or service. Rebranding, bundling or providing access through a
+hosted service does not remove this restriction.
+
+4. No feature paywalls
+
+A protected feature is any capability the official Valor project has made
+available to the public free of charge in the version you use or an earlier
+version. You may not require payment to access, enable, continue using or
+restore a protected feature or its functional equivalent. You may not
+reduce a free capability and charge to remove that limit. This applies to
+Modified Versions and hosted deployments, including paid tiers, add-ons,
+usage quotas and time limits. You need not retain every feature, but you
+may not remove one and offer it back for payment.
+
+5. Optional services
+
+You may accept voluntary donations and charge for optional support,
+training or consulting, provided that declining to pay does not restrict
+access to the Software, a Modified Version or any protected feature.
+
+6. Redistribution
+
+Include this license and all applicable copyright, attribution and license
+notices with every copy or substantial portion you distribute. Identify
+Modified Versions as modified and describe your changes. Distribute the
+Software and Modified Versions under these terms. Do not impose additional
+terms that prevent recipients from exercising the rights granted here.
+
+7. Other rights and earlier versions
+
+This license applies only to rights the licensors are entitled to grant.
+Third-party materials and separately licensed components retain their own
+terms. Rights already granted under earlier licenses, including MIT, remain
+unchanged. The earlier MIT notice is in packaging/licenses/Valor-prior-MIT.txt.
+No rights to trademarks or endorsement are granted.
+
+8. Warranty and liability
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTIES OF ANY KIND, EXPRESS
+OR IMPLIED, INCLUDING MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. TO THE EXTENT PERMITTED BY LAW, NO COPYRIGHT HOLDER OR
+CONTRIBUTOR IS LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY ARISING
+FROM THE SOFTWARE OR ITS USE, WHETHER IN CONTRACT, TORT OR OTHERWISE.

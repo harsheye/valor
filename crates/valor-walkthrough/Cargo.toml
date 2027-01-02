@@ -2,7 +2,7 @@
 name = "valor-walkthrough"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 [dependencies]
 egui = "0.37"
